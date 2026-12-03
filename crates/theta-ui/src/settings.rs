@@ -105,6 +105,16 @@ pub struct Settings {
     pub map_basemap: String,
     /// User-defined basemaps.
     pub map_custom_basemaps: Vec<CustomBasemap>,
+    /// Point layers with more features than this start as a heatmap.
+    pub map_heatmap_threshold: usize,
+    /// Palette that new colour-by-column, heatmap and hexagon layers start with: `auto`
+    /// (each kind's own default) or the id of a sequential palette (`viridis`, `magma`, `cividis`,
+    /// `blues`, `rdbu`).
+    pub map_palette: String,
+    /// Default simplification tolerance of tiled layers, in tile pixels.
+    pub map_tile_detail: f32,
+    /// Default most points kept in one tile (also scales the arc and label budgets).
+    pub map_point_budget: usize,
     pub format: FormatSettings,
     pub editor: EditorSettings,
 }
@@ -167,6 +177,10 @@ impl Default for Settings {
             map_tile_url: DEFAULT_TILE_URL.into(),
             map_basemap: "osm".into(),
             map_custom_basemaps: Vec::new(),
+            map_heatmap_threshold: 50_000,
+            map_palette: "auto".into(),
+            map_tile_detail: 0.6,
+            map_point_budget: 20_000,
             format: FormatSettings::default(),
             editor: EditorSettings::default(),
         }
@@ -224,6 +238,12 @@ impl Settings {
         self.buffer_font_size = self.buffer_font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         self.buffer_line_height = self.buffer_line_height.clamp(1.0, 3.0);
         self.row_limit = self.row_limit.max(1);
+        self.map_heatmap_threshold = self.map_heatmap_threshold.clamp(100, 10_000_000);
+        self.map_tile_detail = if self.map_tile_detail.is_finite() { self.map_tile_detail.clamp(0.0, 8.0) } else { 0.6 };
+        self.map_point_budget = self.map_point_budget.clamp(500, 500_000);
+        if !["auto", "viridis", "magma", "cividis", "blues", "rdbu"].contains(&self.map_palette.as_str()) {
+            self.map_palette = "auto".into();
+        }
         // The old single-URL setting becomes a custom basemap the first time it is seen changed.
         if self.map_tile_url != DEFAULT_TILE_URL {
             if CustomBasemap::url_is_valid(&self.map_tile_url)
@@ -442,6 +462,21 @@ mod tests {
         );
         assert_eq!(s.map_custom_basemaps.len(), 1);
         assert_eq!(s.map_custom_basemaps[0].max_zoom, 22);
+    }
+
+    #[test]
+    fn map_defaults_are_clamped_and_unknown_palettes_fall_back() {
+        let (s, _) = Settings::parse_lenient(
+            r#"{ "map_heatmap_threshold": 3, "map_point_budget": 99999999, "map_tile_detail": 40, "map_palette": "rainbow" }"#,
+        );
+        assert_eq!(s.map_heatmap_threshold, 100);
+        assert_eq!(s.map_point_budget, 500_000);
+        assert_eq!(s.map_tile_detail, 8.0);
+        assert_eq!(s.map_palette, "auto");
+        let d = Settings::default();
+        assert_eq!((d.map_heatmap_threshold, d.map_point_budget, d.map_palette.as_str()), (50_000, 20_000, "auto"));
+        let (ok, _) = Settings::parse_lenient(r#"{ "map_palette": "cividis" }"#);
+        assert_eq!(ok.map_palette, "cividis");
     }
 
     #[test]
