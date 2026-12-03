@@ -1013,13 +1013,20 @@ mod tests {
             let mut f = point(i, i, 0, *lon, *lat, (i * 10 + 5) as f64);
             f.label = Some((*n).into());
             feats.push(f);
+            let mut named = point(i, i, 4, *lon, *lat, 1.0);
+            named.label = Some((*n).into());
+            feats.push(named);
+            // Layer 1 holds the arc origins and layer 3 their destinations (same rows).
+            feats.push(point(i, i, 1, *lon, *lat, 1.0));
             let (_, lon2, lat2) = cities[(i + 3) % cities.len()];
-            feats.push(point(i, i, 1, lon2, lat2, 1.0));
+            feats.push(point(i, i, 3, lon2, lat2, 1.0));
         }
         // A few hundred scattered points for the aggregation layers.
         for i in 0..400 {
             let (lon, lat) = (-10.0 + (i % 20) as f64 * 1.3 + (i / 20) as f64 * 0.1, 40.0 + (i / 20) as f64 * 1.1);
-            feats.push(point(i, 100 + i, 2, lon, lat, (i % 17) as f64));
+            let mut scatter = point(i, 100 + i, 2, lon, lat, (i % 17) as f64);
+            scatter.label = None;
+            feats.push(scatter);
         }
         let prepared = Arc::new(prepare(&feats));
         let mk = |name: &str, kind: LayerKind, dest: Option<usize>, only_points: bool| {
@@ -1047,10 +1054,13 @@ mod tests {
             title: "w".into(),
             body: crate::layers::LegendBody::Classes(vec![([78, 121, 167], "0 \u{2013} 50".into())]),
         };
+        let hide = |n: &str| DeckLayerIn { visible: false, ..mk(n, LayerKind::Points, None, true) };
         let all = vec![
             mk("cities", LayerKind::Points, None, true),
-            mk("arcs", LayerKind::Arcs, Some(1), true),
-            mk("names", LayerKind::Labels, None, true),
+            mk("arcs", LayerKind::Arcs, Some(3), true),
+            hide("scatter"),
+            hide("destinations"),
+            { let mut l = mk("names", LayerKind::Labels, None, true); l.style.labels.min_zoom = 2.0; l },
         ];
         std::fs::write(dir.join("arcs_labels.html"), build(&base(all, vec![legend.clone()], false)).unwrap()).unwrap();
         let mut hex = mk("scatter", LayerKind::Hexagons, None, true);
