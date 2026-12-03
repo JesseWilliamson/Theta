@@ -421,6 +421,12 @@ are ignored).
 | `0` | fit to data |
 | `m` | toggle the measure tool |
 | `shift-l` | open or close the Layers panel (its buttons and menus are reachable with the mouse; `esc` closes it) |
+| `up` `down` (also `k` `j` in the Helix and Vim key maps) | in the Layers panel: move between settings |
+| `tab` `shift-tab` | in the Layers panel: next or previous setting |
+| `left` `right` (also `h` `l` in the Helix and Vim key maps) | in the Layers panel: change the value of the setting, or step it down or up |
+| `enter` `space` | in the Layers panel: switch the layer on or off, toggle a setting, or press Reset to Defaults |
+| `home` `end` | in the Layers panel: first or last setting |
+| `mod-shift-l` | **Load all** (same as in the results grid), also from the "Showing N of about M rows" notice |
 | `esc` | close menus, the Layers panel, leave the measure tool, or clear the selected feature |
 
 Mouse: drag pans, wheel zooms, double-click zooms in (closes a measurement in the measure tool), click

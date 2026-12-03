@@ -1229,7 +1229,7 @@ grid.
   *Show on Map* selects the feature and zooms to it. Each geometry column is a layer (the **Layers**
   button, see *Layers, colours and big data* below).
 - The toolbar has *Fit to data*, *Zoom in*, *Zoom out*, the **Basemap** menu, *Dim tiles in dark themes*
-  (not offered for dark basemaps), *Measure distance and area*, *Layers* and *Export GeoJSON*.
+  (not offered for dark basemaps), *Measure distance and area*, *Layers*, *Open in deck.gl* and **Export** (*GeoJSON…* and *deck.gl HTML…*).
 - `m` starts the **measure tool**: click points for a distance, double-click to close a polygon and get the
   area. `esc` leaves it.
 - Right-click for *Copy coordinates*, *Copy as WKT point* and *Copy feature WKT*.
@@ -1257,17 +1257,47 @@ grid.
 
 ### Layers, colours and big data
 
-Each geometry column is a *layer*. The **Layers** button (or `shift-l`) lists the layers: the square shows or hides
-a layer, clicking its name selects it for editing. The panel below the list shows the options that matter for
-the selected layer's **Kind**:
+Each geometry column is a *layer*. The **Layers** button (or `shift-l`) opens the Layers panel: the layer list on
+top (the square shows or hides a layer, clicking its name selects it for editing) and the selected layer's style
+below, in sections: **Type**, **Colour**, **Size**, **Aggregation**, **Labels** and **Simplification and
+tiling** (a section appears only when the type has options for it). Every change shows on the map at once, so the
+map is the preview. **Reset to defaults** puts the layer back to the automatic style for its data and your
+Settings › Map defaults. The panel scrolls when the window is short.
 
-| Kind | What it draws | Main options |
+Styles are remembered for the session, per layer name: run another query with the same geometry column and it comes
+up styled the same way (Reset forgets it).
+
+**Keyboard.** With the panel open the map's own keys are paused and these work, in every key map: `Up` / `Down`
+(also `k` / `j` in Helix and Vim) and `Tab` / `Shift-Tab` move between the layers and the controls, `Left` / `Right`
+(also `h` / `l`) change the value of a stepper or step through a menu's choices, `Enter` or `Space` toggles a
+checkbox, shows or hides a layer, steps a menu forward or presses Reset, `Home` / `End` jump to the first and last
+control, `Esc` closes the panel.
+
+| Type | What it draws | Main options |
 | --- | --- | --- |
-| *Auto* | points, lines and polygons as they are | *Colour by*, *Outline*, *Radius*, *Opacity* |
+| *Auto* | points, lines and polygons as they are | *Colour by*, *Opacity*, *Outline*, *Radius*, *Size by* |
 | *Points* | a scatterplot: every feature a circle (lines and polygons at their centre) | *Radius*, *Size by* a numeric column, *Colour by* |
-| *Heatmap* | a smooth density surface | *Radius*, *Intensity*, *Threshold*, *Weight* column, *Palette* |
+| *Lines* | line geometries only | *Colour by*, *Width*, *Width by* a numeric column |
+| *Heatmap* | a smooth density surface | *Palette*, *Radius*, *Weight* column, *Intensity*, *Threshold* |
 | *Hexagons* / *Grid* | bins of N px at the current zoom | *Cell size*, *Value* (Count, Sum, Mean, Min, Max) of a *Column*, *Classes*, *Palette* |
 | *Clusters* | nearby points merged into circles with a count; click one to zoom in | *Radius* |
+| *Arcs* | great-circle arcs from an origin to a destination | *Destination*, *Colour by*, *Width*, *Width by* |
+| *Labels* | text from a column, collision-avoided | *Label column*, *Minimum zoom*, *Text size* |
+
+**Arcs.** The origin is the layer's own geometry. The destination is the geometry of another layer on the same row
+(a result with two geometry columns, say `origin` and `dest`: choose *Arcs* on `origin` and `dest` as the
+*Destination*), or, when no destination layer is chosen, the last vertex of a line (the first vertex is then the
+origin). Arcs follow great circles and cross the antimeridian without a break; on planar data they are bowed
+curves. Arcs can be coloured by a column (with a legend) and sized by one.
+
+**Labels.** *Label column* is a column of the result, or *Feature name* (the column Theta uses as the hover title).
+Labels appear from the *Minimum zoom* (default 4; a chip tells you when they are waiting for it; planar data has no
+zoom floor). Bigger features are labelled first and a label that would overlap one already placed is left out, so the
+text stays readable at every zoom.
+
+**Arcs and labels respect the tiling budget.** They are not tiled, but the same *Point budget* limits them: at
+most an eighth of it (2,500 by default) are drawn at once and the rest are thinned evenly, with a chip saying
+"showing N of M". *Keep every feature* lifts the limit.
 
 A point layer of more than 50,000 features starts as a *Heatmap*; everything else starts as *Auto*.
 **Colour by** takes any column: a numeric one is cut into 5 to 9 classes (*Quantile*, *Equal interval* or
@@ -1286,6 +1316,30 @@ deepest tiles are reused at full detail. **Tiles** is *Auto* (on above 20,000 fe
 *On* or *Off*; *Simplify* picks Douglas-Peucker, Visvalingam-Whyatt or none; *Drop tiny polygons* and *Keep
 every feature* switch the reductions off; *Show tile boundaries* draws every tile's edges with how many features it
 kept and dropped. Hover and click still find the real rows, but only among the features you can see.
+
+**More rows than are loaded.** When the result has more rows than the grid loaded, the Map says *Showing 1,000 of
+about 2,400,000 rows* (the estimate is the catalogue's, so it appears for a plain table read; otherwise it says
+*Showing the first 1,000 rows; there are more*) with a **Load all** button. It is the grid's command (*Load All
+Rows*, `ctrl-shift-l`): up to 500,000 rows load and the map switches to tiles and aggregation on them.
+
+### Open in deck.gl
+
+deck.gl is a WebGL library; Theta's map stays native, and the same layers can be opened in deck.gl. **Open in
+deck.gl** (toolbar, or *Open Map in deck.gl* in the command palette) writes a standalone page to the cache folder
+(`theta/deck` under it; the newest five are kept) and opens it in the default browser. **Export › deck.gl HTML…**
+(or *Export Map as deck.gl HTML…*) saves the page where you choose. The page holds the data of the visible layers
+and maps them: *Auto* and *Lines* to a `GeoJsonLayer`, *Points* (and a big *Auto* point layer) to a
+`ScatterplotLayer`, *Heatmap* to a `HeatmapLayer`, *Hexagons* and *Clusters* to a `HexagonLayer`, *Grid* to a
+`ScreenGridLayer`, *Arcs* to an `ArcLayer` (great circle) and *Labels* to a `TextLayer`. Colours, opacity, radii and
+widths are the app's. It has the same basemap (the same raster tiles and attribution) in MapLibre, a legend, a layer
+toggle and a tooltip with the row's columns (layers above 100,000 features show only the row number). Hexagon size is
+in metres, fixed at the opening zoom, because deck.gl sizes hexagons that way.
+
+Point sets are written as columns of numbers rather than GeoJSON. Before building, Theta estimates the page size: above
+about 40 MB it warns that the browser may be slow, above 200 MB it refuses and says what to narrow. The page needs
+the internet: deck.gl 9.4.1 and MapLibre GL 5.24.0 load from the jsDelivr CDN at those exact versions with
+Subresource Integrity hashes, so a changed file is rejected by the browser. Geographic data only: a result with no
+known SRID has no world to place it on.
 
 Try it: `select name, city, location_wkt from stores`, then open the Map tab.
 

@@ -13,6 +13,19 @@ reworks the Helix keymap to follow Helix, and adds map layers with on-the-fly ti
 
 ### Added
 
+- Map layer settings panel redone: sections (Type, Colour, Size, Aggregation, Labels, Simplification and tiling),
+  *Reset to defaults*, styles remembered per layer for the session, and full keyboard navigation (arrows or `k` / `j`,
+  `Tab`, `Left` / `Right` to change, `Enter` / `Space` to toggle, `Esc`). Settings › Map has layer defaults: the point
+  count that switches to a heatmap, the palette, the tile detail and the point budget.
+- Three more map layer types: *Arcs* (great-circle arcs between two geometry columns, or a line's first and last
+  vertex; colour and width by column), *Labels* (collision-avoided text from a column, from a minimum zoom) and *Lines*
+  (width by column). Arcs and labels respect the point budget.
+- The Map shows *Showing N of about M rows* with a **Load all** button when the result has more rows than are loaded.
+- *Open in deck.gl* (toolbar and command palette) and *Export › deck.gl HTML…*: a standalone page with the visible
+  layers mapped to deck.gl layers over the same basemap, with a legend, layer toggle and tooltips; deck.gl and MapLibre
+  load from jsDelivr at pinned versions with Subresource Integrity hashes. Pages above about 40 MB warn, above 200 MB
+  are refused.
+
 - Map layers have a kind, as in deck.gl: *Auto*, *Points* (radius, size by column), *Heatmap* (Gaussian density with
   radius, intensity, threshold and an optional weight column), *Hexagons* and *Grid* (cells of N px, count, sum, mean,
   min or max of a column) and *Clusters* (counted circles, click to zoom in). The Layers panel edits them; a layer of
