@@ -6,11 +6,6 @@ All notable changes to Theta (called Quarry before 0.1.0-alpha.4) are documented
 
 ## [Unreleased]
 
-## [0.1.0-alpha.11] - 2026-12-03
-
-Fixes connecting to MySQL and MariaDB over SSH (and over TLS in general), adds shared SSH configurations,
-reworks the Helix keymap to follow Helix, and adds map layers with on-the-fly tiling.
-
 ### Added
 
 - Map layer settings panel redone: sections (Type, Colour, Size, Aggregation, Labels, Simplification and tiling),
@@ -25,6 +20,13 @@ reworks the Helix keymap to follow Helix, and adds map layers with on-the-fly ti
   layers mapped to deck.gl layers over the same basemap, with a legend, layer toggle and tooltips; deck.gl and MapLibre
   load from jsDelivr at pinned versions with Subresource Integrity hashes. Pages above about 40 MB warn, above 200 MB
   are refused.
+
+## [0.1.0-alpha.11] - 2026-12-03
+
+Fixes connecting to MySQL and MariaDB over SSH (and over TLS in general), adds shared SSH configurations,
+reworks the Helix keymap to follow Helix, and adds map layers with on-the-fly tiling.
+
+### Added
 
 - Map layers have a kind, as in deck.gl: *Auto*, *Points* (radius, size by column), *Heatmap* (Gaussian density with
   radius, intensity, threshold and an optional weight column), *Hexagons* and *Grid* (cells of N px, count, sum, mean,
