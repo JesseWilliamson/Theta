@@ -6,6 +6,11 @@ All notable changes to Theta (called Quarry before 0.1.0-alpha.4) are documented
 
 ## [Unreleased]
 
+## [0.1.0-alpha.11] - 2026-12-03
+
+Fixes connecting to MySQL and MariaDB over SSH (and over TLS in general), adds shared SSH configurations,
+reworks the Helix keymap to follow Helix, and adds map layers with on-the-fly tiling.
+
 ### Added
 
 - Map layers have a kind, as in deck.gl: *Auto*, *Points* (radius, size by column), *Heatmap* (Gaussian density with
@@ -781,7 +786,8 @@ Packaging and docs
 - The AppImage does not bundle the Vulkan or Wayland libraries.
 - The map basemap needs network access (cached tiles still draw offline).
 
-[Unreleased]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.10...HEAD
+[Unreleased]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.11...HEAD
+[0.1.0-alpha.11]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.8...v0.1.0-alpha.9
 [0.1.0-alpha.8]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.7...v0.1.0-alpha.8
