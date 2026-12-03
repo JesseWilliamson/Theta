@@ -309,7 +309,7 @@ pub async fn introspect(client: &Client, kind: DatabaseKind) -> Result<Catalog> 
             unique: r.get(2),
             primary: r.get(3),
             method: Some(r.get(4)),
-            definition: Some(r.get(5)),
+            definition: r.get::<_, Option<String>>(5),
             columns: r.get::<_, Option<Vec<String>>>(6).unwrap_or_default(),
             predicate: r.get(7),
             has_expressions: r.get(8),

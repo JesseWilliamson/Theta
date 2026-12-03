@@ -40,6 +40,7 @@ reworks the Helix keymap to follow Helix, and adds map layers with on-the-fly ti
 
 ### Fixed
 
+- Reading a PostgreSQL schema no longer panics when an index is dropped while the schema is being read.
 - Helix `alt-o` did nothing. It, `alt-i`, `alt-I`, `alt-p`, `alt-n`, `alt-a`, `alt-e` and `alt-b` now expand,
   shrink and walk a structural tree of the SQL (statements, clauses, item lists, calls, groups), also in
   unfinished statements.
