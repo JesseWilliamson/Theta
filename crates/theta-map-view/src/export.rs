@@ -1,6 +1,11 @@
 //! Clipboard and export text produced from the panel's state.
 
 use crate::core::Core;
+use crate::deckgl::{DeckIn, DeckLayerIn};
+use crate::layers::{Legend, LegendBody, default_rgb, heat_legend};
+use crate::ramp::PaletteId;
+use crate::style::{BinValue, LayerKind};
+use crate::world::Mode;
 use theta_geo::{Coord, Crs, Feature, guess_crs, to_geojson_feature_collection, to_lon_lat};
 
 /// Pretty-printed FeatureCollection of the visible layers. Coordinates are reprojected to
@@ -34,6 +39,71 @@ pub fn geojson(core: &Core) -> String {
         items.push((Feature::new(geom, Some(4326)), props));
     }
     serde_json::to_string_pretty(&to_geojson_feature_collection(&items)).unwrap_or_default()
+}
+
+/// What the deck.gl export is built from, or why there is nothing to export.
+pub fn deck_input(core: &Core, title: &str) -> Result<DeckIn, String> {
+    if core.is_empty() {
+        return Err("There is nothing on the map to export.".into());
+    }
+    let crate::camera::Camera::Geo(view) = core.camera else {
+        return Err("deck.gl needs geographic data. This result has no known SRID, so it cannot be placed on a world map.".into());
+    };
+    if core.prepared.mode != Mode::Geographic {
+        return Err("deck.gl needs geographic data. This result has no known SRID, so it cannot be placed on a world map.".into());
+    }
+    let dark = core.ls.dark;
+    let mut layers = Vec::new();
+    let mut legends: Vec<Legend> = Vec::new();
+    for (li, l) in core.layers.iter().enumerate() {
+        let st = core.style(li).clone();
+        let rt = core.ls.rt.get(li).cloned().unwrap_or_default();
+        let colors = if rt.coloring.colors.is_empty() { vec![default_rgb(li, dark)] } else { rt.coloring.colors.clone() };
+        let dest = st.arcs.dest.as_ref().and_then(|n| core.layers.iter().position(|o| &o.name == n)).filter(|d| *d != li);
+        if l.visible {
+            match st.kind {
+                LayerKind::Auto | LayerKind::Points | LayerKind::Lines | LayerKind::Arcs => legends.extend(rt.coloring.legend.clone()),
+                LayerKind::Heatmap => legends.push(heat_legend(&st.heatmap, st.heatmap.weight.as_deref())),
+                LayerKind::Hexagons | LayerKind::Grid => {
+                    let b = &st.bins;
+                    legends.push(Legend {
+                        title: match (b.value, &b.column) {
+                            (BinValue::Count, _) | (_, None) => "Count".to_string(),
+                            (v, Some(c)) => format!("{} of {c}", v.label()),
+                        },
+                        body: LegendBody::Gradient {
+                            colors: PaletteId::classes(b.palette, 12, b.reversed),
+                            low: "Low".into(),
+                            high: "High".into(),
+                        },
+                    });
+                }
+                LayerKind::Clusters | LayerKind::Labels => {}
+            }
+        }
+        layers.push(DeckLayerIn {
+            name: l.name.clone(),
+            visible: l.visible,
+            style: st,
+            columns: l.columns.clone(),
+            only_points: rt.only_points,
+            colors,
+            dest,
+        });
+    }
+    Ok(DeckIn {
+        prepared: core.prepared.clone(),
+        source: core.source.clone(),
+        class_of: core.ls.class_of.clone(),
+        width_of: core.ls.width_of.clone(),
+        radius_of: core.ls.radius_of.clone(),
+        layers,
+        legends,
+        basemap: core.basemap_info.clone(),
+        view: [view.center[0], view.center[1], view.zoom],
+        dark,
+        title: title.to_string(),
+    })
 }
 
 /// "Copy coordinates" text: `lon, lat` with 6 decimals (about 0.1 m), or the planar pair as is.

@@ -176,6 +176,33 @@ pub fn radii(style: &LayerStyle, layer_idx: usize, columns: &[String], prep: &Pr
     }
 }
 
+/// Per-feature stroke width in px for Lines and Arcs: `base`, or scaled linearly between the
+/// column's smallest and largest value when `by` names a known numeric column.
+#[allow(clippy::too_many_arguments)]
+pub fn widths(by: Option<&crate::style::WidthBy>, base: f32, layer_idx: usize, columns: &[String], prep: &Prepared, src: &[MapFeature], out: &mut [f32]) {
+    let by = by.and_then(|w| columns.iter().position(|c| *c == w.column).map(|c| (c, w)));
+    let own: Vec<usize> = prep.features.iter().enumerate().filter(|(_, f)| f.layer == layer_idx).map(|(i, _)| i).collect();
+    let Some((col, w)) = by else {
+        own.iter().for_each(|&i| out[i] = base);
+        return;
+    };
+    let val = |i: usize| src[prep.features[i].src].values.get(col).and_then(|v| v.num());
+    let (lo, hi) = own.iter().filter_map(|&i| val(i)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    for &i in &own {
+        out[i] = scaled(val(i), lo, hi, w.min_px, w.max_px);
+    }
+}
+
+/// `x` mapped linearly from `lo..=hi` onto `min..=max` (the middle when the range is empty,
+/// `min` for a missing value).
+pub fn scaled(x: Option<f64>, lo: f64, hi: f64, min: f32, max: f32) -> f32 {
+    match x {
+        Some(x) if hi > lo => min + (max - min) * ((x - lo) / (hi - lo)) as f32,
+        Some(_) => (min + max) / 2.0,
+        None => min,
+    }
+}
+
 /// Legend of a hexagon or grid result.
 pub fn bins_legend(r: &BinResult, column: Option<&str>) -> Legend {
     let title = match (r.what, column) {
@@ -333,6 +360,18 @@ mod tests {
         assert_eq!(r, vec![2.0, 7.0, 12.0, 2.0]);
         radii(&LayerStyle::default(), 0, &l.columns, &p, &f, &mut r);
         assert!(r.iter().all(|x| *x == 5.0));
+    }
+
+    #[test]
+    fn width_scales_between_min_and_max_and_defaults_to_the_base() {
+        let (l, f, p) = feats(&[(num(0.0), text("a")), (num(10.0), text("a")), (MapValue::Null, text("a"))]);
+        let by = crate::style::WidthBy { column: "n".into(), min_px: 1.0, max_px: 9.0 };
+        let mut w = vec![0f32; 3];
+        widths(Some(&by), 2.0, 0, &l.columns, &p, &f, &mut w);
+        assert_eq!(w, vec![1.0, 9.0, 1.0]);
+        widths(None, 2.0, 0, &l.columns, &p, &f, &mut w);
+        assert!(w.iter().all(|x| *x == 2.0));
+        assert_eq!(scaled(Some(3.0), 3.0, 3.0, 2.0, 6.0), 4.0);
     }
 
     #[test]

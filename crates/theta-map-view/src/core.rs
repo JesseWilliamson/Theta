@@ -518,7 +518,11 @@ impl Core {
             for &id in &ids {
                 let id = id as usize;
                 let f = &self.prepared.features[id];
-                if !self.layer_visible(f) || self.kind(f.layer).is_aggregate() || !self.kept_in_tiles(id) {
+                if !self.layer_visible(f)
+                    || self.kind(f.layer).is_aggregate()
+                    || self.kind(f.layer).is_overlay()
+                    || !self.kept_in_tiles(id)
+                {
                     continue;
                 }
                 if self.prepared.mode == Mode::Geographic && !drawn_at(&f.bbox, k, window) {

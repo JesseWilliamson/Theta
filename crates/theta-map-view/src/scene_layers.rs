@@ -6,7 +6,7 @@ use crate::core::Core;
 use crate::layerstate::AggState;
 use crate::scene::{
     CIRCLE_LIMIT, CellGrid, Cx, MARGIN, MIN_POLY_HALF, Meshes, SlotInfo, Strokes, circle, fill_path, line_pieces,
-    paint_text, polygon_rings, square_half,
+    paint_text, polygon_rings, square_half, stroke_path,
 };
 use crate::style::LayerKind;
 use crate::tiler::{Shape, Tile, TileId, TileJob, TileKey, TileOpts};
@@ -278,6 +278,7 @@ fn draw_tile(
             let slot = core.slot(*fid as usize);
             let col = info.color(slot);
             match shape {
+                Shape::Poly(_) if st.kind == LayerKind::Lines => {}
                 Shape::Poly(rings) => {
                     let rings = polygon_rings(cx, k, rings, buf);
                     let Some(ext) = rings.first() else { continue };
@@ -302,8 +303,13 @@ fn draw_tile(
                     }
                 }
                 Shape::Line(l) => {
+                    let own_width = (st.kind == LayerKind::Lines && st.lines.width_by.is_some())
+                        .then(|| core.ls.width_of[*fid as usize]);
                     for piece in line_pieces(cx, k, l, buf) {
-                        lines.add(cx, slot, &piece, false, col.opacity(op), window);
+                        match own_width {
+                            Some(w) => stroke_path(cx, &piece, false, w, col.opacity(op), window),
+                            None => lines.add(cx, slot, &piece, false, col.opacity(op), window),
+                        }
                     }
                 }
             }
@@ -325,7 +331,7 @@ fn draw_tile(
     boxes.flush(|s| info.color(s).opacity(0.85 * op), window);
     outlines.flush(|s| info.color(s).opacity(op.max(0.3)), window);
     lines.flush(|s| info.color(s).opacity(op), window);
-    for (fid, c) in &tile.points {
+    for (fid, c) in tile.points.iter().filter(|_| st.kind != LayerKind::Lines) {
         if let Some(b) = &cull
             && (c[0] < b.min[0] || c[0] > b.max[0] || c[1] < b.min[1] || c[1] > b.max[1])
         {

@@ -1441,7 +1441,11 @@ impl Workspace {
                 self.map_badge = Some(g.features.len());
                 // The features are shared, not copied: a 500,000-row result must not stall this thread.
                 let (layers, features) = (g.layers.clone(), g.features.clone());
-                self.map.update(cx, |m, cx| m.set_features(layers, features, window, cx));
+                let info = self.map_row_info(id, index, cx);
+                self.map.update(cx, |m, cx| {
+                    m.set_features(layers, features, window, cx);
+                    m.set_row_info(info, cx);
+                });
             }
             None => {
                 self.map_badge = None;
@@ -1449,6 +1453,24 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// How much of the result the map has: the row limit's cut, and the catalogue's row estimate
+    /// when the statement reads one table.
+    fn map_row_info(&self, id: u64, index: usize, cx: &Context<Self>) -> Option<theta_map_view::RowInfo> {
+        let item = self.consoles.get(&id)?.results.get(index)?;
+        let estimate = item.meta.editable.as_ref().and_then(|t| {
+            let conn = self.tabs.iter().find(|x| x.id == id)?.connection_id.clone()?;
+            let cat = self.store.read(cx).catalog(&conn)?;
+            cat.find_table(t.schema.as_deref(), &t.table)?.1.row_estimate
+        });
+        Some(theta_map_view::RowInfo {
+            loaded: item.result.rows.len(),
+            more: item.result.truncated,
+            estimate,
+            loading: false,
+            capped: item.meta.load_cap_reached,
+        })
     }
 
     pub(super) fn detect_geometry(
@@ -1861,6 +1883,29 @@ impl Workspace {
                 self.save_text_file("result.geojson".into(), text, "Exported GeoJSON".into(), window, cx)
             }
             MapEvent::CopyText(_) => {}
+            MapEvent::LoadAll => self.load_all_active(window, cx),
+            MapEvent::Notice(text) => self.notify(NoticeKind::Info, text, window, cx),
+            MapEvent::DeckHtml { html, open, warning } => {
+                if let Some(w) = warning {
+                    self.notify(NoticeKind::Warning, w, window, cx);
+                }
+                if open {
+                    match theta_map_view::write_deck_page(&html) {
+                        Ok(path) => cx.open_url(&theta_map_view::file_url(&path)),
+                        Err(e) => {
+                            let p = std::path::PathBuf::from("the cache folder");
+                            self.notify(
+                                NoticeKind::Error,
+                                theta_core::friendly::io_message(&e, &p, theta_core::friendly::IoOp::Write),
+                                window,
+                                cx,
+                            )
+                        }
+                    }
+                } else {
+                    self.save_text_file("map.html".into(), html, "Exported deck.gl page".into(), window, cx);
+                }
+            }
         }
     }
 

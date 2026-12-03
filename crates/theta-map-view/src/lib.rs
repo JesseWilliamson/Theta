@@ -12,18 +12,22 @@
 //! * [`panel`]: the GPUI entity, [`MapPanel`].
 
 mod agg;
+mod arc;
 pub mod basemap;
 mod camera;
 mod classify;
 mod clip;
 mod core;
+mod deckgl;
 mod decode;
 mod export;
 mod grid;
 mod index;
+mod layer_rows;
 mod layers;
 mod layers_ui;
 mod layerstate;
+mod labels;
 mod layout;
 mod loader;
 mod lod;
@@ -36,6 +40,7 @@ mod perf_tests;
 mod props;
 mod ramp;
 mod scene;
+mod scene_extra;
 mod scene_layers;
 mod style;
 mod tiler;
@@ -43,7 +48,8 @@ mod tiles;
 mod world;
 
 pub use classify::Method as ClassMethod;
-pub use model::{MapEvent, MapFeature, MapLayer, MapValue};
+pub use deckgl::{DECK_SRI, DECK_VERSION, MAPLIBRE_CSS_SRI, MAPLIBRE_JS_SRI, MAPLIBRE_VERSION, file_url, write_deck_page};
+pub use model::{MapEvent, MapFeature, MapLayer, MapValue, RowInfo};
 pub use ramp::PaletteId;
-pub use style::{BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, Simplify, TilingMode};
+pub use style::{MapDefaults, BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, Simplify, TilingMode};
 pub use panel::{LayerPerf, MapPanel};

@@ -240,6 +240,8 @@ pub fn paint_map(
         crate::scene_layers::paint_aggregates(core, &cx, sz, window, app);
         crate::scene_layers::paint_tiled(core, &cx, sz, window, app);
         paint_features(core, &cx, sz, window);
+        crate::scene_extra::paint_arcs(core, &cx, sz, window);
+        crate::scene_extra::paint_labels(core, &cx, sz, window, app);
         crate::scene_layers::paint_boundaries(core, &cx, window, app);
         paint_measure(core, &cx, window);
     });
@@ -494,7 +496,7 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
     let slot_col = |s: usize| info.color(s);
     // Layers drawn by the tiler or as aggregates are not painted here.
     let legacy: Vec<bool> =
-        (0..core.layers.len()).map(|l| !core.is_tiled(l) && !core.kind(l).is_aggregate()).collect();
+        (0..core.layers.len()).map(|l| !core.is_tiled(l) && !core.kind(l).is_aggregate() && !core.kind(l).is_overlay()).collect();
     let is_legacy = |l: usize| legacy.get(l).copied().unwrap_or(true);
     // Nothing to do (and no 500,000-id index walk to throw away) when every visible layer is
     // drawn by the tiler or as an aggregate.
@@ -631,7 +633,7 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
         let mut lines = Strokes::new(info.widths(core, 0.5));
         for &id in visible {
             let f = &core.prepared.features[id];
-            if !f.kinds.lines || core.kind(f.layer) != LayerKind::Auto {
+            if !f.kinds.lines || !matches!(core.kind(f.layer), LayerKind::Auto | LayerKind::Lines) {
                 continue;
             }
             let slot = core.slot(id);
@@ -642,10 +644,16 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
             let vertices = f.vertices;
             let op = core.style(f.layer).opacity;
             let geom = core.lod.pick(level, id, &core.prepared.features[id].geom, vertices);
+            // A width-by-column line is stroked on its own: the batches share one width per colour.
+            let own_width = (core.kind(f.layer) == LayerKind::Lines && core.style(f.layer).lines.width_by.is_some())
+                .then(|| core.ls.width_of[id]);
             for_each_part(&geom, &mut |part| {
                 if let Part::Line(l) = part {
                     for piece in line_pieces(cx, k, l, &mut buf) {
-                        lines.add(cx, slot, &piece, false, slot_col(slot).opacity(op), window);
+                        match own_width {
+                            Some(w) => stroke_path(cx, &piece, false, w, slot_col(slot).opacity(op), window),
+                            None => lines.add(cx, slot, &piece, false, slot_col(slot).opacity(op), window),
+                        }
                     }
                 }
             });
@@ -659,7 +667,7 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
         for &id in visible {
             let f = &core.prepared.features[id];
             let scatter = core.kind(f.layer) == LayerKind::Points;
-            if !f.kinds.points && !scatter {
+            if (!f.kinds.points && !scatter) || core.kind(f.layer) == LayerKind::Lines {
                 continue;
             }
             let slot = core.slot(id);

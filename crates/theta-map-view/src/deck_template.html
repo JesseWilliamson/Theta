@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en" data-theme="%%THEME%%">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%%TITLE%%</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@%%MAPLIBRE_VERSION%%/dist/maplibre-gl.css" integrity="%%MAPLIBRE_CSS_SRI%%" crossorigin="anonymous">
+<style>
+:root { --bg:#ffffff; --fg:#1f2328; --muted:#656d76; --border:#d0d7de; --panel:rgba(255,255,255,.94); --accent:#2f6fed; }
+:root[data-theme="dark"] { --bg:#14161a; --fg:#e6e8eb; --muted:#9aa3ad; --border:#2f353d; --panel:rgba(26,29,34,.94); --accent:#6ea2ff; }
+html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+#map { position:absolute; inset:0; }
+.card { position:absolute; background:var(--panel); border:1px solid var(--border); border-radius:8px; box-shadow:0 4px 18px rgba(0,0,0,.18); padding:8px 10px; }
+#layers { top:10px; right:10px; min-width:170px; max-width:min(300px, calc(100vw - 40px)); }
+#layers h2, #legend h2 { margin:0 0 4px; font-size:11px; font-weight:600; letter-spacing:.04em; text-transform:uppercase; color:var(--muted); }
+#layers label { display:flex; align-items:center; gap:8px; padding:3px 0; cursor:pointer; }
+#layers .sw { width:10px; height:10px; border-radius:50%; flex:none; }
+#layers .n { color:var(--muted); margin-left:auto; padding-left:12px; font-variant-numeric:tabular-nums; }
+#layers .note { color:var(--muted); font-size:11px; margin:0 0 2px 26px; }
+#legend { left:10px; bottom:30px; max-width:min(280px, calc(100vw - 40px)); max-height:45vh; overflow:auto; }
+#legend section + section { margin-top:8px; padding-top:8px; border-top:1px solid var(--border); }
+#legend .row { display:flex; align-items:center; gap:8px; padding:1px 0; }
+#legend .sw { width:12px; height:12px; border-radius:3px; flex:none; }
+#legend .bar { height:10px; border-radius:3px; min-width:150px; }
+#legend .ends { display:flex; justify-content:space-between; color:var(--muted); font-size:11px; margin-top:2px; }
+#tip { position:absolute; pointer-events:none; display:none; z-index:5; max-width:340px; background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:6px 8px; box-shadow:0 4px 14px rgba(0,0,0,.2); }
+#tip b { display:block; margin-bottom:2px; }
+#tip div.kv { display:flex; gap:8px; } #tip .k { color:var(--muted); flex:none; } #tip .v { overflow-wrap:anywhere; }
+#err { position:absolute; inset:0; display:none; align-items:center; justify-content:center; text-align:center; padding:24px; z-index:9; background:var(--bg); }
+.maplibregl-ctrl-attrib { font-size:11px; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="layers" class="card"></div>
+<div id="legend" class="card" hidden></div>
+<div id="tip"></div>
+<div id="err"><div><h2>The map libraries did not load</h2><p>This page loads deck.gl and MapLibre from the jsDelivr CDN. Check the connection and reload.</p></div></div>
+<script id="spec" type="application/json">%%SPEC%%</script>
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@%%MAPLIBRE_VERSION%%/dist/maplibre-gl.js" integrity="%%MAPLIBRE_JS_SRI%%" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/deck.gl@%%DECK_VERSION%%/dist.min.js" integrity="%%DECK_SRI%%" crossorigin="anonymous"></script>
+<script>
+"use strict";
+(function () {
+  var SPEC = JSON.parse(document.getElementById("spec").textContent);
+  var $ = function (id) { return document.getElementById(id); };
+  if (typeof maplibregl === "undefined" || typeof deck === "undefined") { $("err").style.display = "flex"; return; }
+
+  var dark = SPEC.dark;
+  var enabled = {};          // layer id -> shown
+  SPEC.layers.forEach(function (L) { enabled[L.id] = L.visible; });
+  var zoom = SPEC.view.zoom;
+
+  function rgba(c, a) { return [c[0], c[1], c[2], Math.round(255 * a)]; }
+  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
+  function idx(n) { var a = new Array(n); for (var i = 0; i < n; i++) a[i] = i; return a; }
+
+  // Layer builders: Theta's layer model mapped onto deck.gl layers.
+  function build(L) {
+    var P = L.props, D = L.data, op = P.opacity;
+    var base = { id: L.id, pickable: true, opacity: op, visible: enabled[L.id] && (L.minZoom == null || zoom >= L.minZoom) };
+    var cls = function (i) { return L.palette[D.cls ? D.cls[i] : 0]; };
+    switch (L.cls) {
+      case "GeoJsonLayer": {
+        var strokeOnly = P.strokeOnly;
+        return new deck.GeoJsonLayer(Object.assign(base, {
+          data: D.fc, filled: !strokeOnly && P.filled, stroked: true,
+          getFillColor: function (f) { return rgba(f.properties._c, P.fillAlpha); },
+          getLineColor: function (f) { return rgba(f.properties._c, 1); },
+          getLineWidth: function (f) { return f.properties._w; },
+          lineWidthUnits: "pixels", lineWidthMinPixels: 0.5,
+          getPointRadius: function (f) { return f.properties._r; },
+          pointRadiusUnits: "pixels", pointRadiusMinPixels: 1.5
+        }));
+      }
+      case "ScatterplotLayer": {
+        var n = D.n;
+        return new deck.ScatterplotLayer(Object.assign(base, {
+          data: idx(n), getPosition: function (i) { return [D.lon[i], D.lat[i]]; },
+          getFillColor: function (i) { return rgba(cls(i), 1); },
+          getRadius: function (i) { return D.r ? D.r[i] : P.radius; },
+          radiusUnits: "pixels", radiusMinPixels: 1, stroked: true,
+          getLineColor: [255, 255, 255, 220], lineWidthMinPixels: 1, lineWidthUnits: "pixels",
+          updateTriggers: {}
+        }));
+      }
+      case "HeatmapLayer":
+        return new deck.HeatmapLayer(Object.assign(base, {
+          data: idx(D.n), getPosition: function (i) { return [D.lon[i], D.lat[i]]; },
+          getWeight: function (i) { return D.w ? (D.w[i] == null ? 0 : D.w[i]) : 1; },
+          radiusPixels: P.radiusPixels, intensity: P.intensity, threshold: P.threshold,
+          colorRange: P.colorRange, aggregation: "SUM"
+        }));
+      case "HexagonLayer": {
+        var hw = D.w;
+        return new deck.HexagonLayer(Object.assign(base, {
+          data: idx(D.n), getPosition: function (i) { return [D.lon[i], D.lat[i]]; },
+          getColorWeight: function (i) { return hw ? (hw[i] == null ? 0 : hw[i]) : 1; },
+          colorAggregation: P.aggregation, getElevationWeight: function () { return 1; },
+          radius: P.radius, coverage: P.coverage, extruded: false, colorRange: P.colorRange,
+          material: false
+        }));
+      }
+      case "ScreenGridLayer": {
+        var gw = D.w;
+        return new deck.ScreenGridLayer(Object.assign(base, {
+          data: idx(D.n), getPosition: function (i) { return [D.lon[i], D.lat[i]]; },
+          getWeight: function (i) { return gw ? (gw[i] == null ? 0 : gw[i]) : 1; },
+          cellSizePixels: P.cellSizePixels, aggregation: P.aggregation, colorRange: P.colorRange
+        }));
+      }
+      case "ArcLayer":
+        return new deck.ArcLayer(Object.assign(base, {
+          data: idx(D.n),
+          getSourcePosition: function (i) { return [D.lon[i], D.lat[i]]; },
+          getTargetPosition: function (i) { return [D.lon2[i], D.lat2[i]]; },
+          getSourceColor: function (i) { return rgba(cls(i), 0.85); },
+          getTargetColor: function (i) { return rgba(cls(i), 0.85); },
+          getWidth: function (i) { return D.w ? D.w[i] : P.width; },
+          widthUnits: "pixels", greatCircle: true
+        }));
+      case "TextLayer": {
+        var props = Object.assign(base, {
+          data: idx(D.n), getPosition: function (i) { return [D.lon[i], D.lat[i]]; },
+          getText: function (i) { return D.text[i]; },
+          getSize: P.size, sizeUnits: "pixels",
+          getColor: dark ? [235, 238, 242, 255] : [24, 28, 33, 255],
+          background: true, getBackgroundColor: dark ? [20, 22, 26, 200] : [255, 255, 255, 200],
+          backgroundPadding: [3, 1], getTextAnchor: P.anchor, getAlignmentBaseline: "center",
+          getPixelOffset: P.anchor === "start" ? [8, 0] : [0, 0],
+          fontFamily: "system-ui, sans-serif", characterSet: "auto"
+        });
+        if (deck.CollisionFilterExtension) {
+          props.extensions = [new deck.CollisionFilterExtension()];
+          props.collisionEnabled = true;
+          props.getCollisionPriority = function (i) { return D.prio ? D.prio[i] : 0; };
+          props.collisionTestProps = { sizeScale: 1.2 };
+        }
+        return new deck.TextLayer(props);
+      }
+    }
+    return null;
+  }
+
+  var map = new maplibregl.Map({
+    container: "map", style: SPEC.style, center: [SPEC.view.lon, SPEC.view.lat], zoom: SPEC.view.zoom - 1,
+    attributionControl: { compact: false, customAttribution: SPEC.attribution || undefined },
+    maxPitch: 0, dragRotate: false
+  });
+  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+  var overlay = new deck.MapboxOverlay({ interleaved: false, layers: [], getTooltip: tooltip });
+  map.addControl(overlay);
+
+  function layers() { return SPEC.layers.map(build).filter(Boolean); }
+  function refresh() { overlay.setProps({ layers: layers() }); }
+  map.on("load", refresh);
+  map.on("zoom", function () {
+    var z = map.getZoom() + 1, was = zoom; zoom = z;
+    if (SPEC.layers.some(function (L) { return L.minZoom != null && (was >= L.minZoom) !== (z >= L.minZoom); })) refresh();
+  });
+
+  // Tooltip: the row's properties.
+  var tip = $("tip");
+  function tooltip(info) {
+    if (!info || !info.layer || info.index < 0) { tip.style.display = "none"; return null; }
+    var L = SPEC.layers.filter(function (l) { return l.id === info.layer.id; })[0];
+    var html = "";
+    if (L && L.cls === "GeoJsonLayer" && info.object && info.object.properties) {
+      var p = info.object.properties;
+      html = card(p._label, L.name, Object.keys(p).filter(function (k) { return k.charAt(0) !== "_"; }).map(function (k) { return [k, p[k]]; }));
+    } else if (L && L.tip && typeof info.object === "number") {
+      var row = L.tip.rows[info.object] || [];
+      html = card(L.tip.labels ? L.tip.labels[info.object] : null, L.name, L.tip.cols.map(function (c, j) { return [c, row[j]]; }).filter(function (kv) { return kv[1] != null && kv[1] !== ""; }));
+    } else if (info.object && info.object.count != null) {
+      html = card(info.object.count + " feature" + (info.object.count === 1 ? "" : "s"), L ? L.name : "", []);
+    } else if (info.object && info.object.cellCount != null) {
+      html = card(info.object.cellCount + " feature" + (info.object.cellCount === 1 ? "" : "s"), L ? L.name : "", []);
+    } else if (typeof info.object === "number" && L) {
+      html = card("Row " + (L.rows ? L.rows[info.object] + 1 : info.object + 1), L.name, []);
+    }
+    if (!html) { tip.style.display = "none"; return null; }
+    tip.innerHTML = html; tip.style.display = "block";
+    var x = Math.min(info.x + 14, window.innerWidth - tip.offsetWidth - 8), y = Math.min(info.y + 14, window.innerHeight - tip.offsetHeight - 8);
+    tip.style.left = Math.max(4, x) + "px"; tip.style.top = Math.max(4, y) + "px";
+    return null;
+  }
+  function card(title, layer, kv) {
+    var h = "<b>" + esc(title == null || title === "" ? layer : title) + "</b>";
+    kv.slice(0, 14).forEach(function (p) { h += '<div class="kv"><span class="k">' + esc(p[0]) + '</span><span class="v">' + esc(p[1]) + "</span></div>"; });
+    return h;
+  }
+
+  // Layer toggle.
+  var panel = $("layers"), ph = "<h2>Layers</h2>";
+  SPEC.layers.forEach(function (L, i) {
+    var c = L.swatch;
+    ph += '<label><input type="checkbox" data-i="' + i + '"' + (L.visible ? " checked" : "") + '><span class="sw" style="background:rgb(' + c.join(",") + ')"></span>' + esc(L.name) + " <span class=\"n\">" + esc(L.kind) + "</span></label>";
+    if (L.note) ph += '<div class="note">' + esc(L.note) + "</div>";
+  });
+  panel.innerHTML = ph;
+  panel.addEventListener("change", function (e) {
+    var i = e.target.getAttribute("data-i"); if (i == null) return;
+    enabled[SPEC.layers[+i].id] = e.target.checked; refresh();
+  });
+
+  // Legend.
+  var lg = $("legend");
+  if (SPEC.legends.length) {
+    var lh = "";
+    SPEC.legends.forEach(function (g) {
+      lh += "<section><h2>" + esc(g.title) + "</h2>";
+      if (g.classes) g.classes.forEach(function (c) { lh += '<div class="row"><span class="sw" style="background:rgb(' + c[0].join(",") + ')"></span>' + esc(c[1]) + "</div>"; });
+      else lh += '<div class="bar" style="background:linear-gradient(90deg,' + g.gradient.map(function (c) { return "rgb(" + c.join(",") + ")"; }).join(",") + ')"></div><div class="ends"><span>' + esc(g.low) + "</span><span>" + esc(g.high) + "</span></div>";
+      lh += "</section>";
+    });
+    lg.innerHTML = lh; lg.hidden = false;
+  }
+  window.__theta = { map: map, overlay: overlay, spec: SPEC, ready: function () { return map.loaded(); } };
+})();
+</script>
+</body>
+</html>

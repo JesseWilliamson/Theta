@@ -31,6 +31,8 @@ actions!(
         RunOnSeveral,
         CopyCellValue,
         LoadAllRows,
+        OpenMapInDeckGl,
+        ExportMapDeckHtml,
         RefreshResults,
         // Command surfaces
         OpenCommandPalette,

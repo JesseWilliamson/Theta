@@ -104,6 +104,9 @@ impl Workspace {
             RunInfo { console: id, started: Instant::now(), cancelled: false, failed: false },
         );
         grid.update(cx, |g, cx| g.set_loading_all(what == Rerun::LoadAll, cx));
+        if what == Rerun::LoadAll {
+            self.map.update(cx, |m, cx| m.set_loading_all(true, cx));
+        }
         if what == Rerun::Refresh {
             grid.update(cx, |g, cx| g.set_loading(true, cx));
         }
@@ -128,6 +131,7 @@ impl Workspace {
                     g.set_loading_all(false, cx);
                     g.set_loading(false, cx);
                 });
+                this.map.update(cx, |m, cx| m.set_loading_all(false, cx));
                 let shown = submitted.rows.len();
                 match res {
                     Ok(out) => {

@@ -83,4 +83,33 @@ pub enum MapEvent {
     ExportGeoJson(String),
     /// Text that was already placed on the clipboard (informational).
     CopyText(String),
+    /// The user chose "Load all" on the Map's row notice (same command as the grid's).
+    LoadAll,
+    /// A standalone deck.gl page: save it (`open: false`) or write it to the cache and open it in
+    /// the browser (`open: true`). `warning` says when the page is big.
+    DeckHtml {
+        /// The page.
+        html: String,
+        /// Open in the browser instead of asking where to save.
+        open: bool,
+        /// A sentence about the size, when it is large.
+        warning: Option<String>,
+    },
+    /// Something the user should be told (a refused export, say).
+    Notice(String),
+}
+
+/// How much of the result the map shows, so it can offer to load the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowInfo {
+    /// Rows loaded.
+    pub loaded: usize,
+    /// The result stops at the row limit: more rows exist.
+    pub more: bool,
+    /// The catalogue's estimate of all rows, when the statement is a plain table read.
+    pub estimate: Option<u64>,
+    /// Load all is running.
+    pub loading: bool,
+    /// Load all ran and hit its cap.
+    pub capped: bool,
 }

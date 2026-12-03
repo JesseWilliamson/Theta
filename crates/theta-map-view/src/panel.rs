@@ -3,7 +3,8 @@
 use crate::core::{Core, grid_spec};
 use crate::layout::card_origin;
 use crate::measure_tool::format_units;
-use crate::model::{MapEvent, MapFeature, MapLayer};
+use crate::model::{MapEvent, MapFeature, MapLayer, RowInfo};
+use crate::style::{LayerStyle, MapDefaults};
 use crate::layers::{Legend, LegendBody};
 use crate::palette::layer_color;
 use crate::props::card_rows;
@@ -21,10 +22,11 @@ use gpui_kit::{
     AnyElement, App, AsyncApp, ClipboardItem, Context, CursorStyle, DispatchPhase, EventEmitter, FocusHandle,
     FontWeight, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Render, ScrollDelta,
-    ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas, div, hsla,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas, div, hsla,
     px,
 };
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -70,6 +72,16 @@ pub struct MapPanel {
     pub(crate) layers_open: bool,
     /// Layer shown in the Layers panel.
     pub(crate) sel_layer: usize,
+    /// Cursor of the Layers panel's keyboard navigation (see `layers_ui::targets`).
+    pub(crate) panel_cursor: usize,
+    /// The keyboard drives the panel (the focus ring is shown).
+    pub(crate) panel_kbd: bool,
+    pub(crate) layers_scroll: ScrollHandle,
+    /// Styles the user set, by layer name, kept for the session so a new result with the same
+    /// geometry column comes up styled the same way.
+    pub(crate) saved_styles: HashMap<String, LayerStyle>,
+    /// How much of the result is loaded.
+    rows: Option<RowInfo>,
     menu: Option<ContextMenu>,
     /// A data set is being projected and indexed on a worker.
     preparing: Option<usize>,
@@ -89,11 +101,22 @@ fn current_basemap(cx: &App) -> crate::basemap::Basemap {
     b
 }
 
+/// The settings' map defaults as the layer model takes them.
+pub(crate) fn map_defaults(s: &Settings) -> MapDefaults {
+    MapDefaults {
+        heatmap_threshold: s.map_heatmap_threshold,
+        palette: MapDefaults::palette_from_id(&s.map_palette),
+        detail_px: s.map_tile_detail,
+        point_budget: s.map_point_budget,
+    }
+}
+
 impl MapPanel {
     /// A panel with no content (shows the empty state).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let core = Rc::new(RefCell::new(Core::new(theta_ui::settings::DEFAULT_TILE_URL.to_string())));
         core.borrow_mut().apply_basemap(&current_basemap(cx));
+        core.borrow_mut().set_defaults(map_defaults(Settings::get(cx)));
         let rx = core.borrow().tiles.loader.results.clone();
         let task = cx.spawn(async move |this, cx: &mut AsyncApp| {
             while let Ok(result) = rx.recv().await {
@@ -166,6 +189,11 @@ impl MapPanel {
             focus: cx.focus_handle(),
             layers_open: false,
             sel_layer: 0,
+            panel_cursor: 0,
+            panel_kbd: false,
+            layers_scroll: ScrollHandle::new(),
+            saved_styles: HashMap::new(),
+            rows: None,
             menu: None,
             preparing: None,
             build_gen: 0,
@@ -185,6 +213,12 @@ impl MapPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut layers = layers;
+        for l in &mut layers {
+            if l.style.is_none() {
+                l.style = self.saved_styles.get(&l.name).cloned();
+            }
+        }
         self.build_gen += 1;
         let gen_ = self.build_gen;
         self.preparing = Some(features.len());
@@ -208,10 +242,65 @@ impl MapPanel {
         cx.notify();
     }
 
+    /// Tell the map how much of the result it has, so it can offer "Load all".
+    pub fn set_row_info(&mut self, info: Option<RowInfo>, cx: &mut Context<Self>) {
+        if self.rows != info {
+            self.rows = info;
+            cx.notify();
+        }
+    }
+
+    /// Mark that "Load all" is running (or finished) without replacing the other row facts.
+    pub fn set_loading_all(&mut self, loading: bool, cx: &mut Context<Self>) {
+        if let Some(r) = &mut self.rows
+            && r.loading != loading
+        {
+            r.loading = loading;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn menu_close(&mut self) {
+        self.menu = None;
+    }
+
+    /// Export the visible layers as a standalone deck.gl page: save it, or open it in the browser.
+    pub fn export_deck(&mut self, open: bool, cx: &mut Context<Self>) {
+        let input = crate::export::deck_input(&self.core.borrow(), "Theta map");
+        let input = match input {
+            Ok(i) => i,
+            Err(m) => {
+                cx.emit(MapEvent::Notice(m));
+                return;
+            }
+        };
+        let bytes = crate::deckgl::estimate_bytes(&input);
+        let warning = match crate::deckgl::verdict(bytes) {
+            crate::deckgl::Verdict::Refuse(m) => {
+                cx.emit(MapEvent::Notice(m));
+                return;
+            }
+            crate::deckgl::Verdict::Warn(m) => Some(m),
+            crate::deckgl::Verdict::Ok => None,
+        };
+        // Writing a page of tens of megabytes takes seconds: off the UI thread.
+        let task = cx.background_executor().spawn(async move { crate::deckgl::build(&input) });
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let built = task.await;
+            this.update(cx, |_, cx| match built {
+                Ok(html) => cx.emit(MapEvent::DeckHtml { html, open, warning }),
+                Err(m) => cx.emit(MapEvent::Notice(m)),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Remove all content.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.build_gen += 1;
         self.preparing = None;
+        self.rows = None;
         self.core.borrow_mut().clear();
         self.layers_open = false;
         self.menu = None;
@@ -293,17 +382,27 @@ impl MapPanel {
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
             return;
         }
+        let modal = Settings::get(cx).keymap.is_modal();
         if k.modifiers.shift && k.key == "l" {
             // Shift-L opens the Layers panel (plain L pans right in the Helix keymap).
             if !self.core.borrow().is_empty() {
-                self.layers_open = !self.layers_open;
-                self.menu = None;
+                if self.layers_open {
+                    self.layers_open = false;
+                    cx.notify();
+                } else {
+                    self.open_layers(true, cx);
+                }
                 cx.stop_propagation();
-                cx.notify();
             }
             return;
         }
-        let modal = Settings::get(cx).keymap.is_modal();
+        if self.layers_open
+            && !self.core.borrow().is_empty()
+            && self.panel_key(k.key.as_str(), k.modifiers.shift, modal, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let key = k.key.as_str();
         let ch = k.key_char.as_deref().unwrap_or("");
         let handled = match key {
@@ -724,16 +823,33 @@ impl MapPanel {
                     .disabled(!has_data)
                     .selected(self.layers_open)
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.layers_open = !this.layers_open;
-                        this.menu = None;
-                        cx.notify();
+                        if this.layers_open {
+                            this.layers_open = false;
+                            cx.notify();
+                        } else {
+                            this.open_layers(false, cx);
+                        }
                     })),
             )
             .child(
-                tool_button("map-export", IconName::Download, "Export GeoJSON")
-                    .disabled(!has_data)
-                    .on_click(cx.listener(|this, _, _, cx| this.export(cx))),
+                tool_button("map-deck", IconName::ExternalLink, "Open in deck.gl")
+                    .disabled(!has_data || !geographic)
+                    .on_click(cx.listener(|this, _, _, cx| this.export_deck(true, cx))),
             )
+            .child({
+                let entity = cx.entity().downgrade();
+                tool_button("map-export", IconName::Download, "Export")
+                    .disabled(!has_data)
+                    .dropdown_menu(move |menu, _, _| {
+                        let (a, b) = (entity.clone(), entity.clone());
+                        menu.item(PopupMenuItem::new("GeoJSON\u{2026}").on_click(move |_, _, cx| {
+                            a.update(cx, |this, cx| this.export(cx)).ok();
+                        }))
+                        .item(PopupMenuItem::new("deck.gl HTML\u{2026}").on_click(move |_, _, cx| {
+                            b.update(cx, |this, cx| this.export_deck(false, cx)).ok();
+                        }))
+                    })
+            })
     }
 
     fn feature_card(&self, core: &Core, id: usize, t: &Theme, pinned: bool) -> AnyElement {
@@ -822,6 +938,51 @@ impl MapPanel {
                         },
                     ))),
             );
+        }
+        if let Some(info) = self.rows.filter(|r| r.more || r.capped || r.loading) {
+            let loaded = crate::layer_rows::thousands(info.loaded);
+            let text = if info.loading {
+                format!("Loading all rows\u{2026} {loaded} so far")
+            } else if info.capped {
+                format!("Showing the first {loaded} rows, the most Load all fetches")
+            } else {
+                match info.estimate {
+                    Some(m) if m as usize > info.loaded => {
+                        format!("Showing {loaded} of about {} rows", crate::layer_rows::thousands(m as usize))
+                    }
+                    _ => format!("Showing the first {loaded} rows; there are more"),
+                }
+            };
+            let can_load = info.more && !info.loading && !info.capped;
+            chips = chips.child(
+                chip(t)
+                    .child(Icon::new(IconName::Info).size(px(12.)).text_color(t.muted_fg))
+                    .child(text)
+                    .when(can_load, |d| {
+                        d.child(
+                            Button::new("map-load-all")
+                                .ghost()
+                                .xsmall()
+                                .label("Load all")
+                                .tooltip("Load all rows (Ctrl-Shift-L)")
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(MapEvent::LoadAll))),
+                        )
+                    }),
+            );
+        }
+        for (layer, zoom) in &core.ls.labels_waiting {
+            let name = core.layers.get(*layer).map_or("", |l| l.name.as_str());
+            chips = chips.child(chip(t).child(format!("Zoom in to level {zoom:.0} to see the labels of {name}")));
+        }
+        let mut thinned: Vec<_> = core.ls.thinned.iter().filter(|(l, (s, w))| *s < *w && core.layers.get(**l).is_some_and(|l| l.visible)).collect();
+        thinned.sort_by_key(|(l, _)| **l);
+        for (layer, (shown, wanted)) in thinned {
+            let name = core.layers.get(*layer).map_or("", |l| l.name.as_str());
+            chips = chips.child(chip(t).child(format!(
+                "{name}: showing {} of {} (point budget)",
+                crate::layer_rows::thousands(*shown),
+                crate::layer_rows::thousands(*wanted)
+            )));
         }
         if core.measuring && core.measure.points.is_empty() {
             chips = chips.child(
@@ -1177,6 +1338,7 @@ impl Render for MapPanel {
         let _ = window;
         let basemap = current_basemap(cx);
         self.core.borrow_mut().apply_basemap(&basemap);
+        self.core.borrow_mut().set_defaults(map_defaults(Settings::get(cx)));
 
         let empty = self.core.borrow().is_empty();
         let size = self.core.borrow().camera.size();

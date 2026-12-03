@@ -1315,6 +1315,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.results.update(cx, |r, cx| r.step(1, cx))))
             .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.results.update(cx, |r, cx| r.step(-1, cx))))
             .on_action(cx.listener(|this, _: &LoadAllRows, window, cx| this.load_all_active(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenMapInDeckGl, _, cx| this.map.update(cx, |m, cx| m.export_deck(true, cx))))
+            .on_action(cx.listener(|this, _: &ExportMapDeckHtml, _, cx| this.map.update(cx, |m, cx| m.export_deck(false, cx))))
             .on_action(
                 cx.listener(|this, _: &RefreshResults, window, cx| this.refresh_active_result(window, cx)),
             )

@@ -128,6 +128,16 @@ fn editor_reference(mode: KeymapMode) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// Palette ids of the map default and their names.
+const PALETTES: [(&str, &str); 6] =
+    [("auto", "Auto"), ("viridis", "Viridis"), ("magma", "Magma"), ("cividis", "Cividis"), ("blues", "Blues"), ("rdbu", "Red-Blue")];
+
+/// The palette id `delta` places from `current`, wrapping.
+fn step_palette(current: &str, delta: i32) -> String {
+    let i = PALETTES.iter().position(|p| p.0 == current).unwrap_or(0) as i32;
+    PALETTES[(i + delta).rem_euclid(PALETTES.len() as i32) as usize].0.to_string()
+}
+
 impl SettingsView {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let s = Settings::get(cx).clone();
@@ -455,6 +465,52 @@ impl SettingsView {
                     t => t,
                 }
             )))
+            .child(div().pt_3().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Layer defaults"))
+            .child(note("What new layers start with. Layers you have restyled keep their style.".to_string()))
+            .child(self.row(
+                "Heatmap above",
+                Some("Point layers with more features than this start as a heatmap"),
+                self.stepper(
+                    "map-heat",
+                    format!("{} points", s.map_heatmap_threshold),
+                    |s| s.map_heatmap_threshold = (s.map_heatmap_threshold / 2).max(100),
+                    |s| s.map_heatmap_threshold = (s.map_heatmap_threshold * 2).min(10_000_000),
+                ),
+                cx,
+            ))
+            .child(self.row(
+                "Palette",
+                Some("For colour by column, heatmaps and hexagons; Auto keeps each kind's own"),
+                self.stepper(
+                    "map-palette",
+                    PALETTES.iter().find(|p| p.0 == s.map_palette).map_or("Auto", |p| p.1).to_string(),
+                    |s| s.map_palette = step_palette(&s.map_palette, -1),
+                    |s| s.map_palette = step_palette(&s.map_palette, 1),
+                ),
+                cx,
+            ))
+            .child(self.row(
+                "Tile detail",
+                Some("How closely tiled lines and polygons follow the data; lower is finer"),
+                self.stepper(
+                    "map-detail",
+                    format!("{:.1} px", s.map_tile_detail),
+                    |s| s.map_tile_detail = ((s.map_tile_detail - 0.2) * 10.0).round() / 10.0,
+                    |s| s.map_tile_detail = ((s.map_tile_detail + 0.2) * 10.0).round() / 10.0,
+                ),
+                cx,
+            ))
+            .child(self.row(
+                "Point budget",
+                Some("Most points kept in one tile; arcs and labels draw an eighth of it"),
+                self.stepper(
+                    "map-budget",
+                    s.map_point_budget.to_string(),
+                    |s| s.map_point_budget = (s.map_point_budget / 2).max(500),
+                    |s| s.map_point_budget = (s.map_point_budget * 2).min(500_000),
+                ),
+                cx,
+            ))
             .child(div().pt_3().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Custom basemaps"))
             .child(note(
                 "XYZ templates with {z}, {x}, {y}, and optionally {s} (a/b/c) and {r}. Respect the provider's \
@@ -759,5 +815,18 @@ impl Render for SettingsView {
                     .pb_1()
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod map_palette_tests {
+    use super::*;
+
+    #[test]
+    fn palette_steps_wrap_in_both_directions() {
+        assert_eq!(step_palette("auto", 1), "viridis");
+        assert_eq!(step_palette("auto", -1), "rdbu");
+        assert_eq!(step_palette("rdbu", 1), "auto");
+        assert_eq!(step_palette("nonsense", 1), "viridis");
     }
 }

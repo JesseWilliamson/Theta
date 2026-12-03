@@ -5,7 +5,7 @@ use crate::agg::{AggDone, AggJob, AggOutput, AggSource, AggView, AggWorker, BinR
 use crate::camera::Transform;
 use crate::core::Core;
 use crate::layers::{ColStat, Coloring, Legend, bins_legend, color_layer, default_rgb, heat_legend, radii};
-use crate::style::{LayerKind, LayerStyle, tiling_enabled};
+use crate::style::{LayerKind, LayerStyle, MapDefaults, tiling_enabled};
 use crate::tiler::{CACHE_BYTES, Tile, TileCache, TileDone, TileKey, TilePool, TileSource, TileSpace};
 use crate::world::Mode;
 use gpui_kit::RenderImage;
@@ -101,6 +101,18 @@ pub struct LayerState {
     pub overlay: Vec<([f64; 4], String)>,
     /// Tiles requested but not yet built for the current view.
     pub tiles_missing: usize,
+    /// Stroke width per prepared feature (Lines and Arcs).
+    pub width_of: Vec<f32>,
+    /// Arc endpoints per Arcs layer with the style version they were built for.
+    pub arcs: HashMap<usize, (u64, Arc<Vec<crate::arc::ArcItem>>)>,
+    /// Layers whose style is the automatic one (so a change of the defaults still reaches them).
+    pub auto_style: Vec<bool>,
+    /// What new layers start with (Settings > Map).
+    pub defaults: MapDefaults,
+    /// Labels or arcs of the last frame that were thinned to the budget: `(shown, wanted)` per layer.
+    pub thinned: HashMap<usize, (usize, usize)>,
+    /// Visible Labels layers waiting for their minimum zoom: `(layer, zoom)`.
+    pub labels_waiting: Vec<(usize, f32)>,
 }
 
 impl Default for LayerState {
@@ -128,6 +140,12 @@ impl Default for LayerState {
             perf: Perf::default(),
             overlay: Vec::new(),
             tiles_missing: 0,
+            width_of: Vec::new(),
+            arcs: HashMap::new(),
+            auto_style: Vec::new(),
+            defaults: MapDefaults::default(),
+            thinned: HashMap::new(),
+            labels_waiting: Vec::new(),
         }
     }
 }
@@ -197,6 +215,44 @@ impl Core {
             columns: self.layers.iter().map(|l| l.columns.clone()).collect(),
         }));
         self.ls.style_version = vec![0; self.layers.len()];
+        self.ls.arcs.clear();
+        self.ls.thinned.clear();
+        self.ls.auto_style = vec![false; self.layers.len()];
+        self.apply_styles();
+    }
+
+    /// Take new defaults; layers that still have their automatic style are restyled with them.
+    pub fn set_defaults(&mut self, d: MapDefaults) {
+        if self.ls.defaults == d {
+            return;
+        }
+        self.ls.defaults = d;
+        let mut changed = false;
+        for li in 0..self.layers.len() {
+            if self.ls.auto_style.get(li).copied().unwrap_or(false) {
+                self.layers[li].style = None;
+                if let Some(v) = self.ls.style_version.get_mut(li) {
+                    *v += 1;
+                }
+                self.ls.agg_req.remove(&li);
+                changed = true;
+            }
+        }
+        if changed {
+            self.ls.last_plan.clear();
+            self.apply_styles();
+        }
+    }
+
+    /// Put `layer` back to the automatic style for its data and the current defaults.
+    pub fn reset_style(&mut self, layer: usize) {
+        let Some(l) = self.layers.get_mut(layer) else { return };
+        l.style = None;
+        if let Some(v) = self.ls.style_version.get_mut(layer) {
+            *v += 1;
+        }
+        self.ls.agg_req.remove(&layer);
+        self.ls.last_plan.clear();
         self.apply_styles();
     }
 
@@ -216,18 +272,32 @@ impl Core {
         }
         self.ls.class_of = vec![0; n];
         self.ls.radius_of = vec![5.0; n];
+        self.ls.width_of = vec![1.5; n];
+        self.ls.auto_style.resize(nl, false);
         let mut rt = Vec::with_capacity(nl);
         let mut base = 0;
         for li in 0..nl {
             let only_points = !non_points[li];
             let columns = self.layers[li].columns.clone();
-            let st = self.layers[li].style.get_or_insert_with(|| LayerStyle::automatic(feats[li], only_points));
+            let defaults = self.ls.defaults.clone();
+            if self.layers[li].style.is_none() {
+                self.ls.auto_style[li] = true;
+            }
+            let st = self
+                .layers[li]
+                .style
+                .get_or_insert_with(|| LayerStyle::automatic_with(feats[li], only_points, &defaults));
             st.sanitize(&columns);
             let st = st.clone();
             let coloring = color_layer(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.class_of);
             radii(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.radius_of);
+            let by = match st.kind {
+                LayerKind::Arcs => st.arcs.width_by.as_ref(),
+                _ => st.lines.width_by.as_ref(),
+            };
+            crate::layers::widths(by, st.stroke_width + 0.5, li, &columns, &self.prepared, &self.source, &mut self.ls.width_of);
             let slots = coloring.colors.len().max(1);
-            let tiled = matches!(st.kind, LayerKind::Auto | LayerKind::Points)
+            let tiled = st.kind.can_tile()
                 && tiling_enabled(&st.tiling, feats[li], verts[li]);
             rt.push(LayerRt { features: feats[li], vertices: verts[li], only_points, coloring, base_slot: base, tiled });
             base += slots;
@@ -241,6 +311,9 @@ impl Core {
         let Some(l) = self.layers.get_mut(layer) else { return };
         let Some(st) = l.style.as_mut() else { return };
         edit(st);
+        if let Some(a) = self.ls.auto_style.get_mut(layer) {
+            *a = false;
+        }
         if let Some(v) = self.ls.style_version.get_mut(layer) {
             *v += 1;
         }
@@ -321,7 +394,9 @@ impl Core {
                         out.push(bins_legend(b, bin_column.as_deref()));
                     }
                 }
-                LayerKind::Clusters => {}
+                LayerKind::Lines => out.extend(self.ls.rt[i].coloring.legend.clone()),
+                LayerKind::Arcs => out.extend(self.ls.rt[i].coloring.legend.clone()),
+                LayerKind::Clusters | LayerKind::Labels => {}
             }
         }
         out

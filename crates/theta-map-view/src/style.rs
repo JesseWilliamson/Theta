@@ -26,17 +26,26 @@ pub enum LayerKind {
     Grid,
     /// Nearby points merged into counted circles; click to zoom in.
     Clusters,
+    /// Lines only, optionally with a width by column.
+    Lines,
+    /// Curved connections from an origin to a destination.
+    Arcs,
+    /// Text from a column, collision-avoided, from a minimum zoom.
+    Labels,
 }
 
 impl LayerKind {
     /// Every kind, in menu order.
-    pub const ALL: [LayerKind; 6] = [
+    pub const ALL: [LayerKind; 9] = [
         LayerKind::Auto,
         LayerKind::Points,
+        LayerKind::Lines,
         LayerKind::Heatmap,
         LayerKind::Hexagons,
         LayerKind::Grid,
         LayerKind::Clusters,
+        LayerKind::Arcs,
+        LayerKind::Labels,
     ];
 
     /// Menu label.
@@ -48,7 +57,35 @@ impl LayerKind {
             LayerKind::Hexagons => "Hexagons",
             LayerKind::Grid => "Grid",
             LayerKind::Clusters => "Clusters",
+            LayerKind::Lines => "Lines",
+            LayerKind::Arcs => "Arcs",
+            LayerKind::Labels => "Labels",
         }
+    }
+
+    /// A one-line description for the Layers panel.
+    pub fn hint(self) -> &'static str {
+        match self {
+            LayerKind::Auto => "Points, lines and polygons as they are.",
+            LayerKind::Points => "Every feature as a circle, sized and coloured by columns.",
+            LayerKind::Lines => "Line geometries only; the width can follow a column.",
+            LayerKind::Heatmap => "A smooth density surface of the features.",
+            LayerKind::Hexagons => "Hexagonal bins with a count or a statistic of a column.",
+            LayerKind::Grid => "Square bins with a count or a statistic of a column.",
+            LayerKind::Clusters => "Nearby points merged into counted circles.",
+            LayerKind::Arcs => "Great-circle arcs from an origin to a destination.",
+            LayerKind::Labels => "Text from a column, shown from a minimum zoom.",
+        }
+    }
+
+    /// Kinds painted on top of the features by their own pass (not by the legacy painter or the tiles).
+    pub fn is_overlay(self) -> bool {
+        matches!(self, LayerKind::Arcs | LayerKind::Labels)
+    }
+
+    /// Kinds that can be drawn from the tile pyramid.
+    pub fn can_tile(self) -> bool {
+        matches!(self, LayerKind::Auto | LayerKind::Points | LayerKind::Lines)
     }
 
     /// Kinds that aggregate many features into one drawn thing.
@@ -105,6 +142,52 @@ pub struct RadiusBy {
     pub min_px: f32,
     /// Radius of the largest value, px.
     pub max_px: f32,
+}
+
+/// Width of lines and arcs by a numeric column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WidthBy {
+    /// The column.
+    pub column: String,
+    /// Width of the smallest value, px.
+    pub min_px: f32,
+    /// Width of the largest value, px.
+    pub max_px: f32,
+}
+
+/// Options of the Lines kind.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LineOptions {
+    /// Optional width-by-column (the layer's stroke width applies without it).
+    pub width_by: Option<WidthBy>,
+}
+
+/// Options of the Arcs kind. The origin is the layer's own geometry (a point; for a line its
+/// first vertex) and the destination is `dest`, the geometry of another layer on the same row, or
+/// the line's last vertex when there is none.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ArcOptions {
+    /// Name of the layer (geometry column) holding the destination points.
+    pub dest: Option<String>,
+    /// Optional width-by-column.
+    pub width_by: Option<WidthBy>,
+}
+
+/// Options of the Labels kind.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LabelOptions {
+    /// The column whose text is shown.
+    pub column: Option<String>,
+    /// Labels appear from this map zoom level.
+    pub min_zoom: f32,
+    /// Text size in px.
+    pub size_px: f32,
+}
+
+impl Default for LabelOptions {
+    fn default() -> Self {
+        LabelOptions { column: None, min_zoom: 4.0, size_px: 12.0 }
+    }
 }
 
 /// Options of the Points kind (and the marker size of Auto).
@@ -292,6 +375,48 @@ pub struct LayerStyle {
     pub clusters: ClusterOptions,
     /// Tiling options.
     pub tiling: TilingOptions,
+    /// Line options.
+    #[serde(default)]
+    pub lines: LineOptions,
+    /// Arc options.
+    #[serde(default)]
+    pub arcs: ArcOptions,
+    /// Label options.
+    #[serde(default)]
+    pub labels: LabelOptions,
+}
+
+/// The defaults new layers start with; Settings › Map edits them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapDefaults {
+    /// Point layers with more features than this start as a heatmap.
+    pub heatmap_threshold: usize,
+    /// Palette of new colour-by-column, heatmap and bin layers; `None` keeps each kind's own.
+    pub palette: Option<PaletteId>,
+    /// Simplification tolerance of tiled layers, px.
+    pub detail_px: f32,
+    /// Most points kept in one tile.
+    pub point_budget: usize,
+}
+
+impl Default for MapDefaults {
+    fn default() -> Self {
+        MapDefaults { heatmap_threshold: HEATMAP_AUTO_THRESHOLD, palette: None, detail_px: 0.6, point_budget: 20_000 }
+    }
+}
+
+impl MapDefaults {
+    /// The palette a setting value names (`auto` and unknown ids give `None`).
+    pub fn palette_from_id(id: &str) -> Option<PaletteId> {
+        Some(match id {
+            "viridis" => PaletteId::Viridis,
+            "magma" => PaletteId::Magma,
+            "cividis" => PaletteId::Cividis,
+            "blues" => PaletteId::Blues,
+            "rdbu" => PaletteId::RdBu,
+            _ => return None,
+        })
+    }
 }
 
 impl Default for LayerStyle {
@@ -322,6 +447,9 @@ impl Default for LayerStyle {
             },
             clusters: ClusterOptions { radius_px: 56.0 },
             tiling: TilingOptions::default(),
+            lines: LineOptions::default(),
+            arcs: ArcOptions::default(),
+            labels: LabelOptions::default(),
         }
     }
 }
@@ -329,9 +457,23 @@ impl Default for LayerStyle {
 impl LayerStyle {
     /// The style a layer starts with: a heatmap for a large layer made only of points,
     /// otherwise Auto.
+    #[cfg(test)]
     pub fn automatic(features: usize, only_points: bool) -> LayerStyle {
-        let kind = if only_points && features > HEATMAP_AUTO_THRESHOLD { LayerKind::Heatmap } else { LayerKind::Auto };
-        LayerStyle { kind, ..LayerStyle::default() }
+        LayerStyle::automatic_with(features, only_points, &MapDefaults::default())
+    }
+
+    /// [`LayerStyle::automatic`] with the settings' defaults: the heatmap threshold, the palette
+    /// and the tiling detail and budget.
+    pub fn automatic_with(features: usize, only_points: bool, d: &MapDefaults) -> LayerStyle {
+        let kind = if only_points && features > d.heatmap_threshold { LayerKind::Heatmap } else { LayerKind::Auto };
+        let mut s = LayerStyle { kind, ..LayerStyle::default() };
+        s.tiling.detail_px = d.detail_px;
+        s.tiling.point_budget = d.point_budget;
+        if let Some(p) = d.palette {
+            s.heatmap.palette = p;
+            s.bins.palette = p;
+        }
+        s
     }
 
     /// Clamp every number into its supported range and drop column references that are not
@@ -345,6 +487,20 @@ impl LayerStyle {
             r.min_px = r.min_px.clamp(0.5, 40.0);
             r.max_px = r.max_px.clamp(r.min_px, 60.0);
         }
+        for w in [&mut self.lines.width_by, &mut self.arcs.width_by] {
+            if let Some(w) = w {
+                w.min_px = w.min_px.clamp(0.5, 20.0);
+                w.max_px = w.max_px.clamp(w.min_px, 40.0);
+            }
+            if w.as_ref().is_some_and(|w| !known(&w.column)) {
+                *w = None;
+            }
+        }
+        if self.labels.column.as_ref().is_some_and(|c| !known(c)) {
+            self.labels.column = None;
+        }
+        self.labels.min_zoom = if self.labels.min_zoom.is_finite() { self.labels.min_zoom.clamp(0.0, 20.0) } else { 4.0 };
+        self.labels.size_px = if self.labels.size_px.is_finite() { self.labels.size_px.clamp(8.0, 24.0) } else { 12.0 };
         if self.points.radius_by.as_ref().is_some_and(|r| !known(&r.column)) {
             self.points.radius_by = None;
         }

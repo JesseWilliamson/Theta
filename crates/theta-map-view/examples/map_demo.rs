@@ -608,6 +608,9 @@ fn main() {
                     MapEvent::FeatureClicked { row } => eprintln!("clicked row {row}"),
                     MapEvent::ExportGeoJson(text) => eprintln!("export: {} bytes", text.len()),
                     MapEvent::CopyText(text) => eprintln!("copied: {text}"),
+                    MapEvent::LoadAll => eprintln!("load all requested"),
+                    MapEvent::DeckHtml { html, .. } => eprintln!("deck.gl page: {} bytes", html.len()),
+                    MapEvent::Notice(text) => eprintln!("notice: {text}"),
                 });
                 cx.new(|_| Demo { map: map.clone(), _sub: sub })
             },
