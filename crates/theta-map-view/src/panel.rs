@@ -114,6 +114,7 @@ pub(crate) fn map_defaults(s: &Settings) -> MapDefaults {
 impl MapPanel {
     /// A panel with no content (shows the empty state).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        ensure_bindings(cx);
         let core = Rc::new(RefCell::new(Core::new(theta_ui::settings::DEFAULT_TILE_URL.to_string())));
         core.borrow_mut().apply_basemap(&current_basemap(cx));
         core.borrow_mut().set_defaults(map_defaults(Settings::get(cx)));
@@ -970,7 +971,7 @@ impl MapPanel {
                     }),
             );
         }
-        for (layer, zoom) in &core.ls.labels_waiting {
+        for (layer, zoom) in core.ls.labels_waiting.iter().filter(|(l, _)| core.layers.get(*l).is_some_and(|x| x.visible) && core.kind(*l) == crate::LayerKind::Labels) {
             let name = core.layers.get(*layer).map_or("", |l| l.name.as_str());
             chips = chips.child(chip(t).child(format!("Zoom in to level {zoom:.0} to see the labels of {name}")));
         }
@@ -1347,7 +1348,7 @@ impl Render for MapPanel {
             .id("theta-map")
             .size_full()
             .bg(t.bg)
-            .key_context("ThetaMap")
+            .key_context(if self.layers_open { "ThetaMap LayersPanel" } else { "ThetaMap" })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)))
             .child(self.toolbar(&t, cx));
@@ -1460,4 +1461,23 @@ impl Render for MapPanel {
 #[allow(dead_code)]
 fn _unused(_: (f64, f64)) -> Coord {
     world_to_lon_lat(lon_lat_to_world([0.0, 0.0]))
+}
+
+/// Marker so the key bindings are installed once per `App`.
+struct BindingsInstalled;
+impl gpui_kit::Global for BindingsInstalled {}
+
+/// gpui-kit's `Root` binds Tab and Shift-Tab (focus traversal) on an ancestor context, and GPUI
+/// dispatches key bindings before key-down listeners. While the Layers panel is open a `NoAction`
+/// binding in the map's deeper `LayersPanel` context lets those keys reach the panel instead;
+/// with the panel closed Tab still leaves the map as everywhere else.
+fn ensure_bindings(cx: &mut App) {
+    if cx.has_global::<BindingsInstalled>() {
+        return;
+    }
+    cx.set_global(BindingsInstalled);
+    cx.bind_keys([
+        gpui_kit::KeyBinding::new("tab", gpui_kit::NoAction, Some("LayersPanel")),
+        gpui_kit::KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("LayersPanel")),
+    ]);
 }

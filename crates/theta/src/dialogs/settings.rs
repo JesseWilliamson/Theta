@@ -472,7 +472,7 @@ impl SettingsView {
                 Some("Point layers with more features than this start as a heatmap"),
                 self.stepper(
                     "map-heat",
-                    format!("{} points", s.map_heatmap_threshold),
+                    s.map_heatmap_threshold.to_string(),
                     |s| s.map_heatmap_threshold = (s.map_heatmap_threshold / 2).max(100),
                     |s| s.map_heatmap_threshold = (s.map_heatmap_threshold * 2).min(10_000_000),
                 ),

@@ -463,7 +463,7 @@ impl MapPanel {
                                         .selected(reset_focused)
                                         .on_click(cx.listener(|this, _, _, cx| this.reset_layer_style(cx))),
                                 )
-                                .child(muted_text(t, "Changes show on the map as you make them.")),
+                                .child(muted_text(t, "Changes apply as you make them.")),
                         )
                         .child(muted_text(t, hint)),
                 ),
