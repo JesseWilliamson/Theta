@@ -5,7 +5,7 @@ use std::{
 };
 
 use gpui_kit::{
-    BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, Pixels, Point, Rgba, Window, hsla, point, px,
+    BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, Pixels, Point, Rgba, Window, point, px,
     quad, size,
 };
 

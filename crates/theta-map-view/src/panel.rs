@@ -986,7 +986,7 @@ impl MapPanel {
         let any_bars = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Bars(_)));
         let exaggerated = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Altitude(_, AltitudeScale::Overview)));
         let active: Vec<_> = layers.iter().filter_map(|(_, _, mode, cols)|
-            mode.column().and_then(|i| cols.iter().find(|(j, _)| *j == i).map(|(_, name)| name))
+            mode.column().and_then(|i| cols.iter().find(|(j, _)| *j == i).map(|(_, name)| name.clone()))
         ).collect();
         let explain = match (any_altitude, any_bars, exaggerated) {
             (true, true, true) => "Altitude up to ×100 · relative bars",
