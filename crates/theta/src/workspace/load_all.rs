@@ -151,6 +151,10 @@ impl Workspace {
                             .get_mut(&id)
                             .and_then(|c| c.results.iter_mut().find(|r| Arc::ptr_eq(&r.result, &submitted)))
                         {
+                            // Positions are safe to reuse only if the result still has the same columns.
+                            if item.coordinate_mapping.is_some() && item.result.columns != rs.columns {
+                                item.coordinate_mapping = None;
+                            }
                             item.result = rs.clone();
                             item.meta = meta.clone();
                             item.geo = None;

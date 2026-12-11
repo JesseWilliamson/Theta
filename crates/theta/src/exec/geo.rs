@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use theta_core::{Column, ResultSet, TypeKind, Value};
-use theta_geo::{Feature, Geometry};
+use theta_geo::{Crs, Feature, Geometry, crs_for_srid, to_lon_lat};
 use theta_map_view::{MapFeature, MapLayer, MapValue};
 
 pub const MAX_PROPERTIES: usize = 12;
@@ -13,6 +13,7 @@ const SNIFF: usize = 5;
 pub struct GeoData {
     pub layers: Vec<MapLayer>,
     pub features: Arc<Vec<MapFeature>>,
+    pub audit: Option<CoordinateAudit>,
 }
 
 fn decode(v: &Value) -> Option<theta_geo::Feature> {
@@ -42,14 +43,40 @@ pub fn geometry_columns(result: &ResultSet) -> Vec<usize> {
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct Coordinates {
-    lat: usize,
-    lon: usize,
+/// The selected X/Y columns, independent of their names or positions in SQL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoordinateMapping {
+    pub x: usize,
+    pub y: usize,
+    pub epsg: i32,
 }
 
-impl Coordinates {
-    fn from_columns(columns: &[Column]) -> Option<Self> {
+pub struct CoordinateAudit {
+    pub mapping: CoordinateMapping,
+    pub plotted: usize,
+    pub skipped: usize,
+}
+
+impl CoordinateMapping {
+    pub fn new(x: usize, y: usize, epsg: &str) -> Result<Self, &'static str> {
+        if x == y {
+            return Err("Choose a different column for each axis.");
+        }
+        let epsg = epsg.trim();
+        let code = epsg
+            .split_once(':')
+            .filter(|(name, _)| name.eq_ignore_ascii_case("EPSG"))
+            .map_or(epsg, |(_, number)| number.trim());
+        let epsg = code.parse().map_err(|_| "Enter an EPSG code, e.g. 4326 or EPSG:3857.")?;
+        if crs_for_srid(Some(epsg)) == Crs::Planar {
+            return Err(
+                "That EPSG code is not supported. Choose a geographic, Web Mercator or supported UTM CRS.",
+            );
+        }
+        Ok(Self { x, y, epsg })
+    }
+
+    pub fn from_columns(columns: &[Column]) -> Option<Self> {
         let mut lat = None;
         let mut lon = None;
         for (i, column) in columns.iter().enumerate() {
@@ -66,17 +93,37 @@ impl Coordinates {
                 return None;
             }
         }
-        Some(Self { lat: lat?, lon: lon? })
+        Some(Self { x: lon?, y: lat?, epsg: 4326 })
     }
 
     fn decode(self, row: &[Value]) -> Option<Feature> {
-        // Some drivers only know the type of an expression at runtime. Check the actual cells;
-        // don't parse strings or reject numbers based on the result-column metadata.
-        let lat = number(row.get(self.lat)?)?;
-        let lon = number(row.get(self.lon)?)?;
+        // Drivers may only know the type of a SQL expression at runtime. Check actual cells.
+        let xy = [number(row.get(self.x)?)?, number(row.get(self.y)?)?];
+        if !xy.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let crs = crs_for_srid(Some(self.epsg));
+        match crs {
+            Crs::WebMercator => {
+                let max = std::f64::consts::PI * 6_378_137.0;
+                if xy.iter().any(|v| v.abs() > max) {
+                    return None;
+                }
+            }
+            Crs::Utm { .. }
+                if !(100_000.0..=900_000.0).contains(&xy[0]) || !(0.0..=10_000_000.0).contains(&xy[1]) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        let [lon, lat] = to_lon_lat(xy, crs)?;
+        // The square-world bound above is already checked. Its inverse can round a hair past 180°.
+        let lon = if crs == Crs::WebMercator { lon.clamp(-180.0, 180.0) } else { lon };
         if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return None;
         }
+        // Store WGS 84 coordinates after the sanity check; the audit keeps the source EPSG code.
         Some(Feature::new(Geometry::Point(Some([lon, lat])), Some(4326)))
     }
 }
@@ -94,14 +141,14 @@ fn number(value: &Value) -> Option<f64> {
 #[derive(Clone, Copy)]
 enum LayerSource {
     Geometry(usize),
-    Coordinates(Coordinates),
+    Coordinates(CoordinateMapping),
 }
 
 impl LayerSource {
     fn title(self, columns: &[Column]) -> String {
         match self {
             Self::Geometry(i) => columns[i].name.clone(),
-            Self::Coordinates(c) => format!("{} / {}", columns[c.lat].name, columns[c.lon].name),
+            Self::Coordinates(c) => format!("{} / {}", columns[c.y].name, columns[c.x].name),
         }
     }
 
@@ -148,12 +195,18 @@ fn cap(s: String) -> String {
     }
 }
 
-/// Build layers and features; `None` when the result has no mappable cells.
-pub fn extract(result: &ResultSet) -> Option<GeoData> {
-    let geo = geometry_columns(result);
-    let (sources, label) = if geo.is_empty() {
-        let c = Coordinates::from_columns(&result.columns)?;
-        (vec![LayerSource::Coordinates(c)], label_column(&result.columns, &[c.lat, c.lon]))
+/// Build layers and features. Return the coordinate audit even if no row was valid.
+pub fn extract(result: &ResultSet, override_mapping: Option<CoordinateMapping>) -> Option<GeoData> {
+    let n = result.columns.len();
+    let override_mapping = override_mapping.filter(|c| c.x < n && c.y < n && c.x != c.y);
+    let geo = if override_mapping.is_some() { Vec::new() } else { geometry_columns(result) };
+    let mapping = if geo.is_empty() {
+        Some(override_mapping.or_else(|| CoordinateMapping::from_columns(&result.columns))?)
+    } else {
+        None
+    };
+    let (sources, label) = if let Some(c) = mapping {
+        (vec![LayerSource::Coordinates(c)], label_column(&result.columns, &[c.x, c.y]))
     } else {
         // Keep geometry authoritative. Adding a WGS 84 layer to a planar result would switch
         // the view to geographic mode and make its existing planar geometry disappear.
@@ -189,7 +242,16 @@ pub fn extract(result: &ResultSet) -> Option<GeoData> {
             features.push(MapFeature { feature, row: row_idx, label, properties, values, layer });
         }
     }
-    (!features.is_empty()).then_some(GeoData { layers, features: Arc::new(features) })
+    let audit = mapping.map(|mapping| CoordinateAudit {
+        mapping,
+        plotted: features.len(),
+        skipped: result.rows.len() - features.len(),
+    });
+    (audit.is_some() || !features.is_empty()).then_some(GeoData {
+        layers,
+        features: Arc::new(features),
+        audit,
+    })
 }
 
 #[cfg(test)]
@@ -221,7 +283,7 @@ mod tests {
             ],
             truncated: false,
         };
-        let g = extract(&r).unwrap();
+        let g = extract(&r, None).unwrap();
         assert_eq!(g.layers.len(), 1);
         assert_eq!(g.features.len(), 1);
         assert_eq!(g.features[0].label.as_deref(), Some("A"));
@@ -245,7 +307,7 @@ mod tests {
             ]],
             truncated: false,
         };
-        let g = extract(&r).unwrap();
+        let g = extract(&r, None).unwrap();
         assert_eq!(g.layers[0].columns, vec!["id", "name", "w"]);
         assert_eq!(
             g.features[0].values,
@@ -270,7 +332,7 @@ mod tests {
             rows: vec![vec![Value::Int(1)]],
             truncated: false,
         };
-        assert!(extract(&r).is_none());
+        assert!(extract(&r, None).is_none());
     }
 
     #[test]
@@ -299,7 +361,7 @@ mod tests {
             ],
             truncated: false,
         };
-        let g = extract(&r).unwrap();
+        let g = extract(&r, None).unwrap();
         assert_eq!(g.layers[0].name, "Latitude / LONGITUDE");
         assert_eq!(g.layers[0].columns, vec!["LONGITUDE", "Latitude", "name"]);
         assert_eq!(g.features.iter().map(|f| f.row).collect::<Vec<_>>(), vec![1, 2]);
@@ -318,14 +380,15 @@ mod tests {
                 rows: vec![vec![Value::Int(1); names.len()]],
                 truncated: false,
             };
-            assert!(extract(&r).is_none(), "unexpectedly mapped {names:?}");
+            assert!(extract(&r, None).is_none(), "unexpectedly mapped {names:?}");
         }
         let r = ResultSet {
             columns: vec![col("lat", TypeKind::Text), col("lon", TypeKind::Text)],
             rows: vec![vec![Value::Text("1".into()), Value::Text("2".into())]],
             truncated: false,
         };
-        assert!(extract(&r).is_none());
+        let audit = extract(&r, None).unwrap().audit.unwrap();
+        assert_eq!((audit.plotted, audit.skipped), (0, 1));
     }
 
     #[test]
@@ -343,7 +406,7 @@ mod tests {
             ]],
             truncated: false,
         };
-        let g = extract(&r).unwrap();
+        let g = extract(&r, None).unwrap();
         assert_eq!(g.layers.len(), 1);
         assert_eq!(g.layers[0].name, "shape");
         assert_eq!(g.features[0].feature.srid, Some(9999));
@@ -366,12 +429,71 @@ mod tests {
             .unwrap()
             .result
             .unwrap();
-        let map = extract(&result).unwrap();
+        let map = extract(&result, None).unwrap();
         assert_eq!(map.layers[0].name, "lat / lon");
         assert_eq!(map.features.len(), 1);
         assert_eq!(map.features[0].row, 0);
         assert_eq!(map.features[0].label.as_deref(), Some("Newcastle"));
         assert_eq!(map.features[0].feature.geometry, Geometry::Point(Some([151.7817, -32.9283])));
+    }
+
+    #[test]
+    fn explicit_column_positions_resolve_duplicates_and_swap_axes() {
+        let r = ResultSet {
+            columns: vec![
+                col("lat", TypeKind::Integer),
+                col("lat", TypeKind::Integer),
+                col("lon", TypeKind::Integer),
+            ],
+            rows: vec![vec![Value::Int(1), Value::Int(2), Value::Int(3)]],
+            truncated: false,
+        };
+        assert!(extract(&r, None).is_none());
+        let c = CoordinateMapping::new(1, 2, "EPSG:4326").unwrap();
+        let g = extract(&r, Some(c)).unwrap();
+        assert_eq!(g.features[0].feature.geometry, Geometry::Point(Some([2.0, 3.0])));
+        assert_eq!(g.audit.unwrap().mapping, c);
+        let swapped = CoordinateMapping::new(2, 1, "4326").unwrap();
+        let g = extract(&r, Some(swapped)).unwrap();
+        assert_eq!(g.features[0].feature.geometry, Geometry::Point(Some([3.0, 2.0])));
+        assert!(CoordinateMapping::new(1, 1, "4326").is_err());
+        assert!(CoordinateMapping::new(1, 2, "9999").is_err());
+    }
+
+    #[test]
+    fn projected_values_are_mapped_and_the_input_crs_is_reported() {
+        let xy = theta_geo::lon_lat_to_utm([151.78, -32.93], 56, true);
+        let r = ResultSet {
+            columns: vec![col("easting", TypeKind::Float), col("northing", TypeKind::Float)],
+            rows: vec![
+                vec![Value::Float(xy[0]), Value::Float(xy[1])],
+                vec![Value::Int(10), Value::Int(6_000_000)],
+                vec![Value::Int(500_000), Value::Null],
+            ],
+            truncated: false,
+        };
+        assert!(extract(&r, None).is_none());
+        let c = CoordinateMapping::new(0, 1, "28356").unwrap();
+        let map = extract(&r, Some(c)).unwrap();
+        let audit = map.audit.unwrap();
+        assert_eq!(audit.mapping.epsg, 28356);
+        assert_eq!((audit.plotted, audit.skipped), (1, 2));
+        let Geometry::Point(Some([lon, lat])) = map.features[0].feature.geometry else {
+            panic!("expected a point");
+        };
+        assert!((lon - 151.78).abs() < 1e-7 && (lat + 32.93).abs() < 1e-7);
+    }
+
+    #[test]
+    fn web_mercator_keeps_the_world_edge_but_rejects_outliers() {
+        let m = CoordinateMapping::new(0, 1, "3857").unwrap();
+        let max = 6_378_137.0 * std::f64::consts::PI;
+        assert_eq!(
+            m.decode(&[Value::Float(max), Value::Int(0)]).unwrap().geometry,
+            Geometry::Point(Some([180.0, 0.0]))
+        );
+        assert!(m.decode(&[Value::Float(max + 1.0), Value::Int(0)]).is_none());
+        assert!(m.decode(&[Value::Int(0), Value::Float(-max - 1.0)]).is_none());
     }
 
     #[test]

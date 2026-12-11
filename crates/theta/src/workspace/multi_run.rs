@@ -211,6 +211,7 @@ impl Workspace {
             result: Arc::new(summary(&all)),
             meta: GridMeta::new(),
             geo: None,
+            coordinate_mapping: None,
             produced: Instant::now(),
         }];
         for o in &all {
@@ -221,6 +222,7 @@ impl Workspace {
                     result: rs.clone(),
                     meta: GridMeta::new(),
                     geo: None,
+                    coordinate_mapping: None,
                     produced: Instant::now(),
                 });
             }

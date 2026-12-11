@@ -1,6 +1,7 @@
 pub mod compare_pick;
 pub mod confirm;
 pub mod connection;
+pub(crate) mod coordinates;
 pub mod copy_table;
 pub mod dump;
 pub mod export;
