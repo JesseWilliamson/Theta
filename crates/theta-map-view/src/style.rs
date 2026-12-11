@@ -182,11 +182,14 @@ pub struct LabelOptions {
     pub min_zoom: f32,
     /// Text size in px.
     pub size_px: f32,
+    /// Place line features’ labels along their paths; other features use normal placement.
+    #[serde(default)]
+    pub follow_line: bool,
 }
 
 impl Default for LabelOptions {
     fn default() -> Self {
-        LabelOptions { column: None, min_zoom: 4.0, size_px: 12.0 }
+        LabelOptions { column: None, min_zoom: 4.0, size_px: 12.0, follow_line: false }
     }
 }
 

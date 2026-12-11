@@ -29,6 +29,7 @@ mod layers;
 mod layers_ui;
 mod layerstate;
 mod labels;
+mod line_labels;
 mod layout;
 mod loader;
 mod lod;

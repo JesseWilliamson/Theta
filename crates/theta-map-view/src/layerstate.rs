@@ -113,6 +113,7 @@ pub struct LayerState {
     pub thinned: HashMap<usize, (usize, usize)>,
     /// Visible Labels layers waiting for their minimum zoom: `(layer, zoom)`.
     pub labels_waiting: Vec<(usize, f32)>,
+    pub(crate) curved_label_rasters: crate::line_labels::RasterCache,
 }
 
 impl Default for LayerState {
@@ -146,6 +147,7 @@ impl Default for LayerState {
             defaults: MapDefaults::default(),
             thinned: HashMap::new(),
             labels_waiting: Vec::new(),
+            curved_label_rasters: Default::default(),
         }
     }
 }
@@ -197,6 +199,7 @@ impl Core {
         ls.pool.set_wanted(Vec::new());
         let retired: Vec<_> = ls.agg.drain().filter_map(|(_, a)| a.image).collect();
         ls.retired.extend(retired);
+        ls.curved_label_rasters.retire_all(&mut ls.retired);
         ls.agg_req.clear();
         let space = match self.prepared.mode {
             Mode::Geographic => TileSpace::geographic(),
