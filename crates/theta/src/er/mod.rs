@@ -3,7 +3,7 @@
 //! What is drawn, and where, comes from `theta-diagram` (graph, layout, routing, SVG and Mermaid text); this
 //! module owns the viewport (`camera`), the keys (`keys`), the selection and the fuzzy jump, and hands the
 //! scene to `paint`. It never touches a connection: it is given a catalog and emits [`DiagramEvent`]s, which
-//! `workspace/diagram_tabs.rs` turns into "open the table", "save the file" and notices.
+//! `workspace/tool_tabs.rs` turns into "open the table", "save the file" and notices.
 
 pub mod camera;
 pub(crate) mod keys;
@@ -11,7 +11,9 @@ mod paint;
 
 use crate::connections::NoticeKind;
 use camera::Camera;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, Hsla, InteractiveElement as _,
@@ -24,7 +26,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use theta_core::Catalog;
-use theta_diagram::{Graph, Layout, Metrics, Scope, from_catalog};
+use theta_diagram::explore::{Catalogue, MAX_DEPTH, Navigator, Place};
+use theta_diagram::visibility::{Rect, Visibility};
+use theta_diagram::{Graph, Layout, Metrics, Scope};
 use theta_ui::fuzzy::fuzzy_filter;
 
 gpui_kit::actions!(theta_er, [SelectNext, SelectPrev]);
@@ -61,21 +65,35 @@ struct Jump {
     cursor: usize,
 }
 
+struct Drag {
+    start: (f32, f32),
+    last: (f32, f32),
+    node: Option<usize>,
+    moved: bool,
+    move_node: bool,
+    open: bool,
+}
+
 pub struct DiagramView {
     conn_id: String,
     scope: Scope,
+    explorer: Catalogue,
+    nav: Navigator,
     graph: Arc<Graph>,
     layout: Arc<Layout>,
+    visibility: Arc<Visibility>,
+    reading_order: Vec<usize>,
     metrics: Metrics,
     cam: Camera,
     selected: Option<usize>,
     /// Per node: shares an edge with the selected one.
-    near: Vec<bool>,
+    near: Arc<[bool]>,
+    selection_summary: Option<String>,
     jump: Option<Jump>,
     focus: FocusHandle,
     /// Canvas bounds at the last paint, to map pointer positions and to fit.
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    drag: Option<(f32, f32)>,
+    drag: Option<Drag>,
     /// Frames still allowed to wait for the first real bounds before fitting.
     fit_pending: u8,
 }
@@ -126,17 +144,31 @@ impl DiagramView {
     ) -> Self {
         let font = mono_font(window, cx);
         let metrics = Metrics { char_w: measure_char_w(window, &font), ..Metrics::default() };
-        let graph = Arc::new(from_catalog(catalog, &scope));
+        let initial = match &scope {
+            Scope::Schema(schema) => Place::Schema(schema.clone()),
+            Scope::Table { schema, table } => {
+                Place::Focus { schema: schema.clone(), table: table.clone(), depth: 1 }
+            }
+        };
+        let explorer = Catalogue::new(catalog);
+        let graph = Arc::new(explorer.project(&initial));
         let layout = Arc::new(theta_diagram::layout(&graph, &metrics));
+        let visibility = Arc::new(Visibility::new(&layout));
+        let reading_order = layout.reading_order();
         let mut v = DiagramView {
             conn_id,
             scope,
+            explorer,
+            nav: Navigator::new(initial),
             graph,
             layout,
+            visibility,
+            reading_order,
             metrics,
             cam: Camera::default(),
             selected: None,
-            near: Vec::new(),
+            near: Arc::from([]),
+            selection_summary: None,
             jump: None,
             focus: cx.focus_handle(),
             bounds: Rc::new(Cell::new(Bounds::default())),
@@ -178,24 +210,105 @@ impl DiagramView {
         self.focus.clone()
     }
 
-    /// Rebuild from a fresh catalog, keeping the selection by name and the camera where it is.
+    /// Rebuild from a fresh catalogue without leaving the current location.
     pub fn set_catalog(&mut self, catalog: &Catalog, cx: &mut Context<Self>) {
         let keep =
             self.selected.map(|n| (self.graph.nodes[n].schema.clone(), self.graph.nodes[n].name.clone()));
-        self.graph = Arc::new(from_catalog(catalog, &self.scope));
-        self.layout = Arc::new(theta_diagram::layout(&self.graph, &self.metrics));
-        self.selected = keep.and_then(|(s, t)| self.graph.node_index(&s, &t));
+        self.explorer = Catalogue::new(catalog);
+        self.rebuild();
+        self.selected = keep.and_then(|(s, t)| self.graph.node_index(&s, &t)).or(self.selected);
         self.update_near();
         cx.notify();
     }
 
-    fn update_near(&mut self) {
-        self.near = vec![false; self.graph.nodes.len()];
+    fn update_layout_index(&mut self) {
+        self.reading_order = self.layout.reading_order();
+        self.visibility = Arc::new(Visibility::new(&self.layout));
+    }
+
+    fn rebuild(&mut self) {
+        self.graph = Arc::new(self.explorer.project(self.nav.current()));
+        self.layout = Arc::new(theta_diagram::layout(&self.graph, &self.metrics));
+        self.update_layout_index();
+        self.selected = match self.nav.current() {
+            Place::Focus { schema, table, .. } => self.graph.node_index(schema, table),
+            Place::Schema(_) => None,
+        };
+        self.update_near();
+    }
+
+    fn show_location(&mut self, cx: &mut Context<Self>) {
+        self.rebuild();
+        self.fit_location();
+        cx.notify();
+    }
+
+    fn fit_location(&mut self) {
+        self.fit();
         if let Some(n) = self.selected {
-            for m in self.graph.neighbours(n) {
-                self.near[m] = true;
+            let (r, v) = (self.box_rect(n), self.view_size());
+            // Keep the focused table readable even if it has many neighbours.
+            if self.cam.zoom < 0.6 {
+                self.cam.zoom = 0.8;
+            }
+            self.cam.centre_on(r, v);
+        }
+    }
+
+    fn overview(&mut self, cx: &mut Context<Self>) {
+        let schema = match self.nav.current() {
+            Place::Schema(_) => return,
+            Place::Focus { schema, .. } => schema.clone(),
+        };
+        if self.nav.visit(Place::Schema(schema)) {
+            self.show_location(cx);
+        }
+    }
+
+    fn depth(&self) -> Option<u8> {
+        match self.nav.current() {
+            Place::Focus { depth, .. } => Some(*depth),
+            Place::Schema(_) => None,
+        }
+    }
+
+    fn change_depth(&mut self, delta: i8, cx: &mut Context<Self>) {
+        if let Place::Focus { schema, table, depth } = self.nav.current() {
+            let depth = (*depth as i8 + delta).clamp(0, MAX_DEPTH as i8) as u8;
+            if self.nav.visit(Place::Focus { schema: schema.clone(), table: table.clone(), depth }) {
+                self.show_location(cx);
             }
         }
+    }
+
+    fn follow(&mut self, n: usize, cx: &mut Context<Self>) {
+        let node = &self.graph.nodes[n];
+        if self.nav.visit(Place::Focus {
+            schema: node.schema.clone(),
+            table: node.name.clone(),
+            depth: self.depth().unwrap_or(1),
+        }) {
+            self.show_location(cx);
+        } else {
+            self.select(Some(n), cx);
+        }
+    }
+
+    fn navigate(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if if forward { self.nav.forward() } else { self.nav.back() } {
+            self.show_location(cx);
+        }
+    }
+
+    fn update_near(&mut self) {
+        let mut near = vec![false; self.graph.nodes.len()];
+        if let Some(n) = self.selected {
+            for m in self.graph.neighbours(n) {
+                near[m] = true;
+            }
+        }
+        self.near = near.into();
+        self.selection_summary = self.describe_selection();
     }
 
     fn view_size(&self) -> (f32, f32) {
@@ -226,7 +339,7 @@ impl DiagramView {
     }
 
     fn step_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let order = self.layout.reading_order();
+        let order = &self.reading_order;
         if order.is_empty() {
             return;
         }
@@ -242,12 +355,7 @@ impl DiagramView {
 
     fn node_at(&self, sx: f32, sy: f32) -> Option<usize> {
         let (wx, wy) = self.cam.to_world(sx, sy);
-        self.layout
-            .boxes
-            .iter()
-            .rev()
-            .find(|b| wx >= b.x && wx <= b.right() && wy >= b.y && wy <= b.bottom())
-            .map(|b| b.node)
+        self.visibility.boxes(Rect(wx, wy, wx, wy)).last().copied()
     }
 
     fn open_selected(&mut self, cx: &mut Context<Self>) {
@@ -267,7 +375,7 @@ impl DiagramView {
     fn jump_matches(&self, query: &str) -> Vec<usize> {
         let labels: Vec<String> = (0..self.graph.nodes.len()).map(|i| self.graph.label(i)).collect();
         if query.is_empty() {
-            return self.layout.reading_order().into_iter().take(10).collect();
+            return self.reading_order.iter().copied().take(10).collect();
         }
         fuzzy_filter(&labels, query, |s| s.as_str()).into_iter().map(|(i, _)| i).take(10).collect()
     }
@@ -298,6 +406,13 @@ impl DiagramView {
             Cmd::Next => self.step_selection(true, cx),
             Cmd::Prev => self.step_selection(false, cx),
             Cmd::Open => self.open_selected(cx),
+            Cmd::Follow => {
+                if let Some(n) = self.selected {
+                    self.follow(n, cx);
+                }
+            }
+            Cmd::Shallower => self.change_depth(-1, cx),
+            Cmd::Deeper => self.change_depth(1, cx),
             Cmd::Jump => self.jump = Some(Jump { query: String::new(), cursor: 0 }),
             Cmd::Cancel => {
                 if self.jump.is_some() {
@@ -396,6 +511,11 @@ impl DiagramView {
             cx.notify();
             return;
         }
+        if m.alt && !m.control && !m.platform && matches!(key, "left" | "right") {
+            self.navigate(key == "right", cx);
+            cx.stop_propagation();
+            return;
+        }
         // ctrl / cmd chords belong to the application (zoom of the editor font, tabs, palette).
         if m.control || m.platform || m.alt {
             return;
@@ -429,45 +549,89 @@ impl DiagramView {
 
     fn on_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
-        let (sx, sy) = self.local(ev.position);
-        self.drag = Some((sx, sy));
-        let hit = self.node_at(sx, sy);
-        if ev.click_count >= 2 {
-            if hit.is_some() {
-                self.selected = hit;
-                self.open_selected(cx);
-            }
-            return;
-        }
-        if hit.is_some() {
-            self.select(hit, cx);
-        } else if self.selected.is_some() {
-            self.select(None, cx);
-        }
+        let at = self.local(ev.position);
+        let node = self.node_at(at.0, at.1);
+        self.drag = Some(Drag {
+            start: at,
+            last: at,
+            node,
+            moved: false,
+            move_node: ev.modifiers.shift && node.is_some(),
+            open: ev.click_count >= 2,
+        });
     }
 
     fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         if ev.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
+            if self.drag.take().is_some_and(|d| d.moved && d.move_node) {
+                cx.notify();
+            }
             return;
         }
-        let (sx, sy) = self.local(ev.position);
-        if let Some((px0, py0)) = self.drag {
-            self.cam.pan_screen(sx - px0, sy - py0);
-            self.drag = Some((sx, sy));
+        let (x, y) = self.local(ev.position);
+        if let Some(d) = &mut self.drag {
+            if !d.moved && (x - d.start.0).hypot(y - d.start.1) < 4.0 {
+                return;
+            }
+            d.moved = true;
+            if !d.move_node {
+                self.cam.pan_screen(x - d.last.0, y - d.last.1);
+            }
+            d.last = (x, y);
             cx.notify();
         }
     }
 
-    fn on_up(&mut self, _: &MouseUpEvent, _: &mut Context<Self>) {
-        self.drag = None;
+    fn on_up(&mut self, _: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(d) = self.drag.take() {
+            if d.moved && d.move_node {
+                if let Some(n) = d.node {
+                    let (x, y, _, _) = self.box_rect(n);
+                    Arc::make_mut(&mut self.layout).move_box(
+                        &self.graph,
+                        n,
+                        (x + (d.last.0 - d.start.0) / self.cam.zoom).max(0.),
+                        (y + (d.last.1 - d.start.1) / self.cam.zoom).max(0.),
+                    );
+                    self.update_layout_index();
+                }
+                cx.notify();
+            } else if !d.moved {
+                if let Some(n) = d.node {
+                    let focused = matches!(self.nav.current(), Place::Focus { schema, table, .. }
+                        if *schema == self.graph.nodes[n].schema && *table == self.graph.nodes[n].name);
+                    if focused && d.open {
+                        self.select(Some(n), cx);
+                        self.open_selected(cx);
+                    } else {
+                        self.follow(n, cx);
+                    }
+                } else {
+                    self.select(None, cx);
+                }
+            }
+        }
     }
 
     fn describe_selection(&self) -> Option<String> {
         let n = self.selected?;
         let node = &self.graph.nodes[n];
-        let out = self.graph.edges.iter().filter(|e| e.from == n && e.to != n).count();
-        let inn = self.graph.edges.iter().filter(|e| e.to == n && e.from != n).count();
+        let out = self
+            .graph
+            .edges
+            .iter()
+            .filter(|e| e.from == n && e.to != n)
+            .map(|e| e.to)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let inn = self
+            .graph
+            .edges
+            .iter()
+            .filter(|e| e.to == n && e.from != n)
+            .map(|e| e.from)
+            .collect::<std::collections::HashSet<_>>()
+            .len();
         let cols = node.columns.len();
         Some(format!(
             "{} · {cols} column{} · references {out} table{} · referenced by {inn}",
@@ -485,17 +649,8 @@ impl Render for DiagramView {
         if self.fit_pending > 0 {
             let (w, h) = self.view_size();
             if w > 1.0 && h > 1.0 {
-                self.fit();
+                self.fit_location();
                 self.fit_pending = 0;
-                if let Some(n) = self.selected {
-                    let (r, v) = (self.box_rect(n), self.view_size());
-                    self.cam.centre_on(r, v);
-                    // Keep the fit zoom but centre on the table when the whole diagram is much larger.
-                    if self.cam.zoom < 0.6 {
-                        self.cam.zoom = 1.0;
-                        self.cam.centre_on(r, v);
-                    }
-                }
             } else {
                 // A `notify` from inside `render` does not schedule another frame, so wait a moment and ask
                 // again from outside it.
@@ -521,6 +676,7 @@ impl Render for DiagramView {
             font,
         };
         let (graph, layout, metrics) = (self.graph.clone(), self.layout.clone(), self.metrics.clone());
+        let visibility = self.visibility.clone();
         let (cam, selected, near) = (self.cam, self.selected, self.near.clone());
         let bounds_cell = self.bounds.clone();
         let surface = canvas(
@@ -533,6 +689,7 @@ impl Render for DiagramView {
                     graph: &graph,
                     layout: &layout,
                     metrics: &metrics,
+                    visibility: &visibility,
                     cam,
                     selected,
                     near: &near,
@@ -542,6 +699,68 @@ impl Render for DiagramView {
             },
         )
         .size_full();
+
+        let depth = self.depth();
+        let button = |id, label, disabled| Button::new(id).ghost().small().label(label).disabled(disabled);
+        let toolbar = h_flex()
+            .h(px(34.))
+            .px_2()
+            .gap_1()
+            .items_center()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(button("er-back", "‹ Back", !self.nav.can_back()).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.navigate(false, cx);
+                    w.focus(&this.focus, cx);
+                },
+            )))
+            .child(button("er-forward", "Forward ›", !self.nav.can_forward()).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.navigate(true, cx);
+                    w.focus(&this.focus, cx);
+                },
+            )))
+            .child(button("er-overview", "Schema overview", depth.is_none()).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.overview(cx);
+                    w.focus(&this.focus, cx);
+                },
+            )))
+            .child(button("er-fit", "Fit", self.graph.nodes.is_empty()).on_click(cx.listener(
+                |this, _, w, cx| {
+                    this.fit();
+                    cx.notify();
+                    w.focus(&this.focus, cx);
+                },
+            )))
+            .children(depth.map(|d| {
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(button("er-shallower", "−", d == 0).on_click(cx.listener(|this, _, w, cx| {
+                        this.change_depth(-1, cx);
+                        w.focus(&this.focus, cx);
+                    })))
+                    .child(div().text_size(px(12.)).child(format!("Depth {d}")))
+                    .child(button("er-deeper", "+", d == MAX_DEPTH).on_click(cx.listener(
+                        |this, _, w, cx| {
+                            this.change_depth(1, cx);
+                            w.focus(&this.focus, cx);
+                        },
+                    )))
+            }))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).px_2().children(
+                match self.nav.current() {
+                    Place::Schema(schema) => Some(format!("{schema} · all tables")),
+                    Place::Focus { schema, table, .. } => Some(format!("{schema}.{table}")),
+                },
+            ))
+            .child(
+                button("er-open-table", "Open table", self.selected.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_selected(cx))),
+            );
 
         let empty = self.graph.nodes.is_empty();
         let n_tables = self.graph.nodes.len();
@@ -564,12 +783,12 @@ impl Render for DiagramView {
             .text_size(px(11.))
             .text_color(theme.muted_foreground)
             .child(div().flex_shrink_0().child(counts))
-            .children(self.describe_selection().map(|s| div().flex_shrink_0().text_color(theme.foreground).child(s)))
+            .children(self.selection_summary.clone().map(|s| div().min_w_0().truncate().text_color(theme.foreground).child(s)))
             .children(self.graph.notes.iter().map(|n| div().flex_shrink_0().child(n.clone())))
             // The keys come last and give way first (they are also in the palette, "Diagram: ..."); a toast
             // at the bottom right then covers the zoom, not the hint.
             .child(div().flex_1().min_w_0().truncate().child(
-                "hjkl pan · + - 0 zoom · f fit · tab select · / jump · enter open · s svg · m mermaid · r reload",
+                "Click table to explore · drag to pan · Shift+drag to move table · [ ] depth · Alt+←/→ history",
             ))
             .child(div().flex_shrink_0().child(zoom));
 
@@ -592,6 +811,23 @@ impl Render for DiagramView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.on_move(ev, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, _, cx| this.on_up(ev, cx)))
             .child(surface);
+        if let Some(d) = self.drag.as_ref().filter(|d| d.moved && d.move_node)
+            && let Some(n) = d.node
+        {
+            let (x, y, w, h) = self.box_rect(n);
+            let (sx, sy) = self.cam.to_screen(x, y);
+            body = body.child(
+                div()
+                    .absolute()
+                    .left(px(sx + d.last.0 - d.start.0))
+                    .top(px(sy + d.last.1 - d.start.1))
+                    .w(px(w * self.cam.zoom))
+                    .h(px(h * self.cam.zoom))
+                    .border_2()
+                    .border_color(theme.primary)
+                    .rounded_md(),
+            );
+        }
         if empty {
             body = body.child(
                 div()
@@ -601,9 +837,9 @@ impl Render for DiagramView {
                     .items_center()
                     .justify_center()
                     .text_color(theme.muted_foreground)
-                    .child(match &self.scope {
-                        Scope::Schema(s) => format!("Schema {s} has no tables to draw"),
-                        Scope::Table { table, .. } => format!("Table {table} is not in the loaded catalogue"),
+                    .child(match self.nav.current() {
+                        Place::Schema(s) => format!("Schema {s} has no tables to draw"),
+                        Place::Focus { table, .. } => format!("Table {table} is not in the loaded catalogue"),
                     }),
             );
         }
@@ -649,6 +885,6 @@ impl Render for DiagramView {
                 ),
             );
         }
-        v_flex().size_full().bg(theme.background).child(body).child(status)
+        v_flex().size_full().bg(theme.background).child(toolbar).child(body).child(status)
     }
 }

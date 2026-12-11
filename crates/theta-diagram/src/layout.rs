@@ -174,6 +174,59 @@ pub struct Layout {
 }
 
 impl Layout {
+    /// Place a table manually without recomputing every component. Only routes
+    /// attached to the moved table change. Custom placement is local to this view.
+    pub fn move_box(&mut self, graph: &Graph, node: usize, x: f32, y: f32) {
+        let Some(b) = self.boxes.get_mut(node) else { return };
+        let (dx, dy) = (x - b.x, y - b.y);
+        b.x = x;
+        b.y = y;
+        for row in &mut b.rows {
+            row.y += dy;
+        }
+        self.width = self.width.max(b.right() + 24.);
+        self.height = self.height.max(b.bottom() + 24.);
+        let move_bracket = |b: &mut Option<Bracket>| {
+            if let Some(b) = b {
+                b.x_edge += dx;
+                b.x_out += dx;
+                b.ticks.iter_mut().for_each(|y| *y += dy);
+            }
+        };
+        for i in graph.edges_of(node) {
+            let fk = &graph.edges[i];
+            let edge = &mut self.edges[i];
+            let (start, end) = if edge.owner_at_start { (fk.from, fk.to) } else { (fk.to, fk.from) };
+            if start == node {
+                move_bracket(&mut edge.start_bracket);
+            }
+            if end == node {
+                move_bracket(&mut edge.end_bracket);
+            }
+            if start == end {
+                for p in &mut edge.points {
+                    *p = (p.0 + dx, p.1 + dy);
+                }
+                continue;
+            }
+            let (Some(&a), Some(&z)) = (edge.points.first(), edge.points.last()) else { continue };
+            let a = if start == node { (a.0 + dx, a.1 + dy) } else { a };
+            let z = if end == node { (z.0 + dx, z.1 + dy) } else { z };
+            // Non-loop edges start on the left box's right side and end on the
+            // right box's left side. If they pass, take the route above both boxes
+            // instead of drawing through their interiors.
+            let (u, v) = (a.0 + 12., z.0 - 12.);
+            let points = if u < v {
+                let m = (u + v) / 2.;
+                vec![a, (m, a.1), (m, z.1), z]
+            } else {
+                let top = self.boxes[start].y.min(self.boxes[end].y) - 12.;
+                vec![a, (u, a.1), (u, top), (v, top), (v, z.1), z]
+            };
+            edge.points = simplify(points);
+        }
+    }
+
     /// Nodes left to right, then top to bottom: the order Tab walks through.
     pub fn reading_order(&self) -> Vec<usize> {
         let mut v: Vec<usize> = (0..self.boxes.len()).collect();
@@ -302,13 +355,24 @@ pub fn layout(g: &Graph, m: &Metrics) -> Layout {
         (a.len() == 1).cmp(&(b.len() == 1)).then(b.len().cmp(&a.len())).then(a[0].cmp(&b[0]))
     });
 
-    let mut locals: Vec<Local> = Vec::new();
-    for grp in &groups {
-        let edges: Vec<usize> = (0..g.edges.len())
-            .filter(|&e| grp.contains(&g.edges[e].from) && grp.contains(&g.edges[e].to))
-            .collect();
-        locals.push(layout_component(g, m, &sizes, grp, &edges));
+    // Assign each edge to its component once: the old loop rescanned all edges for each component.
+    let mut group_for = vec![0; n];
+    let mut local_for = vec![0; n];
+    for (i, group) in groups.iter().enumerate() {
+        for (local, &node) in group.iter().enumerate() {
+            group_for[node] = i;
+            local_for[node] = local;
+        }
     }
+    let mut grouped_edges = vec![Vec::new(); groups.len()];
+    for (i, edge) in g.edges.iter().enumerate() {
+        grouped_edges[group_for[edge.from]].push(i);
+    }
+    let locals: Vec<_> = groups
+        .iter()
+        .zip(&grouped_edges)
+        .map(|(nodes, edges)| layout_component(g, m, &sizes, nodes, edges, &local_for))
+        .collect();
 
     // Shelf packing.
     let area: f32 = locals.iter().map(|l| (l.w + m.component_gap) * (l.h + m.component_gap)).sum();
@@ -412,9 +476,16 @@ struct Chain {
     owner_left: bool,
 }
 
-fn layout_component(g: &Graph, m: &Metrics, sizes: &[Size], nodes: &[usize], edge_ids: &[usize]) -> Local {
+fn layout_component(
+    g: &Graph,
+    m: &Metrics,
+    sizes: &[Size],
+    nodes: &[usize],
+    edge_ids: &[usize],
+    local_for: &[usize],
+) -> Local {
     let k = nodes.len();
-    let local_of = |global: usize| nodes.iter().position(|&x| x == global).expect("edge inside component");
+    let local_of = |global: usize| local_for[global];
 
     // -- cycles and layers
     let mut pairs: Vec<(usize, usize)> = edge_ids
@@ -785,34 +856,59 @@ fn greedy_order(k: usize, edges: &[(usize, usize)]) -> Vec<usize> {
         out_adj[a].push(b);
         in_adj[b].push(a);
     }
+    use std::cmp::Reverse;
+    use std::collections::BTreeSet;
+
+    // Choose the same minimum-index sink/source and max-score fallback as the old scan,
+    // but change only neighbours' queue entries when removing a node.
+    let mut sinks: BTreeSet<usize> = (0..k).filter(|&v| outd[v] == 0).collect();
+    let mut sources: BTreeSet<usize> = (0..k).filter(|&v| ind[v] == 0).collect();
+    let mut by_score: BTreeSet<_> = (0..k).map(|v| (outd[v] - ind[v], Reverse(v))).collect();
     let mut gone = vec![false; k];
-    let (mut left, mut right): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
-    let mut remaining = k;
-    let remove = |v: usize, gone: &mut [bool], outd: &mut [i64], ind: &mut [i64]| {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let mut take = |v: usize,
+                    sinks: &mut BTreeSet<usize>,
+                    sources: &mut BTreeSet<usize>,
+                    by_score: &mut BTreeSet<(i64, Reverse<usize>)>| {
         gone[v] = true;
+        sinks.remove(&v);
+        sources.remove(&v);
+        by_score.remove(&(outd[v] - ind[v], Reverse(v)));
         for &w in &out_adj[v] {
-            ind[w] -= 1;
+            if !gone[w] {
+                by_score.remove(&(outd[w] - ind[w], Reverse(w)));
+                ind[w] -= 1;
+                by_score.insert((outd[w] - ind[w], Reverse(w)));
+                if ind[w] == 0 {
+                    sources.insert(w);
+                }
+            }
         }
         for &u in &in_adj[v] {
-            outd[u] -= 1;
+            if !gone[u] {
+                by_score.remove(&(outd[u] - ind[u], Reverse(u)));
+                outd[u] -= 1;
+                by_score.insert((outd[u] - ind[u], Reverse(u)));
+                if outd[u] == 0 {
+                    sinks.insert(u);
+                }
+            }
         }
     };
-    while remaining > 0 {
-        if let Some(v) = (0..k).find(|&v| !gone[v] && outd[v] == 0) {
-            remove(v, &mut gone, &mut outd, &mut ind);
-            right.push(v);
-        } else if let Some(v) = (0..k).find(|&v| !gone[v] && ind[v] == 0) {
-            remove(v, &mut gone, &mut outd, &mut ind);
-            left.push(v);
+    for _ in 0..k {
+        let (v, to_right) = if let Some(&v) = sinks.first() {
+            (v, true)
+        } else if let Some(&v) = sources.first() {
+            (v, false)
         } else {
-            let v = (0..k)
-                .filter(|&v| !gone[v])
-                .max_by_key(|&v| (outd[v] - ind[v], std::cmp::Reverse(v)))
-                .expect("a node remains");
-            remove(v, &mut gone, &mut outd, &mut ind);
+            (by_score.last().expect("a node remains").1.0, false)
+        };
+        take(v, &mut sinks, &mut sources, &mut by_score);
+        if to_right {
+            right.push(v);
+        } else {
             left.push(v);
         }
-        remaining -= 1;
     }
     right.reverse();
     left.extend(right);

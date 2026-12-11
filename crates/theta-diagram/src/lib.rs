@@ -5,10 +5,12 @@
 //! writer ([`svg`]) and Mermaid `erDiagram` text ([`mermaid`]). Pure Rust, no UI; the application paints the
 //! same [`Layout`] on screen (`crates/theta/src/er/`), so the picture, the SVG and the tests agree.
 
+pub mod explore;
 pub mod layout;
 pub mod mermaid;
 pub mod model;
 pub mod svg;
+pub mod visibility;
 
 #[cfg(test)]
 mod tests;
