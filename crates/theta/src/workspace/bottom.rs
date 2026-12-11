@@ -27,8 +27,8 @@ fn empty_state(tab: BottomTab) -> EmptyState {
         BottomTab::Plan => EmptyState::new(IconName::Network, "No query plan")
             .description("Run Explain to see how the database executes a statement.")
             .key_hint(KeyHint::new(&format!("{modk}-e"))),
-        BottomTab::Map => EmptyState::new(IconName::Map, "No geometry to display")
-            .description("Result columns containing geometry are drawn on a map."),
+        BottomTab::Map => EmptyState::new(IconName::Map, "No map data to display")
+            .description("Run a query with geometry or numeric latitude and longitude columns."),
         BottomTab::History => EmptyState::new(IconName::Clock, "No history yet")
             .description("Statements you run are kept here so you can run them again."),
     }
