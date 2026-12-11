@@ -9,11 +9,17 @@ pub enum ChartKind {
     Area,
     Scatter,
     Pie,
+    Histogram,
+    BoxPlot,
 }
 
 impl ChartKind {
-    pub const ALL: [ChartKind; 5] =
-        [ChartKind::Bar, ChartKind::Line, ChartKind::Area, ChartKind::Scatter, ChartKind::Pie];
+    pub const ALL: [ChartKind; 7] =
+        [Self::Bar, Self::Line, Self::Area, Self::Scatter, Self::Pie, Self::Histogram, Self::BoxPlot];
+
+    pub fn is_distribution(self) -> bool {
+        matches!(self, Self::Histogram | Self::BoxPlot)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -22,6 +28,8 @@ impl ChartKind {
             ChartKind::Area => "Area",
             ChartKind::Scatter => "Scatter",
             ChartKind::Pie => "Pie",
+            Self::Histogram => "Histogram",
+            Self::BoxPlot => "Box plot",
         }
     }
 }
@@ -53,11 +61,11 @@ impl Aggregate {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartSpec {
-    /// Column index of X.
+    /// Column index of X (the value column for distributions).
     pub x: usize,
-    /// Column indexes of Y, one series each. Empty is not drawable.
+    /// Column indexes of Y, one series each. Ignored for distributions.
     pub ys: Vec<usize>,
-    /// Column whose distinct values split every Y into one series each.
+    /// Column whose distinct values split series, or groups for a box plot.
     pub series: Option<usize>,
     pub kind: ChartKind,
     pub aggregate: Aggregate,
@@ -92,12 +100,12 @@ pub fn suggest(rs: &ResultSet) -> Option<ChartSpec> {
     let candidates: Vec<usize> = (0..cols.len()).filter(|&i| i != x && is_numeric(&cols[i])).collect();
     let ys = comparable_scale(rs, &candidates);
     if ys.is_empty() {
-        // One column of categories: count how often each occurs. A lone number column has nothing to plot.
-        return (!is_numeric(&cols[x])).then_some(ChartSpec {
+        // A scalar distribution needs no other column. For categories, count occurrences.
+        return Some(ChartSpec {
             x,
             ys: vec![x],
             series: None,
-            kind: ChartKind::Bar,
+            kind: if is_numeric(&cols[x]) { ChartKind::Histogram } else { ChartKind::Bar },
             aggregate: Aggregate::Count,
         });
     }
@@ -117,7 +125,11 @@ pub fn suggest(rs: &ResultSet) -> Option<ChartSpec> {
 fn comparable_scale(rs: &ResultSet, candidates: &[usize]) -> Vec<usize> {
     const SCALE_RATIO: f64 = 20.0;
     let peak = |col: usize| {
-        rs.rows.iter().filter_map(|r| r.get(col).and_then(number)).fold(0.0f64, |m, v| m.max(v.abs()))
+        rs.rows
+            .iter()
+            .take(2048)
+            .filter_map(|r| r.get(col).and_then(number))
+            .fold(0.0f64, |m, v| m.max(v.abs()))
     };
     let mut out = Vec::new();
     let mut first = 0.0;
@@ -140,7 +152,7 @@ fn comparable_scale(rs: &ResultSet, candidates: &[usize]) -> Vec<usize> {
 /// them better than a cloud of points.
 fn ascending_distinct(rs: &ResultSet, col: usize) -> bool {
     let mut prev: Option<f64> = None;
-    for row in &rs.rows {
+    for row in rs.rows.iter().take(2048) {
         let Some(v) = row.get(col).and_then(number) else { continue };
         if prev.is_some_and(|p| v <= p) {
             return false;
@@ -219,7 +231,6 @@ mod tests {
 
     #[test]
     fn nothing_plottable_gives_none() {
-        assert!(suggest(&rs(vec![col("n", TypeKind::Integer)], vec![])).is_none());
         assert!(suggest(&rs(vec![col("j", TypeKind::Json), col("b", TypeKind::Bytes)], vec![])).is_none());
         assert!(suggest(&rs(vec![], vec![])).is_none());
     }
