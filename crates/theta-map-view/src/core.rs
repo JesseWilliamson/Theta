@@ -197,7 +197,7 @@ impl TileStore {
                     self.paused_until = Some(Instant::now() + PAUSE_AFTER_OFFLINE);
                 }
                 self.last_wanted.clear();
-                self.consecutive_failures == OFFLINE_AFTER
+                self.consecutive_failures == OFFLINE_AFTER || (self.transient && self.consecutive_failures == 1)
             }
         }
     }
@@ -214,7 +214,7 @@ impl TileStore {
 
     /// Whether the "Basemap unavailable" chip should show.
     pub fn offline(&self) -> bool {
-        self.consecutive_failures >= OFFLINE_AFTER
+        self.consecutive_failures >= OFFLINE_AFTER || (self.transient && self.consecutive_failures > 0)
     }
 }
 

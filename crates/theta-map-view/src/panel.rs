@@ -88,6 +88,7 @@ pub struct MapPanel {
     /// Counts builds so a slow one never replaces a newer data set.
     build_gen: u64,
     _tasks: Vec<Task<()>>,
+    _settings: gpui_kit::Subscription,
 }
 
 impl EventEmitter<MapEvent> for MapPanel {}
@@ -263,6 +264,7 @@ impl MapPanel {
             preparing: None,
             build_gen: 0,
             _tasks: tasks,
+            _settings: cx.observe_global::<theta_ui::settings::SettingsStore>(|_, cx| cx.notify()),
         }
     }
 

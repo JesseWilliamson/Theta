@@ -465,6 +465,7 @@ impl SettingsView {
                     t => t,
                 }
             )))
+            .children(current.configuration_hint().map(note))
             .child(div().pt_3().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Layer defaults"))
             .child(note("What new layers start with. Layers you have restyled keep their style.".to_string()))
             .child(self.row(
