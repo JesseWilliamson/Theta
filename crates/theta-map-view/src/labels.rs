@@ -6,8 +6,6 @@ use std::collections::HashMap;
 /// A label that wants a place on screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Candidate {
-    /// Caller's id (returned for the placed ones).
-    pub id: usize,
     /// Top-left of the label's box, px.
     pub x: f64,
     /// Top of the box.
@@ -26,85 +24,84 @@ pub fn text_width(text: &str, size_px: f32) -> f64 {
 
 const BUCKET: f64 = 64.0;
 
-/// Pick the labels to show, in the order given (the caller sorts by importance). A label is
-/// dropped when it would overlap one already placed (with `gap` px of air), leaves `view`
-/// (`[width, height]`) entirely, or when `max` labels are placed.
-pub fn place(cands: &[Candidate], view: [f64; 2], gap: f64, max: usize) -> Vec<usize> {
-    let mut placed: Vec<Candidate> = Vec::new();
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
-    let mut out = Vec::new();
-    for c in cands {
-        if out.len() >= max {
-            break;
-        }
+/// Collision state that can also be reused across layers.
+#[derive(Default)]
+pub(crate) struct Placer {
+    placed: Vec<Candidate>,
+    grid: HashMap<(i64, i64), Vec<usize>>,
+}
+
+impl Placer {
+    pub(crate) fn accept(&mut self, c: &Candidate, view: [f64; 2], gap: f64) -> bool {
         if c.x + c.w < 0.0 || c.y + c.h < 0.0 || c.x > view[0] || c.y > view[1] {
-            continue;
+            return false;
         }
         let (x0, y0, x1, y1) = (c.x - gap, c.y - gap, c.x + c.w + gap, c.y + c.h + gap);
         let (bx0, bx1) = ((x0 / BUCKET).floor() as i64, (x1 / BUCKET).floor() as i64);
         let (by0, by1) = ((y0 / BUCKET).floor() as i64, (y1 / BUCKET).floor() as i64);
-        let mut clash = false;
-        'scan: for bx in bx0..=bx1 {
+        for bx in bx0..=bx1 {
             for by in by0..=by1 {
-                for &i in grid.get(&(bx, by)).into_iter().flatten() {
-                    let p = &placed[i];
+                for &i in self.grid.get(&(bx, by)).into_iter().flatten() {
+                    let p = &self.placed[i];
                     if x0 < p.x + p.w && x1 > p.x && y0 < p.y + p.h && y1 > p.y {
-                        clash = true;
-                        break 'scan;
+                        return false;
                     }
                 }
             }
         }
-        if clash {
-            continue;
-        }
-        let idx = placed.len();
-        placed.push(*c);
+        let idx = self.placed.len();
+        self.placed.push(*c);
         let (cx0, cx1) = ((c.x / BUCKET).floor() as i64, ((c.x + c.w) / BUCKET).floor() as i64);
         let (cy0, cy1) = ((c.y / BUCKET).floor() as i64, ((c.y + c.h) / BUCKET).floor() as i64);
         for bx in cx0..=cx1 {
             for by in cy0..=cy1 {
-                grid.entry((bx, by)).or_default().push(idx);
+                self.grid.entry((bx, by)).or_default().push(idx);
             }
         }
-        out.push(c.id);
+        true
     }
-    out
+}
+
+/// Greedy placement in priority order, with a hard cap on accepted labels.
+#[cfg(test)]
+pub fn place(cands: &[Candidate], view: [f64; 2], gap: f64, max: usize) -> Vec<usize> {
+    let mut placer = Placer::default();
+    cands.iter().enumerate().filter(|(_, c)| placer.accept(c, view, gap)).take(max).map(|(i, _)| i).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn c(id: usize, x: f64, y: f64) -> Candidate {
-        Candidate { id, x, y, w: 50.0, h: 14.0 }
+    fn c(x: f64, y: f64) -> Candidate {
+        Candidate { x, y, w: 50.0, h: 14.0 }
     }
 
     #[test]
     fn overlapping_labels_keep_the_first() {
-        let got = place(&[c(0, 10.0, 10.0), c(1, 30.0, 12.0), c(2, 200.0, 10.0)], [800.0, 600.0], 2.0, 100);
+        let got = place(&[c(10.0, 10.0), c(30.0, 12.0), c(200.0, 10.0)], [800.0, 600.0], 2.0, 100);
         assert_eq!(got, vec![0, 2]);
     }
 
     #[test]
     fn labels_that_only_touch_within_the_gap_collide() {
         // 1 px apart horizontally: closer than the 2 px gap.
-        assert_eq!(place(&[c(0, 0.0, 0.0), c(1, 51.0, 0.0)], [800.0, 600.0], 2.0, 100), vec![0]);
-        assert_eq!(place(&[c(0, 0.0, 0.0), c(1, 53.0, 0.0)], [800.0, 600.0], 2.0, 100), vec![0, 1]);
+        assert_eq!(place(&[c(0.0, 0.0), c(51.0, 0.0)], [800.0, 600.0], 2.0, 100), vec![0]);
+        assert_eq!(place(&[c(0.0, 0.0), c(53.0, 0.0)], [800.0, 600.0], 2.0, 100), vec![0, 1]);
     }
 
     #[test]
     fn labels_outside_the_view_are_dropped_and_the_cap_applies() {
-        let got = place(&[c(0, -100.0, 5.0), c(1, 900.0, 5.0), c(2, 10.0, 5.0)], [800.0, 600.0], 2.0, 100);
+        let got = place(&[c(-100.0, 5.0), c(900.0, 5.0), c(10.0, 5.0)], [800.0, 600.0], 2.0, 100);
         assert_eq!(got, vec![2]);
-        let many: Vec<Candidate> = (0..50).map(|i| c(i, f64::from(i as u32) * 60.0 % 780.0, (i / 13) as f64 * 40.0)).collect();
+        let many: Vec<Candidate> = (0..50).map(|i| c(f64::from(i as u32) * 60.0 % 780.0, (i / 13) as f64 * 40.0)).collect();
         assert_eq!(place(&many, [800.0, 600.0], 2.0, 5).len(), 5);
     }
 
     #[test]
     fn a_label_spanning_buckets_still_collides_with_a_neighbour_in_another_bucket() {
-        let wide = Candidate { id: 0, x: 10.0, y: 10.0, w: 300.0, h: 14.0 };
-        let hit = Candidate { id: 1, x: 250.0, y: 12.0, w: 40.0, h: 14.0 };
+        let wide = Candidate { x: 10.0, y: 10.0, w: 300.0, h: 14.0 };
+        let hit = Candidate { x: 250.0, y: 12.0, w: 40.0, h: 14.0 };
         assert_eq!(place(&[wide, hit], [800.0, 600.0], 0.0, 10), vec![0]);
     }
 

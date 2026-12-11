@@ -433,6 +433,14 @@ pub(crate) fn style_rows(style: &LayerStyle, info: &PanelInfo) -> Vec<Row> {
             out.push(step(Sect::Labels, "Minimum zoom", format!("{:.0}", style.labels.min_zoom), zoom(-1.0), zoom(1.0)));
             let size = |d: f32| move |s: &mut LayerStyle| s.labels.size_px = (s.labels.size_px + d).clamp(8.0, 24.0);
             out.push(step(Sect::Labels, "Text size", format!("{:.0} px", style.labels.size_px), size(-1.0), size(1.0)));
+            out.push(choice(
+                Sect::Labels,
+                "Placement",
+                if style.labels.follow_line { "Follow line" } else { "Horizontal" }.into(),
+                vec!["Horizontal".into(), "Follow line".into()],
+                Some(usize::from(style.labels.follow_line)),
+                |s, i| s.labels.follow_line = i == 1,
+            ));
             opacity_row(&mut out, style, Sect::Labels);
         }
         LayerKind::Heatmap => {

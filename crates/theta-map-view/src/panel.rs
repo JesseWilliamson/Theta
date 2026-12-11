@@ -180,6 +180,19 @@ impl MapPanel {
     /// A panel with no content (shows the empty state).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         ensure_bindings(cx);
+        cx.on_release(|panel, app| {
+            let mut core = panel.core.borrow_mut();
+            let mut retired = std::mem::take(&mut core.ls.retired);
+            core.ls.curved_label_rasters.retire_all(&mut retired);
+            if !retired.is_empty() {
+                // Defer until the current window is back in App's live-window set.
+                app.defer(move |app| {
+                    for image in retired {
+                        app.drop_image(image, None);
+                    }
+                });
+            }
+        }).detach();
         let core = Rc::new(RefCell::new(Core::new(theta_ui::settings::DEFAULT_TILE_URL.to_string())));
         core.borrow_mut().apply_basemap(&current_basemap(cx));
         core.borrow_mut().set_defaults(map_defaults(Settings::get(cx)));
