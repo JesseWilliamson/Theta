@@ -12,7 +12,7 @@ use crate::scene::{Colors, paint_map};
 use crate::world::{Mode, lon_lat_to_world, world_to_lon_lat};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
 };
@@ -1015,7 +1015,7 @@ impl MapPanel {
                         .dropdown_menu(move |mut menu, window, cx| {
                             for (i, layer, current, columns) in layers.iter().cloned() {
                                 let e = entity.clone();
-                                menu = menu.submenu(layer, window, cx, move |m, w, cx| {
+                                let options = move |m: PopupMenu, w: &mut Window, cx: &mut Context<PopupMenu>| {
                                     let flat = e.clone();
                                     let m = m.item(PopupMenuItem::new("On the surface").checked(current == Elevation::Surface)
                                         .on_click(move |_, _, cx| { flat.update(cx, |this, cx| this.set_globe_elevation(i, Elevation::Surface, cx)).ok(); }));
@@ -1044,7 +1044,11 @@ impl MapPanel {
                                         }
                                         m
                                     })
-                                });
+                                };
+                                if layers.len() == 1 {
+                                    return options(menu, window, cx);
+                                }
+                                menu = menu.submenu(layer, window, cx, options);
                             }
                             menu
                         })),
