@@ -28,7 +28,7 @@ struct Release {
 struct Update {
     version: Version,
     tag: String,
-    asset: Option<String>,
+    asset: String,
 }
 
 fn preferred_asset(version: &str, os: &str, arch: &str, assets: &[Asset]) -> Option<String> {
@@ -63,11 +63,8 @@ fn newest(bytes: &[u8], current: &Version, os: &str, arch: &str) -> serde_json::
             {
                 return None;
             }
-            let asset = preferred_asset(&version.to_string(), os, arch, &r.assets);
-            // A release without any downloadable asset is not an app update.
-            if r.assets.is_empty() {
-                return None;
-            }
+            // A newer release for another platform must not hide an installable update.
+            let asset = preferred_asset(&version.to_string(), os, arch, &r.assets)?;
             Some(Update { version, tag: r.tag_name, asset })
         })
         .max_by(|a, b| a.version.cmp_precedence(&b.version)))
@@ -101,7 +98,7 @@ impl Render for UpdateDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let message = match &self.0 {
             State::Checking => format!("Checking GitHub for updates to Theta {CURRENT}…"),
-            State::Current => format!("No newer release was found for Theta {CURRENT}."),
+            State::Current => format!("No compatible newer installer was found for Theta {CURRENT}."),
             State::Available(u) => format!("Theta {} is available. You’re running {CURRENT}.", u.version),
             State::Unavailable => "Couldn’t check GitHub. You can still look at the releases page.".into(),
         };
@@ -110,7 +107,7 @@ impl Render for UpdateDialog {
             _ => ("View GitHub releases", RELEASES.into()),
         };
         let asset = match &self.0 {
-            State::Available(u) => u.asset.as_deref(),
+            State::Available(u) => Some(u.asset.as_str()),
             _ => None,
         };
         let mut body = v_flex().gap_3().child(div().child(message));
@@ -168,7 +165,7 @@ mod tests {
         let current = Version::parse("1.0.0").unwrap();
         let u = newest(&fixture(), &current, "windows", "x86_64").unwrap().unwrap();
         assert_eq!(u.tag, "v1.0.1");
-        assert_eq!(u.asset.as_deref(), Some("theta-1.0.1-windows-x86_64-setup.exe"));
+        assert_eq!(u.asset, "theta-1.0.1-windows-x86_64-setup.exe");
     }
 
     #[test]
@@ -177,6 +174,28 @@ mod tests {
         let u = newest(&fixture(), &current, "windows", "x86_64").unwrap().unwrap();
         assert_eq!(u.tag, "v1.1.0-alpha.10");
         assert!(newest(&fixture(), &u.version, "windows", "x86_64").unwrap().is_none());
+    }
+
+    #[test]
+    fn newer_release_for_another_platform_does_not_hide_windows_update() {
+        let releases = json!([
+            {
+                "tag_name": "v0.1.0-alpha.13", "draft": false, "prerelease": true,
+                "assets": [{"name": "Theta-0.1.0-alpha.13-macos-arm64.dmg"}, {"name": "SHA256SUMS"}]
+            },
+            {
+                "tag_name": "v0.1.0-alpha.12", "draft": false, "prerelease": true,
+                "assets": [{"name": "theta-0.1.0-alpha.12-windows-x86_64-setup.exe"}]
+            }
+        ]);
+        let current = Version::parse("0.1.0-alpha.11").unwrap();
+        let bytes = serde_json::to_vec(&releases).unwrap();
+        let update = newest(&bytes, &current, "windows", "x86_64").unwrap().unwrap();
+        assert_eq!(update.tag, "v0.1.0-alpha.12");
+        assert_eq!(update.asset, "theta-0.1.0-alpha.12-windows-x86_64-setup.exe");
+
+        let bytes = serde_json::to_vec(&json!([releases[0]])).unwrap();
+        assert!(newest(&bytes, &current, "windows", "x86_64").unwrap().is_none());
     }
 
     #[test]
