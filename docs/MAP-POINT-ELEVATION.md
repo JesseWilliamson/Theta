@@ -28,7 +28,11 @@ for the GDA2020 CRS definitions.
 heights remain negative. This currently exposes Z for a single point per
 result cell, not independent altitudes on the vertices of lines, polygons, or
 collections. It does not change the existing 2D geometry export or query results.
-You can also return altitude or a thematic bar metric as its own numeric column.
+Where Globe → 3D height is available, only verified ellipsoidal geometry is selected as altitude
+automatically. The metric menus exclude raw Z. A regular query column is
+available as altitude only if you explicitly choose to assume it is in metres.
+Relative bars can still use raw Z or another numeric column, and their tooltip
+does not imply a vertical unit. Column aliases do not change geometry provenance.
 
 For example, in PostgreSQL with PostGIS:
 

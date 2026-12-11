@@ -50,7 +50,7 @@ mod world;
 
 pub use classify::Method as ClassMethod;
 pub use deckgl::{DECK_SRI, DECK_VERSION, MAPLIBRE_CSS_SRI, MAPLIBRE_JS_SRI, MAPLIBRE_VERSION, file_url, write_deck_page};
-pub use model::{MapEvent, MapFeature, MapLayer, MapValue, RowInfo};
+pub use model::{GeometryHeight, MapEvent, MapFeature, MapLayer, MapValue, RowInfo};
 pub use ramp::PaletteId;
 pub use style::{MapDefaults, BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, Simplify, TilingMode};
 pub use panel::{LayerPerf, MapPanel};

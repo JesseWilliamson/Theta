@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use theta_core::{Column, ResultSet, TypeKind, Value};
 use theta_geo::{Feature, PointElevation};
-use theta_map_view::{MapFeature, MapLayer, MapValue};
+use theta_map_view::{GeometryHeight, MapFeature, MapLayer, MapValue};
 
 pub const MAX_PROPERTIES: usize = 12;
 const MAX_PROP_CHARS: usize = 120;
@@ -135,9 +135,11 @@ pub fn extract(result: &ResultSet) -> Option<GeoData> {
     }
     if !elevation_rows.is_empty() {
         for (layer, fields) in layers.iter_mut().zip(&elevation_fields) {
-            for (enabled, name) in fields.iter().zip(["Geometry altitude (m)", "Geometry Z (source units)"]) {
+            let measured = ("Geometry altitude (m)", GeometryHeight::EllipsoidalMetres);
+            let raw = ("Geometry Z (source units)", GeometryHeight::RawZ);
+            for (enabled, (name, kind)) in fields.iter().zip([measured, raw]) {
                 if *enabled {
-                    layer.columns.push(unused_column_name(&layer.columns, name));
+                    layer.push_geometry_height(unused_column_name(&layer.columns, name), kind);
                 }
             }
         }
@@ -219,6 +221,9 @@ mod tests {
             g.layers[0].columns,
             ["label", "sample_count", "Geometry altitude (m)", "Geometry Z (source units)"]
         );
+        assert_eq!(g.layers[0].geometry_height(1), None);
+        assert_eq!(g.layers[0].geometry_height(2), Some(GeometryHeight::EllipsoidalMetres));
+        assert_eq!(g.layers[0].geometry_height(3), Some(GeometryHeight::RawZ));
         for (i, (srid, count, height, raw)) in [
             (7843, 82.0, MapValue::Num(42.0), MapValue::Null),
             (4979, 5.0, MapValue::Num(-12.0), MapValue::Null),
@@ -342,6 +347,13 @@ mod tests {
             ["name", "Geometry altitude (m)", "Geometry altitude (m) (2)", "Geometry Z (source units)"],
         );
         assert_eq!(g.layers[1].columns, ["name", "Geometry altitude (m)"]);
+        assert_eq!(g.layers[0].geometry_height(1), None);
+        assert_eq!(g.layers[0].geometry_height(2), Some(GeometryHeight::EllipsoidalMetres));
+        assert_eq!(g.layers[0].geometry_height(3), Some(GeometryHeight::RawZ));
+        assert_eq!(g.layers[1].geometry_height(1), None);
+        let cloned = g.layers[0].clone();
+        assert_eq!(cloned.geometry_height(2), Some(GeometryHeight::EllipsoidalMetres));
+        assert_eq!(cloned.geometry_height(3), Some(GeometryHeight::RawZ));
         assert_eq!(&g.features[0].values[2..], &[MapValue::Num(-12.5), MapValue::Null]);
         assert_eq!(&g.features[2].values[2..], &[MapValue::Null, MapValue::Num(75.0)]);
         assert_eq!(&g.features[4].values[2..], &[MapValue::Null, MapValue::Null]);
