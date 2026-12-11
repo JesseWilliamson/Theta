@@ -137,8 +137,14 @@ jobs:
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
-          mkdir dist
-          packaging/macos/bundle.sh target/${{ matrix.target }}/release/theta \
+          # Keep the built app, then reclaim the compiled dependencies and DuckDB
+          # intermediates before hdiutil creates its temporary disk image.
+          mkdir -p dist "$RUNNER_TEMP/theta-release"
+          mv "target/${{ matrix.target }}/release/theta" "$RUNNER_TEMP/theta-release/theta"
+          df -h . "$RUNNER_TEMP"
+          cargo clean --target-dir target
+          df -h . "$RUNNER_TEMP"
+          packaging/macos/bundle.sh "$RUNNER_TEMP/theta-release/theta" \
             ${{ steps.v.outputs.version }} "${{ endsWith(matrix.name, 'arm64') && 'arm64' || 'x86_64' }}" dist
       - name: Package (Windows)
         if: runner.os == 'Windows'
