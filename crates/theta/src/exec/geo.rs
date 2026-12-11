@@ -183,6 +183,63 @@ mod tests {
     }
 
     #[test]
+    fn australian_3d_query_points_keep_source_srid_and_only_promote_ellipsoidal_z() {
+        let mut r = ResultSet {
+            columns: vec![
+                col("label", TypeKind::Text),
+                col("geom", TypeKind::Text),
+                col("sample_count", TypeKind::Integer),
+            ],
+            rows: vec![
+                vec![
+                    Value::Text("NSW datum".into()),
+                    Value::Text("SRID=7843;POINT Z (151.78 -32.93 42)".into()),
+                    Value::Int(82),
+                ],
+                vec![
+                    Value::Text("WGS 84 datum".into()),
+                    Value::Text("SRID=4979;POINT Z (151.80 -32.94 -12)".into()),
+                    Value::Int(5),
+                ],
+                vec![
+                    Value::Text("GDA2020 2D".into()),
+                    Value::Text("SRID=7844;POINT Z (151.82 -32.95 7)".into()),
+                    Value::Int(3),
+                ],
+                vec![
+                    Value::Text("AHD".into()),
+                    Value::Text("SRID=9463;POINT Z (151.84 -32.96 9)".into()),
+                    Value::Int(1),
+                ],
+            ],
+            truncated: false,
+        };
+        let g = extract(&r).unwrap();
+        assert_eq!(
+            g.layers[0].columns,
+            ["label", "sample_count", "Geometry altitude (m)", "Geometry Z (source units)"]
+        );
+        for (i, (srid, count, height, raw)) in [
+            (7843, 82.0, MapValue::Num(42.0), MapValue::Null),
+            (4979, 5.0, MapValue::Num(-12.0), MapValue::Null),
+            (7844, 3.0, MapValue::Null, MapValue::Num(7.0)),
+            (9463, 1.0, MapValue::Null, MapValue::Num(9.0)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let f = &g.features[i];
+            assert_eq!(f.row, i);
+            assert_eq!(f.feature.srid, Some(srid));
+            assert_eq!(f.values[1..], [MapValue::Num(count), height, raw]);
+        }
+        r.rows.truncate(1);
+        let g = extract(&r).unwrap();
+        assert_eq!(g.layers[0].columns, ["label", "sample_count", "Geometry altitude (m)"]);
+        assert_eq!(g.features[0].values[2], MapValue::Num(42.0));
+    }
+
+    #[test]
     fn wkb_column_becomes_layer() {
         let r = ResultSet {
             columns: vec![

@@ -111,7 +111,7 @@ fn read_geometry(
             if has_z {
                 let z = r.f64(le)?;
                 if depth == 0 && c.iter().all(|v| v.is_finite()) {
-                    elevation = PointElevation::new(z, srid == Some(4979));
+                    elevation = PointElevation::new(z, crate::crs::ellipsoidal_metres(srid));
                 }
             }
             if has_m {

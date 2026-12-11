@@ -130,7 +130,10 @@ pub struct Prepared {
 
 fn crs_label(srid: Option<i32>, crs: Crs) -> String {
     match crs {
-        Crs::Geographic => "EPSG:4326".into(),
+        Crs::Geographic => match srid.filter(|s| *s != 0) {
+            Some(s) => format!("EPSG:{s}"),
+            None => "inferred lon/lat".into(),
+        },
         Crs::WebMercator => "reprojected from EPSG:3857".into(),
         Crs::Utm { .. } => format!("reprojected from EPSG:{}", srid.unwrap_or(0)),
         Crs::Planar => "planar \u{2014} unknown SRID".into(),
@@ -200,7 +203,14 @@ mod tests {
     use theta_geo::{Feature, MapView};
 
     fn mf(g: Geometry, srid: Option<i32>) -> MapFeature {
-        MapFeature { feature: Feature::new(g, srid), row: 0, label: None, properties: vec![], values: vec![], layer: 0 }
+        MapFeature {
+            feature: Feature::new(g, srid),
+            row: 0,
+            label: None,
+            properties: vec![],
+            values: vec![],
+            layer: 0,
+        }
     }
 
     #[test]
@@ -232,6 +242,26 @@ mod tests {
         let ll = world_to_lon_lat(p.features[0].geom.bbox().unwrap().min);
         assert!((ll[0] - 16.37).abs() < 0.05 && (ll[1] - 48.2).abs() < 0.05, "{ll:?}");
         assert_eq!(p.crs_note, "reprojected from EPSG:32633");
+    }
+
+    #[test]
+    fn gda2020_3d_is_geographic_alone_and_does_not_disappear_in_mixed_results() {
+        let row = |text| {
+            let (feature, elevation) = theta_geo::parse_any_text_with_elevation(text).unwrap();
+            assert!(elevation.unwrap().metres);
+            MapFeature { feature, row: 0, label: None, properties: vec![], values: vec![], layer: 0 }
+        };
+        let a = row("SRID=7843;POINT Z (151.78 -32.93 42)");
+        let solo = prepare(std::slice::from_ref(&a));
+        assert_eq!(solo.mode, Mode::Geographic);
+        assert_eq!(solo.crs_note, "EPSG:7843");
+        let b = row("SRID=4979;POINT Z (151.80 -32.94 -12)");
+        let mixed = prepare(&[a, b]);
+        assert_eq!(mixed.features.len(), 2);
+        assert_eq!(mixed.skipped, 0);
+        assert_eq!(mixed.crs_note, "EPSG:7843, EPSG:4979");
+        let [lon, lat] = world_to_lon_lat(mixed.features[0].bbox.min);
+        assert!((lon - 151.78).abs() < 1e-8 && (lat + 32.93).abs() < 1e-8);
     }
 
     #[test]

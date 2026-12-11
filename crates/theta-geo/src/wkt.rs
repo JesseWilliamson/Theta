@@ -303,7 +303,7 @@ pub(crate) fn parse_wkt_with_elevation(text: &str) -> Result<(Feature, Option<Po
     if p.peek().is_some() {
         return p.err("unexpected trailing input");
     }
-    let elevation = p.point_z.and_then(|z| PointElevation::new(z, srid == Some(4979)));
+    let elevation = p.point_z.and_then(|z| PointElevation::new(z, crate::crs::ellipsoidal_metres(srid)));
     Ok((Feature { geometry, srid }, elevation))
 }
 

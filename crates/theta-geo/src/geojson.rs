@@ -90,7 +90,7 @@ pub(crate) fn parse_geojson_with_elevation(
     let root: Value = serde_json::from_str(text).map_err(|e| GeoError::InvalidGeoJson(e.to_string()))?;
     let named_srid = crs_srid(&root);
     let srid = Some(named_srid.unwrap_or(4326));
-    let metres = matches!(named_srid, Some(4979)) || root.get("crs").is_none();
+    let metres = crate::crs::ellipsoidal_metres(named_srid) || root.get("crs").is_none();
     let one = |g: &Value| {
         let geometry = geometry(g, 0)?;
         let elevation = match geometry {

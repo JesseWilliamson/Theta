@@ -8,7 +8,7 @@ pub type Coord = [f64; 2];
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointElevation {
     pub value: f64,
-    /// True only when the source format or explicit CRS defines height in metres.
+    /// True only when the source format or explicit CRS defines ellipsoidal height in metres.
     pub metres: bool,
 }
 

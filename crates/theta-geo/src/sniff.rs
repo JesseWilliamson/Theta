@@ -152,12 +152,16 @@ mod elevations {
                     &[31.0, 99.0][..],
                     Some(PointElevation { value: 31.0, metres: true }),
                 ),
+                (0xa000_0001, Some(7843), &[42.0][..], Some(PointElevation { value: 42.0, metres: true })),
+                (0xa000_0001, Some(7844), &[42.0][..], Some(PointElevation { value: 42.0, metres: false })),
+                (0xa000_0001, Some(9463), &[42.0][..], Some(PointElevation { value: 42.0, metres: false })),
             ] {
                 let mut xy = vec![151.0, -33.0];
                 xy.extend(tail);
                 let bytes = point_wkb(le, ty, srid, &xy);
                 let (feature, height) = parse_wkb_with_elevation(&bytes).unwrap();
                 assert_eq!(feature.geometry, Geometry::Point(Some([151.0, -33.0])));
+                assert_eq!(feature.srid, srid.map(|n| n as i32));
                 assert_eq!(height, expected);
                 let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
                 assert_eq!(parse_any_text_with_elevation(&hex).unwrap(), (feature, height));
@@ -185,6 +189,23 @@ mod elevations {
         ] {
             let got = parse_any_text_with_elevation(s).unwrap().1;
             assert_eq!(got, height.map(|(value, metres)| PointElevation { value, metres }), "{s}");
+        }
+    }
+
+    #[test]
+    fn australian_crs_tags_are_preserved_for_text_geometries() {
+        for (srid, metres) in [(7843, true), (7844, false), (9463, false)] {
+            for s in [
+                format!("SRID={srid}; POINT Z (151.78 -32.93 -42)"),
+                format!(
+                    r#"{{"type":"Point","coordinates":[151.78,-32.93,-42],"crs":{{"properties":{{"name":"EPSG:{srid}"}}}}}}"#,
+                ),
+            ] {
+                let (feature, z) = parse_any_text_with_elevation(&s).unwrap();
+                assert_eq!(feature.srid, Some(srid));
+                assert_eq!(feature.geometry, Geometry::Point(Some([151.78, -32.93])));
+                assert_eq!(z, Some(PointElevation { value: -42.0, metres }));
+            }
         }
     }
 
