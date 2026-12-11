@@ -88,6 +88,7 @@ pub struct MapPanel {
     /// Counts builds so a slow one never replaces a newer data set.
     build_gen: u64,
     _tasks: Vec<Task<()>>,
+    _settings: gpui_kit::Subscription,
 }
 
 impl EventEmitter<MapEvent> for MapPanel {}
@@ -112,6 +113,70 @@ pub(crate) fn map_defaults(s: &Settings) -> MapDefaults {
 }
 
 impl MapPanel {
+    fn provider_attribution(&self, core: &Core, size: [f64; 2]) -> Option<AnyElement> {
+        use crate::providers::Provider;
+        use std::sync::OnceLock;
+
+        static GOOGLE: OnceLock<Option<Arc<gpui_kit::RenderImage>>> = OnceLock::new();
+        static MAPBOX: OnceLock<Option<Arc<gpui_kit::RenderImage>>> = OnceLock::new();
+        let provider = core.basemap_info.provider()?;
+        let crate::camera::Camera::Geo(view) = core.camera else { return None };
+        let rgb_ink = gpui_kit::rgb(0x252525);
+        let panel = h_flex()
+            .id("basemap-provider-credits")
+            .absolute()
+            .right(px(0.))
+            .bottom(px(0.))
+            .max_w(px((size[0] - 8.0).max(60.0) as f32))
+            .flex_wrap()
+            .gap_x_2()
+            .bg(gpui_kit::rgb(0xffffff))
+            .px(px(10.))
+            .pt(px(10.))
+            .pb(px(5.))
+            .text_size(px(12.))
+            .text_color(rgb_ink);
+        if provider.google() {
+            let credits: std::collections::BTreeSet<_> = view.visible_tiles_capped(core.tiles.max_zoom)
+                .into_iter().filter_map(|(tile, _, _)| {
+                    core.tiles.image(tile).map(|image| image.attribution.as_str())
+                }).filter(|text| !text.is_empty()).collect();
+            if credits.is_empty() {
+                return None;
+            }
+            let logo = GOOGLE.get_or_init(|| crate::decode::decode_tile(include_bytes!("../assets/google-maps.png")).ok());
+            let mut panel = panel;
+            panel = if let Some(logo) = logo {
+                panel.child(div().id("google-maps-logo").aria_label("Google Maps")
+                    .child(gpui_kit::img(logo.clone()).w(px(81.1)).h(px(17.))))
+            } else {
+                panel.child("Google Maps")
+            };
+            return Some(panel.child(credits.into_iter().collect::<Vec<_>>().join(" • ")).into_any_element());
+        }
+
+        let logo = MAPBOX.get_or_init(|| crate::decode::decode_tile(include_bytes!("../assets/mapbox.png")).ok());
+        let link = |id: &'static str, label: &'static str, url: String| {
+            div().id(id).cursor_pointer().underline().child(label)
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        let mut panel = panel;
+        if let Some(logo) = logo {
+            panel = panel.child(div().id("mapbox-logo").cursor_pointer()
+                .child(gpui_kit::img(logo.clone()).w(px(88.)).h(px(23.)))
+                .on_click(|_, _, cx| cx.open_url("https://www.mapbox.com/")));
+        }
+        panel = panel.child(link("mapbox-credit", "© Mapbox", "https://www.mapbox.com/".into()))
+            .child(link("osm-credit", "© OpenStreetMap", "https://www.openstreetmap.org/copyright".into()))
+            .child(link("mapbox-feedback", "Improve this map", format!(
+                "https://apps.mapbox.com/feedback/#/{}/{}/{}", view.center[0], view.center[1], view.zoom,
+            )));
+        if provider == Provider::MapboxSatellite {
+            panel = panel.child(link("maxar-credit", "© Maxar", "https://www.maxar.com/".into()));
+        }
+        Some(panel.into_any_element())
+    }
+
     /// A panel with no content (shows the empty state).
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         ensure_bindings(cx);
@@ -199,6 +264,7 @@ impl MapPanel {
             preparing: None,
             build_gen: 0,
             _tasks: tasks,
+            _settings: cx.observe_global::<theta_ui::settings::SettingsStore>(|_, cx| cx.notify()),
         }
     }
 
@@ -731,7 +797,7 @@ impl MapPanel {
         let geographic = core.prepared.mode == Mode::Geographic;
         let (basemap, dim, measuring) = (core.basemap, core.dim, core.measuring);
         let basemap_name = core.basemap_info.name.clone();
-        let dark_basemap = core.basemap_info.dark;
+        let dark_basemap = core.basemap_info.dark || core.basemap_info.provider().is_some();
         let n_visible = core.prepared.features.iter().filter(|f| core.layer_visible(f)).count();
         drop(core);
         let sep = || div().w(px(1.)).h(px(14.)).mx_1().bg(t.border);
@@ -786,7 +852,7 @@ impl MapPanel {
                         for b in crate::basemap::all(Settings::get(cx)) {
                             let id = b.id.clone();
                             menu = menu.item(
-                                PopupMenuItem::new(b.name.clone()).checked(b.id == current).on_click(
+                                PopupMenuItem::new(if b.configuration_hint().is_some() { format!("{} (key required)", b.name) } else { b.name.clone() }).checked(b.id == current).on_click(
                                     move |_, _, cx| {
                                         let id = id.clone();
                                         Settings::update(cx, move |s| s.map_basemap = id);
@@ -927,11 +993,18 @@ impl MapPanel {
         } else if core.ls.tiles_missing > 0 || core.agg_pending() {
             chips = chips.child(chip(t).child("Updating layers\u{2026}"));
         }
+        if core.prepared.mode == Mode::Geographic && let Some(hint) = core.basemap_info.configuration_hint() {
+            chips = chips.child(chip(t).child(hint));
+        }
         if core.prepared.mode == Mode::Geographic && core.basemap && core.tiles.offline() {
             chips = chips.child(
                 chip(t)
                     .child(Icon::new(IconName::WifiOff).size(px(12.)).text_color(t.muted_fg))
-                    .child("Basemap unavailable \u{2014} offline?")
+                    .child(if core.basemap_info.provider().is_some() {
+                        core.tiles.last_error.clone().unwrap_or_else(|| "Basemap unavailable: check the provider key and quota.".into())
+                    } else {
+                        "Basemap unavailable — offline?".into()
+                    })
                     .child(Button::new("map-retry").ghost().xsmall().label("Retry").on_click(cx.listener(
                         |this, _, _, cx| {
                             this.core.borrow_mut().tiles.retry();
@@ -1024,13 +1097,18 @@ impl MapPanel {
         // Attribution (always shown with a basemap) in the bottom-right corner, and a quiet
         // scale bar just above it: no box, a 1px rule with end ticks and a haloed label, so
         // it reads over light and dark tiles without drawing the eye.
-        let attribution = (core.prepared.mode == Mode::Geographic && core.basemap)
+        let paid = if core.prepared.mode == Mode::Geographic && core.basemap {
+            self.provider_attribution(&core, size)
+        } else {
+            None
+        };
+        let attribution = (core.prepared.mode == Mode::Geographic && core.basemap && core.basemap_info.provider().is_none())
             .then(|| crate::basemap::attribution_text(&core.basemap_info))
             .filter(|s| !s.is_empty());
         if let Some(mpp) = core.camera.meters_per_pixel() {
             let (bar_px, label) = theta_geo::nice_scale_bar(mpp, 100.0);
             if bar_px > 1.0 {
-                let above = if attribution.is_some() { 20. } else { 6. };
+                let above = if paid.is_some() { 40. } else if attribution.is_some() { 20. } else { 6. };
                 out.push(scale_bar(t, bar_px as f32, label, above));
             }
         }
@@ -1050,6 +1128,10 @@ impl MapPanel {
                     .child(text)
                     .into_any_element(),
             );
+        }
+
+        if let Some(paid) = paid {
+            out.push(paid);
         }
 
         // Measure labels.

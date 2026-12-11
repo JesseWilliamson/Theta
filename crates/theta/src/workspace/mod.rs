@@ -960,6 +960,12 @@ impl Workspace {
         }
     }
 
+    pub(crate) fn assistant_sql_selection(&self, cx: &App) -> Option<String> {
+        let id = self.active_console()?.id;
+        let console = self.consoles.get(&id)?;
+        console.editor.read(cx).editor().selected_text().filter(|sql| !sql.trim().is_empty())
+    }
+
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let delegate = palette::CommandPalette::new(window, self.tab_commands(cx));
         self.open_picker(delegate, window, cx);
@@ -1258,6 +1264,9 @@ impl Render for Workspace {
                 this.open_connection_picker(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ConnectTo, window, cx| this.open_connection_picker(window, cx)))
+            .on_action(cx.listener(|_, _: &OpenAssistant, window, cx| {
+                crate::assistant::open(cx.entity().downgrade(), window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SelectTheme, window, cx| this.open_theme_picker(window, cx)))
             .on_action(cx.listener(|this, _: &NewConsole, window, cx| {
                 this.open_console(None, None, window, cx);

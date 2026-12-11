@@ -36,6 +36,7 @@ actions!(
         RefreshResults,
         // Command surfaces
         OpenCommandPalette,
+        OpenAssistant,
         OpenTablePicker,
         OpenConnectionPicker,
         SelectTheme,

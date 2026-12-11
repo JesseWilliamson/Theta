@@ -170,6 +170,8 @@ pub fn layer_props(style: &LayerStyle, view: [f64; 3]) -> Value {
 
 /// MapLibre style for a basemap: one raster source with the app's tiles, or a plain background.
 pub fn basemap_style(b: &Basemap, dark: bool) -> Value {
+    let shareable = b.shareable();
+    let b = &shareable;
     let bg = if dark { "#14161a" } else { "#e9edf1" };
     let mut layers = vec![json!({ "id": "background", "type": "background", "paint": { "background-color": bg } })];
     let mut sources = serde_json::Map::new();
@@ -184,7 +186,11 @@ pub fn basemap_style(b: &Basemap, dark: bool) -> Value {
             "basemap".into(),
             json!({ "type": "raster", "tiles": urls, "tileSize": 256, "maxzoom": b.max_zoom, "attribution": attribution_text(b) }),
         );
-        layers.push(json!({ "id": "basemap", "type": "raster", "source": "basemap" }));
+        let mut layer = json!({ "id": "basemap", "type": "raster", "source": "basemap" });
+        if b.monochrome() {
+            layer["paint"] = json!({ "raster-saturation": -1 });
+        }
+        layers.push(layer);
     }
     json!({ "version": 8, "sources": sources, "layers": layers })
 }
@@ -705,7 +711,7 @@ pub fn build(inp: &DeckIn) -> Result<String, String> {
         "view": { "lon": inp.view[0], "lat": inp.view[1], "zoom": inp.view[2] },
         "dark": inp.dark,
         "style": basemap_style(&inp.basemap, inp.dark),
-        "attribution": attribution_text(&inp.basemap),
+        "attribution": attribution_text(&inp.basemap.shareable()),
         "legends": legends,
     });
     let mut spec = serde_json::to_string(&head).map_err(|e| e.to_string())?;

@@ -4,13 +4,12 @@
 use crate::camera::{Camera, FIT_PADDING, Transform};
 use crate::grid::{degree_step, nice_step, tick_label, ticks};
 use crate::index::GridIndex;
-use crate::loader::{TileLoader, TileResult};
+use crate::loader::{TileImage, TileLoader, TileResult};
 use crate::lod::LodCache;
 use crate::measure_tool::{Measurement, Metric};
 use crate::model::{MapFeature, MapLayer};
 use crate::tiles::{Lru, MEMORY_TILES, TileKey, cache_root, plan_requests, template_hash};
 use crate::world::{Mode, Prepared, WorldFeature, lon_lat_to_world, prepare, world_to_lon_lat};
-use gpui_kit::RenderImage;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -67,7 +66,7 @@ pub struct Pinned {
 /// Decoded tiles plus the bookkeeping of what is being fetched.
 pub struct TileStore {
     /// Decoded tiles, most recently used last.
-    pub lru: Lru<TileKey, Arc<RenderImage>>,
+    pub lru: Lru<TileKey, TileImage>,
     /// The worker pool.
     pub loader: TileLoader,
     /// The URL template in use.
@@ -75,10 +74,13 @@ pub struct TileStore {
     /// Deepest zoom level the basemap serves; the map overzooms past it.
     pub max_zoom: u8,
     hash: u64,
+    transient: bool,
+    transient_visible: HashSet<TileId>,
     /// Tiles whose fetch failed; not retried until the user presses Retry.
     pub failed: HashSet<TileId>,
     /// Failures since the last success.
     pub consecutive_failures: u32,
+    pub(crate) last_error: Option<String>,
     last_wanted: Vec<TileId>,
     pub(crate) last_plan: Vec<TileId>,
     /// While set and in the future, no new requests are started (the network looks down).
@@ -92,10 +94,13 @@ impl TileStore {
             lru: Lru::new(MEMORY_TILES),
             loader: TileLoader::new(cache_root()),
             hash: template_hash(&template),
+            transient: crate::providers::Provider::parse(&template).is_some(),
+            transient_visible: HashSet::new(),
             template,
             max_zoom: 19,
             failed: HashSet::new(),
             consecutive_failures: 0,
+            last_error: None,
             last_wanted: Vec::new(),
             last_plan: Vec::new(),
             paused_until: None,
@@ -105,12 +110,21 @@ impl TileStore {
     /// The URL template changed (settings edit).
     pub fn set_template(&mut self, template: String) {
         if template != self.template {
+            if self.transient {
+                let old = self.hash;
+                self.lru.retain(|k| k.template_hash != old);
+            }
             self.hash = template_hash(&template);
+            self.transient = crate::providers::Provider::parse(&template).is_some();
+            self.transient_visible.clear();
             self.template = template;
             self.failed.clear();
             self.consecutive_failures = 0;
+            self.last_error = None;
             self.paused_until = None;
             self.last_wanted.clear();
+            self.last_plan.clear();
+            self.loader.set_wanted(&self.template, Vec::new());
         }
     }
 
@@ -120,7 +134,7 @@ impl TileStore {
     }
 
     /// The decoded image for `tile`, if loaded.
-    pub fn image(&self, tile: TileId) -> Option<&Arc<RenderImage>> {
+    pub fn image(&self, tile: TileId) -> Option<&TileImage> {
         self.lru.peek(&self.key(tile))
     }
 
@@ -137,6 +151,12 @@ impl TileStore {
         }
         self.last_wanted = visible.to_vec();
         let hash = self.hash;
+        if self.transient {
+            // Keep paid tiles only while displayed; moving out of view evicts them
+            // rather than reusing stale images or maintaining a separate HTTP cache.
+            self.transient_visible = visible.iter().copied().collect();
+            self.lru.retain(|k| k.template_hash != hash || self.transient_visible.contains(&k.tile));
+        }
         let paused = self.paused_until.is_some_and(|t| Instant::now() < t);
         let plan = if paused {
             Vec::new()
@@ -157,25 +177,27 @@ impl TileStore {
 
     /// Absorb one worker result; true when the view should repaint.
     pub fn accept(&mut self, r: TileResult) -> bool {
+        if r.key.template_hash != self.hash || (self.transient && !self.transient_visible.contains(&r.key.tile)) {
+            return false;
+        }
         match r.image {
             Ok(img) => {
                 self.consecutive_failures = 0;
+                self.last_error = None;
                 self.failed.remove(&r.key.tile);
                 self.lru.insert(r.key, img);
                 true
             }
-            Err(_) => {
-                if r.key.template_hash == self.hash {
-                    self.failed.insert(r.key.tile);
-                    self.consecutive_failures += 1;
-                    if self.consecutive_failures >= OFFLINE_AFTER {
-                        // Stop hammering a dead network; Retry (or a template change) lifts this.
-                        self.paused_until = Some(Instant::now() + PAUSE_AFTER_OFFLINE);
-                    }
-                    self.last_wanted.clear();
-                    return self.consecutive_failures == OFFLINE_AFTER;
+            Err(error) => {
+                self.last_error = Some(error);
+                self.failed.insert(r.key.tile);
+                self.consecutive_failures += 1;
+                if self.consecutive_failures >= OFFLINE_AFTER {
+                    // Stop hammering a dead network; Retry (or a template change) lifts this.
+                    self.paused_until = Some(Instant::now() + PAUSE_AFTER_OFFLINE);
                 }
-                false
+                self.last_wanted.clear();
+                self.consecutive_failures == OFFLINE_AFTER || (self.transient && self.consecutive_failures == 1)
             }
         }
     }
@@ -184,6 +206,7 @@ impl TileStore {
     pub fn retry(&mut self) {
         self.failed.clear();
         self.consecutive_failures = 0;
+        self.last_error = None;
         self.paused_until = None;
         self.last_plan.clear();
         self.last_wanted.clear();
@@ -191,7 +214,7 @@ impl TileStore {
 
     /// Whether the "Basemap unavailable" chip should show.
     pub fn offline(&self) -> bool {
-        self.consecutive_failures >= OFFLINE_AFTER
+        self.consecutive_failures >= OFFLINE_AFTER || (self.transient && self.consecutive_failures > 0)
     }
 }
 
@@ -280,10 +303,8 @@ impl Core {
         if self.basemap_info == *b {
             return;
         }
-        self.basemap = b.template.is_some();
-        if let Some(t) = &b.template {
-            self.tiles.set_template(t.clone());
-        }
+        self.basemap = b.template.is_some() && b.configuration_hint().is_none();
+        self.tiles.set_template(if self.basemap { b.template.clone().unwrap_or_default() } else { String::new() });
         self.tiles.max_zoom = b.max_zoom;
         self.basemap_info = b.clone();
     }

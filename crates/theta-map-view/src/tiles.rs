@@ -63,6 +63,12 @@ impl<K: std::hash::Hash + Eq + Clone, V> Lru<K, V> {
         self.map.contains_key(k)
     }
 
+    /// Drop images that are no longer being displayed by a transient provider.
+    pub(crate) fn retain(&mut self, predicate: impl Fn(&K) -> bool) {
+        self.map.retain(|k, _| predicate(k));
+        self.order.retain(predicate);
+    }
+
     /// Number of entries.
     #[cfg(test)]
     pub fn len(&self) -> usize {

@@ -14,6 +14,7 @@
 mod agg;
 mod arc;
 pub mod basemap;
+mod providers;
 mod camera;
 mod classify;
 mod clip;
