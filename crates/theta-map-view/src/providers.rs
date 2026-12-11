@@ -107,6 +107,28 @@ fn parse_expiry<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error>
 #[derive(Deserialize)]
 struct Viewport {
     copyright: String,
+    #[serde(default, rename = "maxZoomRects")]
+    zoom_rects: Vec<ZoomRect>,
+}
+
+#[derive(Deserialize)]
+struct ZoomRect {
+    #[serde(rename = "maxZoom")]
+    max_zoom: u8,
+}
+
+/// Viewport requests require strict longitude bounds, even for the two edge tiles.
+fn viewport_query(tile: TileId) -> String {
+    let bounds = tile.bounds_lon_lat();
+    let lon = |v: f64| v.clamp(-179.999_999_9, 179.999_999_9);
+    format!(
+        "zoom={}&north={}&south={}&east={}&west={}",
+        tile.z,
+        bounds.max[1],
+        bounds.min[1],
+        lon(bounds.max[0]),
+        lon(bounds.min[0]),
+    )
 }
 
 type Sessions = [Option<Session>; 2];
@@ -140,16 +162,17 @@ impl ProviderClient {
         let session = self.session(provider, &agent, &key)?;
         // Use each tile's exact footprint so credits remain correct for a drawn parent
         // tile, partly loaded viewport, and antimeridian-wrapping view.
-        let bounds = tile.bounds_lon_lat();
-        let meta_url = format!(
-            "https://tile.googleapis.com/tile/v1/viewport?session={session}&key={key}&zoom={}&north={}&south={}&east={}&west={}",
-            tile.z, bounds.max[1], bounds.min[1], bounds.max[0], bounds.min[0],
-        );
+        let viewport = viewport_query(tile);
+        let meta_url =
+            format!("https://tile.googleapis.com/tile/v1/viewport?session={session}&key={key}&{viewport}");
         let meta_bytes = read(agent.get(meta_url).call(), 64 * 1024)?;
         let metadata: Viewport = serde_json::from_slice(&meta_bytes)
             .map_err(|_| "Google Maps returned invalid viewport metadata.")?;
         if metadata.copyright.trim().is_empty() {
             return Err("Google Maps returned no attribution for this tile.".into());
+        }
+        if !metadata.zoom_rects.is_empty() && metadata.zoom_rects.iter().all(|r| r.max_zoom < tile.z) {
+            return Err("Google Maps has no coverage at this zoom. Zoom out and retry.".into());
         }
         let url = format!(
             "https://tile.googleapis.com/v1/2dtiles/{}/{}/{}?session={session}&key={key}",
@@ -225,6 +248,15 @@ mod tests {
         for bad in ["", "a&b", "a?x", "a#q", "a/b", "a\nb"] {
             assert!(!token_safe(bad));
         }
+    }
+
+    #[test]
+    fn google_world_viewport_stays_within_strict_longitude_bounds() {
+        let world = viewport_query(TileId { z: 0, x: 0, y: 0 });
+        assert!(world.contains("&east=179.9999999&west=-179.9999999"), "{world}");
+        let metadata: Viewport =
+            serde_json::from_str(r#"{"copyright":"Map data","maxZoomRects":[{"maxZoom":19}]}"#).unwrap();
+        assert_eq!(metadata.zoom_rects[0].max_zoom, 19);
     }
 
     #[test]
