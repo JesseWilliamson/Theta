@@ -736,6 +736,9 @@ impl SettingsView {
                     .flex_wrap()
                     .gap_2()
                     .pt_1()
+                    .child(Button::new("about-update").small().label("Check for Updates…").on_click(
+                        |_, window, cx| crate::update::open(window, cx),
+                    ))
                     .child(link("about-web", "Website", crate::links::WEBSITE))
                     .child(link("about-guide", "User Guide", crate::links::USER_GUIDE))
                     .child(link("about-keys", "Key Reference", crate::links::KEY_REFERENCE))

@@ -1357,6 +1357,7 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &OpenSettingsFile, window, cx| this.open_settings_file(window, cx)),
             )
+            .on_action(cx.listener(|_, _: &CheckForUpdates, window, cx| crate::update::open(window, cx)))
             .on_action(cx.listener(|_, _: &ShowAbout, window, cx| {
                 crate::dialogs::settings::open_at(crate::dialogs::settings::Section::About, window, cx)
             }))

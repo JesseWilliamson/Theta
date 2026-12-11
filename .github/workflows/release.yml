@@ -6,10 +6,14 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/release.yml"
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag or SHA to build (a real release needs an existing tag)
+        description: Branch, tag or SHA to build (draft creation is restricted to main or a tag push)
         required: true
         default: main
       dry_run:
@@ -23,15 +27,14 @@ on:
           when the draft is published.
         required: false
         default: ""
-      publish:
-        description: >-
-          With `tag`: publish the release immediately (this creates the tag) instead of
-          leaving a draft. Only allowed for pre-release tags (containing a hyphen).
-        type: boolean
-        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+# Supersede old smoke builds, never cancel publication from a tag.
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -40,7 +43,7 @@ env:
   RUST_TOOLCHAIN: "1.99.1"
   # beats rust-toolchain.toml, which only says "stable"; keep equal to RUST_TOOLCHAIN
   RUSTUP_TOOLCHAIN: "1.99.1"
-  REF: ${{ github.event.inputs.ref || github.ref_name }}
+  REF: ${{ github.event_name == 'pull_request' && github.sha || github.event.inputs.ref || github.ref_name }}
 
 jobs:
   build:
@@ -66,6 +69,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.REF }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -93,15 +97,34 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C link-args=/SUBSYSTEM:WINDOWS -C link-args=/ENTRY:mainCRTStartup' || '' }}
-        run: cargo build --release -p theta --locked --target ${{ matrix.target }}
+        run: |
+          options=()
+          # Installer smoke tests exercise the native binary and package tools without
+          # rebuilding bundled DuckDB C++ on every packaging-only PR.
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            options+=(--no-default-features)
+            export CARGO_PROFILE_RELEASE_LTO=false
+          fi
+          cargo build --release -p theta --locked --target ${{ matrix.target }} "${options[@]}"
 
       - name: Package (Linux)
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage || true
-          chmod +x appimagetool || true
-          [ -s appimagetool ] && export APPIMAGETOOL=$PWD/appimagetool
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]] &&
+              curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage; then
+            echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum --check
+            chmod +x appimagetool
+            # Reuse the verified ELF runtime embedded in the pinned tool. Without
+            # an explicit runtime file the tool downloads a mutable continuous build.
+            head -c "$(./appimagetool --appimage-offset)" appimagetool > appimage-runtime
+            export APPIMAGETOOL=$PWD/appimagetool APPIMAGE_RUNTIME=$PWD/appimage-runtime
+          fi
           packaging/linux/package.sh target/${{ matrix.target }}/release/theta ${{ steps.v.outputs.version }} dist
+          packaging/linux/deb.sh target/${{ matrix.target }}/release/theta ${{ steps.v.outputs.version }} dist
+          deb=dist/theta-${{ steps.v.outputs.version }}-linux-amd64.deb
+          test "$(dpkg-deb -f "$deb" Package)" = theta
+          dpkg-deb -x "$deb" "$RUNNER_TEMP/theta-install-test"
+          test -x "$RUNNER_TEMP/theta-install-test/usr/bin/theta"
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -120,12 +143,16 @@ jobs:
           $exe = "target/${{ matrix.target }}/release/theta.exe"
           # Embed the icon and version info into the exe (no build script needed).
           Invoke-WebRequest -Uri https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe -OutFile rcedit.exe
+          if ((Get-FileHash rcedit.exe -Algorithm SHA256).Hash -ne '3e7801db1a5edbec91b49a24a094aad776cb4515488ea5a4ca2289c400eade2a') {
+            throw 'rcedit checksum mismatch'
+          }
           ./rcedit.exe $exe --set-icon packaging/windows/theta.ico `
             --set-file-version "$num.0" --set-product-version "$num.0" `
             --set-version-string FileVersion "$v" --set-version-string ProductVersion "$v" `
             --set-version-string ProductName Theta --set-version-string FileDescription "Theta database IDE" `
             --set-version-string InternalName theta --set-version-string OriginalFilename theta.exe `
             --set-version-string LegalCopyright "Copyright (c) 2026 Jesse Williamson"
+          if ($LASTEXITCODE -ne 0) { throw 'rcedit failed' }
           # Verify the subsystem really is GUI (2) and not console (3).
           $b = [IO.File]::ReadAllBytes((Resolve-Path $exe))
           $pe = [BitConverter]::ToInt32($b, 0x3c)
@@ -135,6 +162,12 @@ jobs:
           Copy-Item $exe stage/theta.exe
           Copy-Item README.md, CHANGELOG.md, docs/THIRD_PARTY.md, crates/theta-ui/NOTICE stage/
           Get-ChildItem LICENSE* -ErrorAction SilentlyContinue | Copy-Item -Destination stage/
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $iscc)) { throw 'Inno Setup is missing from the Windows runner' }
+          $options = @("/DVersion=$v", "/DStageDir=$((Resolve-Path stage).Path)", "/DOutputDir=$((Resolve-Path dist).Path)")
+          & $iscc @options packaging/windows/theta.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup failed' }
+          & ./packaging/windows/verify-install.ps1 -Setup "dist/theta-$v-windows-x86_64-setup.exe"
           Compress-Archive -Path stage/* -DestinationPath "dist/theta-$v-windows-x86_64.zip"
 
       - uses: actions/upload-artifact@v4
@@ -143,14 +176,18 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # Checksums + notes in one place; creates the draft release unless this is a dry run.
-  publish:
+  # Artifact assembly uses read-only repository access even for a release.
+  collect:
     needs: build
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      sha: ${{ steps.source.outputs.sha }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.REF }}
+          persist-credentials: false
           fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
@@ -158,7 +195,10 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Checksums and release notes
+        id: source
         run: |
+          echo "version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
           packaging/release-notes.sh "$REF" > RELEASE_NOTES.md
           cat RELEASE_NOTES.md
@@ -168,36 +208,41 @@ jobs:
           path: |
             dist/*
             RELEASE_NOTES.md
+  publish:
+    needs: collect
+    if: >-
+      (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      inputs.ref == 'main' && inputs.dry_run == false && inputs.tag != '')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-files
+          path: release-files
       - name: Create draft release
-        if: github.event_name == 'push' || inputs.dry_run == false
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_TAG: ${{ github.event.inputs.tag }}
-          PUBLISH: ${{ github.event.inputs.publish }}
+          VERSION: ${{ needs.collect.outputs.version }}
+          SOURCE_SHA: ${{ needs.collect.outputs.sha }}
         run: |
-          # Re-running replaces the draft instead of failing or leaving a duplicate. Only a
-          # DRAFT with exactly this tag name is deleted; a published release is never touched
-          # (creating the new one then fails loudly, which is what we want).
+          set -euo pipefail
           TAG="${NEW_TAG:-$REF}"
-          gh api --paginate "repos/${{ github.repository }}/releases?per_page=100" \
-            --jq ".[] | select(.draft == true and .tag_name == \"$TAG\") | .id" |
-            while read -r id; do
-              echo "Deleting the existing draft release $id for $TAG"
-              gh api -X DELETE "repos/${{ github.repository }}/releases/$id"
-            done
+          [ "$TAG" = "v$VERSION" ] || { echo "Release tag must be v$VERSION"; exit 1; }
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "Invalid release tag"; exit 1; }
+          # Never replace an existing draft or update a published release. Maintainers
+          # review and publish the draft and any platform signatures separately.
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+          target=()
           if [ -n "$NEW_TAG" ]; then
-            # Draft for a tag that does not exist yet: GitHub creates the tag at
-            # this commit when a maintainer publishes the draft.
-            case "$NEW_TAG" in *-*) pre=--prerelease ;; *) pre= ;; esac
-            # Stable versions always stop at a draft so a person signs them off.
-            draft=--draft
-            if [ "$PUBLISH" = "true" ]; then
-              [ -n "$pre" ] || { echo "publish=true is only allowed for pre-release tags"; exit 1; }
-              draft=
-            fi
-            gh release create "$NEW_TAG" $draft $pre --target "$(git rev-parse HEAD)" \
-              --title "Theta ${NEW_TAG#v}" --notes-file RELEASE_NOTES.md dist/*
+            [[ "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]] || { echo "Invalid commit SHA"; exit 1; }
+            target=(--target "$SOURCE_SHA")
           else
-            git show-ref --verify --quiet "refs/tags/$REF" || { echo "$REF is not a tag"; exit 1; }
-            gh release create "$REF" --draft --title "Theta ${REF#v}" --notes-file RELEASE_NOTES.md dist/*
+            target=(--verify-tag)
           fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft "${prerelease[@]}" "${target[@]}" \
+            --title "Theta ${TAG#v}" --notes-file release-files/RELEASE_NOTES.md release-files/dist/*

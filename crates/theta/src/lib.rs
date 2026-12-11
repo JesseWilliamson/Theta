@@ -27,4 +27,5 @@ pub mod schema_compare;
 pub mod sqlgen;
 pub mod table_editor;
 pub mod templates;
+mod update;
 pub mod workspace;

@@ -92,6 +92,7 @@ actions!(
         OpenSettings,
         WelcomeDemo,
         // Help
+        CheckForUpdates,
         ShowAbout,
         OpenWebsite,
         OpenUserGuide,

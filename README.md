@@ -255,30 +255,19 @@ Per-product behaviour (what is disabled and why) is in the [user guide](docs/USE
 
 ## Install
 
-Releases are published on the [GitHub Releases](https://github.com/JesseWilliamson/Theta/releases) page.
-The release workflow ([`.github/workflows/release.yml`](.github/workflows/release.yml)) builds these files
-from a `v*` tag and attaches them to a draft release that the maintainer publishes by hand:
+Get the installer for your system from [GitHub Releases](https://github.com/JesseWilliamson/Theta/releases).
 
-| Platform | File | Install |
-| --- | --- | --- |
-| Linux x86_64 | `theta-<version>-linux-x86_64.tar.gz` | extract and run `./install.sh` (installs to `~/.local`) |
-| Linux x86_64 | `Theta-<version>-linux-x86_64.AppImage` | `chmod +x` and run (built only when `appimagetool` could be downloaded) |
-| macOS Apple Silicon | `Theta-<version>-macos-arm64.zip` | unzip, drag `Theta.app` to Applications |
-| macOS Intel | `Theta-<version>-macos-x86_64.zip` | unzip, drag `Theta.app` to Applications |
-| Windows x86_64 | `theta-<version>-windows-x86_64.zip` | unzip and run `theta.exe` |
+| Platform | Recommended installer |
+| --- | --- |
+| Windows x64 | `theta-<version>-windows-x86_64-setup.exe` |
+| macOS Apple Silicon / Intel | `Theta-<version>-macos-arm64.dmg` / `Theta-<version>-macos-x86_64.dmg` |
+| Debian / Ubuntu x64 | `theta-<version>-linux-amd64.deb` |
+| Other Linux x64 | AppImage (when available) or `.tar.gz` |
 
-Every release also has a `SHA256SUMS` file; after downloading, check the file with
-`sha256sum -c SHA256SUMS --ignore-missing` (`shasum -a 256 -c SHA256SUMS --ignore-missing` on macOS).
-
-- **macOS**: the app is ad-hoc signed but **not notarised**, so Gatekeeper blocks the first launch. Either run
-  `xattr -dr com.apple.quarantine /Applications/Theta.app`, or try to open the app once and then choose *Open Anyway*
-  in System Settings, Privacy & Security. Older macOS versions also accept right-click, *Open*, *Open*.
-- **Windows**: the executable is not code-signed, so SmartScreen warns on first launch (*More info*, then
-  *Run anyway*).
-- **Linux** needs a working Vulkan driver (Mesa `libvulkan_radeon`/`intel`/`lvp`, or the proprietary one)
-  plus `libxkbcommon`, `libwayland-client`, `libxcb` and `fontconfig`. The AppImage does not bundle them;
-  it uses the ones on the host, exactly like the tarball. See the
-  [troubleshooting](docs/USER_GUIDE.md#troubleshooting) section.
+In Theta, choose **Check for Updates…** in the command palette or **Settings → About**. The check opens
+the official release page at your request; install the new version over the old one. Your settings and
+connections are stored separately. See the [install, update, and release guide](docs/INSTALL.md) for
+portable builds, file verification, signing and clean removal.
 
 ## Build from source
 

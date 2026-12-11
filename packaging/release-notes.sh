@@ -25,10 +25,12 @@ echo
 cat <<'NOTE'
 ## Installing
 
-- **Linux**: extract the `.tar.gz` and run `./install.sh`, or make the `.AppImage` executable.
-- **macOS**: unzip and drag `Theta.app` to Applications. The app is ad-hoc signed but not
-  notarised: on first launch right-click the app and choose Open (see the user guide).
-- **Windows**: unzip and run `theta.exe`.
+- **Windows x64:** run the `.exe` setup. The portable ZIP remains available.
+- **macOS:** open the DMG for Apple Silicon or Intel and drag Theta to Applications.
+- **Debian/Ubuntu x64:** run `sudo apt install ./theta-<version>-linux-amd64.deb`.
+- **Other Linux distributions:** use the tarball installer or the AppImage if available.
 
-Verify downloads against `SHA256SUMS`.
+Verify downloads against `SHA256SUMS`. See the
+[install and update guide](https://github.com/JesseWilliamson/Theta/blob/main/docs/INSTALL.md)
+for platform signing, updates and uninstall instructions.
 NOTE
