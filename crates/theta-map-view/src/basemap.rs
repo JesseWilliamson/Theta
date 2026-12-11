@@ -186,8 +186,7 @@ mod tests {
             let option = options.iter().find(|option| option.id == provider.id()).unwrap();
             assert_eq!(option.provider(), Some(provider));
             assert_eq!(option.shareable().id, "none");
-            assert!(crate::deckgl::basemap_style(option, false)["sources"]
-                .as_object().unwrap().is_empty());
+            assert!(crate::deckgl::basemap_style(option, false)["sources"].as_object().unwrap().is_empty());
         }
         let mono = options.iter().find(|option| option.monochrome()).unwrap();
         assert_eq!(crate::deckgl::basemap_style(mono, false)["layers"][1]["paint"]["raster-saturation"], -1);
