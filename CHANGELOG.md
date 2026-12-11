@@ -6,7 +6,22 @@ All notable changes to Theta (called Quarry before 0.1.0-alpha.4) are documented
 
 ## [Unreleased]
 
+## [0.1.0-alpha.12] - 2026-12-11
+
 ### Added
+
+- Native Windows setup, Apple Silicon and Intel macOS DMGs, and a Debian package. Existing portable
+  downloads remain available. Check for Updates points to the newest compatible download.
+- AI Assistant (ACP): connect a trusted local agent and optionally attach reviewed SQL. Suggestions
+  are not executed, and Theta does not give the agent a database connection.
+- OpenStreetMap Monochrome, Google Maps Roadmap and Satellite, and Mapbox Streets, Satellite, Dark,
+  and Light. Google Maps and Mapbox require your own credentials.
+
+### Fixed
+
+- The theme picker previews changes without dimming the main window.
+
+### More map improvements
 
 - Map layer settings panel redone: sections (Type, Colour, Size, Aggregation, Labels, Simplification and tiling),
   *Reset to defaults*, styles remembered per layer for the session, and full keyboard navigation (arrows or `k` / `j`,
@@ -802,7 +817,8 @@ Packaging and docs
 - The AppImage does not bundle the Vulkan or Wayland libraries.
 - The map basemap needs network access (cached tiles still draw offline).
 
-[Unreleased]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.11...HEAD
+[Unreleased]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.12...HEAD
+[0.1.0-alpha.12]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
 [0.1.0-alpha.9]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.8...v0.1.0-alpha.9

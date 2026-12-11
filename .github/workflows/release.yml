@@ -6,6 +6,9 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    # The one-time alpha.12 promotion request. Future tags retain the draft-only flow.
+    branches: [main]
+    paths: ["packaging/releases/v0.1.0-alpha.12.md"]
   pull_request:
     paths:
       - "packaging/**"
@@ -43,7 +46,7 @@ env:
   RUST_TOOLCHAIN: "1.99.1"
   # beats rust-toolchain.toml, which only says "stable"; keep equal to RUST_TOOLCHAIN
   RUSTUP_TOOLCHAIN: "1.99.1"
-  REF: ${{ github.event_name == 'pull_request' && github.sha || github.event.inputs.ref || github.ref_name }}
+  REF: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) && github.sha || github.event.inputs.ref || github.ref_name }}
 
 jobs:
   build:
@@ -76,7 +79,11 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
+          # Incomplete DuckDB source directories in restored targets can make its atomic
+          # rename fail. Keep only dependency downloads, not a partially unpacked tree.
+          prefix-key: theta-release-registry-v1
           shared-key: release-${{ matrix.target }}
+          cache-targets: false
       - name: Version
         id: v
         shell: bash
@@ -87,7 +94,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev \
-            libxcb-xfixes0-dev libfontconfig-dev libasound2-dev libssl-dev libzstd-dev
+            libxcb-xfixes0-dev libfontconfig-dev libasound2-dev libssl-dev libzstd-dev libvulkan1
 
       # The GUI subsystem keeps Windows from opening a console window behind the app. Done with
       # linker flags so no source change is needed; because --target is given, they do not leak
@@ -125,6 +132,8 @@ jobs:
           test "$(dpkg-deb -f "$deb" Package)" = theta
           dpkg-deb -x "$deb" "$RUNNER_TEMP/theta-install-test"
           test -x "$RUNNER_TEMP/theta-install-test/usr/bin/theta"
+          THETA_CONFIG_DIR="$RUNNER_TEMP/theta-deb-config" \
+            "$RUNNER_TEMP/theta-install-test/usr/bin/theta" --version | grep -F "theta ${{ steps.v.outputs.version }}"
       - name: Package (macOS)
         if: runner.os == 'macOS'
         run: |
@@ -182,6 +191,7 @@ jobs:
     outputs:
       version: ${{ steps.source.outputs.version }}
       sha: ${{ steps.source.outputs.sha }}
+      promote_alpha12: ${{ steps.source.outputs.promote_alpha12 }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -201,6 +211,24 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           (cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && cat SHA256SUMS)
           packaging/release-notes.sh "$REF" > RELEASE_NOTES.md
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            version=0.1.0-alpha.12
+            [[ "$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')" == "$version" ]]
+            test -s "packaging/releases/v$version.md"
+            for name in \
+              "theta-$version-windows-x86_64-setup.exe" \
+              "theta-$version-windows-x86_64.zip" \
+              "Theta-$version-macos-arm64.dmg" \
+              "Theta-$version-macos-x86_64.dmg" \
+              "theta-$version-linux-amd64.deb" \
+              "theta-$version-linux-x86_64.tar.gz" SHA256SUMS; do
+              test -s "dist/$name"
+            done
+            (cd dist && sha256sum --check SHA256SUMS)
+            cat "packaging/releases/v$version.md" RELEASE_NOTES.md > RELEASE_NOTES.full
+            mv RELEASE_NOTES.full RELEASE_NOTES.md
+            echo "promote_alpha12=true" >> "$GITHUB_OUTPUT"
+          fi
           cat RELEASE_NOTES.md
       - uses: actions/upload-artifact@v4
         with:
@@ -212,6 +240,8 @@ jobs:
     needs: collect
     if: >-
       (github.event_name == 'push' && github.ref_type == 'tag') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.collect.outputs.promote_alpha12 == 'true') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
       inputs.ref == 'main' && inputs.dry_run == false && inputs.tag != '')
     permissions:
@@ -222,14 +252,20 @@ jobs:
         with:
           name: release-files
           path: release-files
-      - name: Create draft release
+      - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
           NEW_TAG: ${{ github.event.inputs.tag }}
           VERSION: ${{ needs.collect.outputs.version }}
           SOURCE_SHA: ${{ needs.collect.outputs.sha }}
+          PROMOTE_ALPHA12: ${{ needs.collect.outputs.promote_alpha12 }}
         run: |
           set -euo pipefail
+          if [[ "$PROMOTE_ALPHA12" == true ]]; then
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]
+            [[ "$SOURCE_SHA" == "$GITHUB_SHA" ]]
+            NEW_TAG=v0.1.0-alpha.12
+          fi
           TAG="${NEW_TAG:-$REF}"
           [ "$TAG" = "v$VERSION" ] || { echo "Release tag must be v$VERSION"; exit 1; }
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "Invalid release tag"; exit 1; }
@@ -244,5 +280,14 @@ jobs:
           else
             target=(--verify-tag)
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft "${prerelease[@]}" "${target[@]}" \
+          publication=(--draft)
+          if [[ "$PROMOTE_ALPHA12" == true ]]; then
+            # With assets, gh creates a draft, uploads the files, then publishes.
+            publication=(--latest=false)
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${publication[@]}" "${prerelease[@]}" "${target[@]}" \
             --title "Theta ${TAG#v}" --notes-file release-files/RELEASE_NOTES.md release-files/dist/*
+          if [[ "$PROMOTE_ALPHA12" == true ]]; then
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,url,assets |
+              jq -e --arg tag "$TAG" 'select((.isDraft | not) and .isPrerelease and .tagName == $tag and (.assets | length >= 7)) | .url'
+          fi
