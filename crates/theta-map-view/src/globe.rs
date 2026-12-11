@@ -16,6 +16,7 @@ pub(crate) struct GlobeCamera {
     center: V3,
     east: V3,
     north: V3,
+    headroom: f32,
     pub(crate) zoom: f32,
 }
 
@@ -35,6 +36,7 @@ impl GlobeCamera {
             center: [clat * clon, clat * slon, slat],
             east: [-slon, clon, 0.0],
             north: [-slat * clon, -slat * slon, clat],
+            headroom: 1.0,
             zoom: zoom.clamp(MIN_ZOOM, MAX_ZOOM),
         }
     }
@@ -44,7 +46,21 @@ impl GlobeCamera {
     }
 
     pub(crate) fn radius(self, size: [f64; 2]) -> f32 {
-        ((size[0].min(size[1]) as f32 * 0.5) - 32.0).max(22.0) * self.zoom
+        // At overview zoom, leave enough room for the tallest visible layer as well
+        // as its marker ring. Higher deliberate zoom still fills the view normally.
+        (((size[0].min(size[1]) as f32 * 0.5) - 32.0).max(22.0) / self.headroom) * self.zoom
+    }
+
+    pub(crate) fn set_height_headroom(&mut self, factor: f32) {
+        self.headroom = factor.max(1.0);
+    }
+
+    pub(crate) fn reposition(&mut self, coord: Coord, zoom: f32) {
+        *self = Self { headroom: self.headroom, ..Self::at(coord, zoom) };
+    }
+
+    pub(crate) fn overview(self) -> Self {
+        Self { zoom: 1.0, ..self }
     }
 
     pub(crate) fn project(self, v: V3) -> V3 {
@@ -58,7 +74,7 @@ impl GlobeCamera {
             .rem_euclid(360.0)
             - 180.0;
         let lat = (center[1] + dy * resolution).clamp(-89.5, 89.5);
-        *self = Self::at([lon, lat], self.zoom);
+        self.reposition([lon, lat], self.zoom);
     }
 
     pub(crate) fn pick_surface(self, p: [f64; 2], size: [f64; 2]) -> Option<Coord> {
@@ -81,7 +97,7 @@ impl GlobeCamera {
         if let (Some(before), Some(after)) = (before, self.pick_surface(p, size)) {
             let center = self.center();
             let dlon = (before[0] - after[0] + 180.0).rem_euclid(360.0) - 180.0;
-            *self = Self::at(
+            self.reposition(
                 [center[0] + dlon, (center[1] + before[1] - after[1]).clamp(-89.5, 89.5)],
                 self.zoom,
             );
@@ -362,6 +378,26 @@ mod tests {
         assert_eq!(b.radius(Some(-10.0), 100.0), 1.0);
         assert_eq!(b.radius(Some(100.0), 100.0), 1.27);
         assert!(b.radius(Some(40.0), 100.0) < b.radius(Some(80.0), 100.0));
+    }
+
+    #[test]
+    fn height_overview_reserves_exact_space_and_keeps_camera_and_picking_in_sync() {
+        let mut g = GlobeCamera::at([151.0, -33.0], 1.0);
+        let size = [900.0, 600.0];
+        let cap = Elevation::Bars(0).radius(Some(20.0), 20.0);
+        g.set_height_headroom(cap);
+        assert!((g.radius(size) * cap - 268.0).abs() < 1e-4);
+        let old_radius = g.radius(size);
+        g.rotate(10.0, 20.0, size);
+        assert_eq!(g.radius(size), old_radius);
+        let cursor = [450.0 + f64::from(old_radius) * 0.5, 300.0];
+        let coord = g.pick_surface(cursor, size).unwrap();
+        let p = g.project(direction(coord));
+        assert!((p[0] - 0.5).abs() < 1e-6);
+        g.zoom_by(1.0, cursor, size);
+        assert!((g.radius(size) - old_radius * 2.0).abs() < 1e-4);
+        g = g.overview();
+        assert_eq!(g.radius(size), old_radius);
     }
 
     #[test]

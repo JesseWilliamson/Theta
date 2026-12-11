@@ -372,7 +372,7 @@ impl Core {
         self.globe.install(b.globe, self.prepared.mode == Mode::Geographic, &self.layers, &self.source);
         let center = self.camera.transform().invert([size[0] * 0.5, size[1] * 0.5]);
         if self.prepared.mode == Mode::Geographic {
-            self.globe.camera = crate::globe::GlobeCamera::at(crate::world::world_to_lon_lat(center), 1.0);
+            self.globe.camera.reposition(crate::world::world_to_lon_lat(center), 1.0);
         }
     }
 
@@ -422,9 +422,9 @@ impl Core {
             // a one-point data set or treating global data as a Mercator rectangle.
             let lat_scale = c[1].to_radians().cos().abs().max(0.12);
             let flat_radius = target.transform().scale[0].abs() / (std::f64::consts::TAU * lat_scale);
-            let base = f64::from(crate::globe::GlobeCamera::default().radius(size));
+            let base = f64::from(self.globe.camera.overview().radius(size));
             let zoom = (flat_radius / base).clamp(1.0, 32.0) as f32;
-            self.globe.camera = crate::globe::GlobeCamera::at(c, zoom);
+            self.globe.camera.reposition(c, zoom);
             self.pinned = None;
         } else {
             self.fly_to(&target);
@@ -659,7 +659,7 @@ impl Core {
         if self.globe.active {
             let s = self.camera.size();
             let coord = target.unproject([s[0] * 0.5, s[1] * 0.5]);
-            self.globe.camera = crate::globe::GlobeCamera::at(coord, self.globe.camera.zoom);
+            self.globe.camera.reposition(coord, self.globe.camera.zoom);
         } else {
             self.fly_to(&target);
         }
@@ -1089,6 +1089,17 @@ mod tests {
         c.globe.active = false;
         assert_eq!(c.camera.transform(), flat);
         assert_eq!(c.selected_row, Some(1));
+    }
+
+    #[test]
+    fn globe_does_not_show_flat_heatmap_density_legend() {
+        let mut c = core_with(vec![pt(10.0, 35.0, 0)]);
+        let mut layer = MapLayer::new("geom", vec![]);
+        layer.style = Some(crate::LayerStyle { kind: crate::LayerKind::Heatmap, ..Default::default() });
+        c.set_features(vec![layer], vec![pt(10.0, 35.0, 0)]);
+        assert_eq!(c.legends().len(), 1);
+        c.globe.active = true;
+        assert!(c.legends().is_empty());
     }
 
     #[test]

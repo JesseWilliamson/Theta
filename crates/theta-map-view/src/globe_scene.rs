@@ -125,16 +125,27 @@ impl Globe {
         let Some(slot) = self.elevation.get_mut(layer) else {
             return;
         };
-        self.max[layer] = match mode {
-            Elevation::Bars(i) => source
+        self.max[layer] = mode.column().map_or(0.0, |i| {
+            source
                 .iter()
                 .filter(|f| f.layer == layer)
                 .filter_map(|f| f.values.get(i).and_then(|v| v.num()))
-                .fold(0.0, f64::max),
-            _ => 0.0,
-        };
+                .fold(0.0, f64::max)
+        });
         *slot = mode;
         self.hit_key = None;
+    }
+
+    pub(crate) fn reserve_height_room(&mut self, layers: &[crate::MapLayer]) {
+        let largest = self
+            .elevation
+            .iter()
+            .zip(&self.max)
+            .zip(layers)
+            .filter(|(_, layer)| layer.visible)
+            .map(|((mode, &positive_max), _)| mode.radius(Some(positive_max), positive_max))
+            .fold(1.0, f32::max);
+        self.camera.set_height_headroom(largest);
     }
 
     pub(crate) fn hit_at(&self, p: [f64; 2]) -> Option<usize> {

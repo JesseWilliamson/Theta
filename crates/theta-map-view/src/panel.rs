@@ -1003,7 +1003,7 @@ impl MapPanel {
                     .occlude()
                     .child(Button::new("globe-overview").ghost().xsmall().label("Overview").tooltip("Zoom back out without changing direction").on_click(cx.listener(|this, _, _, cx| {
                         let mut c = this.core.borrow_mut();
-                        c.globe.camera = crate::globe::GlobeCamera::at(c.globe.camera.center(), 1.0);
+                        c.globe.camera = c.globe.camera.overview();
                         c.hover = None;
                         c.pinned = None;
                         drop(c);
@@ -1642,7 +1642,10 @@ impl Render for MapPanel {
                     let started = Instant::now();
                     let before_thinning = c.globe.thinned;
                     if c.globe.active {
-                        crate::globe_scene::paint_globe(&mut c, bounds, &colors, window);
+                        // Use the same camera radius for draw, pick, drag and pointer coordinates.
+                        let c = &mut *c;
+                        c.globe.reserve_height_room(&c.layers);
+                        crate::globe_scene::paint_globe(c, bounds, &colors, window);
                     } else {
                         paint_map(&mut c, bounds, &colors, window, cx);
                     }
