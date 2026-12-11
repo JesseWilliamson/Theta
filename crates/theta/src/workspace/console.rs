@@ -1,7 +1,7 @@
 //! Per-console state: the editor view, results of the last run and the
 //! providers feeding completion and diagnostics.
 
-use crate::exec::geo::GeoData;
+use crate::exec::geo::{CoordinateMapping, GeoData};
 use gpui_kit::{Entity, Subscription, Task};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -21,6 +21,7 @@ pub struct ResultItem {
     pub result: Arc<ResultSet>,
     pub meta: GridMeta,
     pub geo: Option<Arc<GeoData>>,
+    pub coordinate_mapping: Option<CoordinateMapping>,
     /// When the rows were fetched (or last changed by the user): a rollback makes stale what was produced
     /// after the transaction's first write.
     pub produced: std::time::Instant,

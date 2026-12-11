@@ -3,6 +3,7 @@
 use super::{BottomTab, Workspace};
 use crate::actions::*;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -133,6 +134,53 @@ impl Workspace {
                         }),
                     )),
             )
+            .when(current == BottomTab::Map, |d| d.children(self.map_coordinates_bar(cx)))
             .child(div().flex_1().min_h_0().child(content))
+    }
+
+    fn map_coordinates_bar(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let console = self.consoles.get(&self.active_tab?)?;
+        let item = console.results.get(console.active_result)?;
+        if item.result.columns.len() < 2 {
+            return None;
+        }
+        let audit = item.geo.as_ref().and_then(|g| g.audit.as_ref());
+        let label = if let Some(a) = audit {
+            let x = &item.result.columns[a.mapping.x].name;
+            let y = &item.result.columns[a.mapping.y].name;
+            format!("X: {x} · Y: {y} · EPSG:{}", a.mapping.epsg)
+        } else if item.coordinate_mapping.is_some() {
+            "Checking coordinates…".into()
+        } else {
+            "Use Coordinates to choose numeric X and Y columns.".into()
+        };
+        let theme = cx.theme().clone();
+        Some(
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .items_center()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(theme.border)
+                .text_size(px(12.))
+                .text_color(theme.muted_foreground)
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().child(label))
+                .when_some(audit, |d, a| {
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .when(a.skipped > 0, |d| d.text_color(theme.warning))
+                            .child(format!("{} plotted · {} skipped", a.plotted, a.skipped)),
+                    )
+                })
+                .child(
+                    Button::new("map-coordinates-open")
+                        .label("Coordinates…")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_map_coordinates(window, cx))),
+                )
+                .into_any_element(),
+        )
     }
 }

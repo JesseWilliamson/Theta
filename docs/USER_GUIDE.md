@@ -1231,6 +1231,15 @@ latitude/longitude names. Use SQL aliases to choose one pair. For example:
 SELECT 'Newcastle' AS name, -32.9283 AS lat, 151.7817 AS lon;
 ```
 
+Use **Coordinates…** on the Map tab to override how the current result is plotted. Choose separate **X**
+(longitude or easting) and **Y** (latitude or northing) columns. The dropdowns include column positions so
+you can choose between duplicate names. Use **Swap X / Y** when the axes are reversed. Enter the source EPSG
+code: `4326` for WGS 84 degrees, `3857` for Web Mercator, or a supported UTM code such as `28356` (MGA zone 56).
+Theta does not guess the CRS of projected numbers. The Map shows the selected columns, source EPSG code and
+how many rows it plotted or skipped; a skipped row has a missing, nonnumeric, nonfinite or out-of-range value.
+The override does not change the query or its results. Choose **Automatic** to restore geometry detection or
+the named latitude/longitude pair.
+
 - Pan by dragging or with the arrow keys (`h j k l` in the Helix and Vim key maps), zoom with the wheel or `+` / `-`, `0` fits
   everything, double-click zooms in.
 - **Zooming out and *Fit*** show the whole data extent, also world-wide data in a short, wide panel: you can

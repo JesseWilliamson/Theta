@@ -1050,6 +1050,7 @@ impl Workspace {
                             result: rs.clone(),
                             meta,
                             geo: None,
+                            coordinate_mapping: None,
                             produced: Instant::now(),
                         });
                         c.results.len() - 1
@@ -1437,7 +1438,7 @@ impl Workspace {
     fn apply_map(&mut self, id: u64, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let geo = self.consoles.get(&id).and_then(|c| c.results.get(index)).and_then(|r| r.geo.clone());
         match geo {
-            Some(g) => {
+            Some(g) if !g.features.is_empty() => {
                 self.map_badge = Some(g.features.len());
                 // The features are shared, not copied: a 500,000-row result must not stall this thread.
                 let (layers, features) = (g.layers.clone(), g.features.clone());
@@ -1447,7 +1448,7 @@ impl Workspace {
                     m.set_row_info(info, cx);
                 });
             }
-            None => {
+            _ => {
                 self.map_badge = None;
                 self.map.update(cx, |m, cx| m.clear(cx));
             }
@@ -1481,16 +1482,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(item) = self.consoles.get(&id).and_then(|c| c.results.get(index)) else { return };
+        let mapping = item.coordinate_mapping;
         let rs2 = rs.clone();
         cx.spawn_in(window, async move |this, cx| {
-            let data = runtime::spawn(async move { geo::extract(&rs2) }).await.ok().flatten();
+            let data = runtime::spawn(async move { geo::extract(&rs2, mapping) }).await.ok().flatten();
             let Some(data) = data else { return };
             this.update_in(cx, |this, window, cx| {
                 let still = this
                     .consoles
                     .get_mut(&id)
                     .and_then(|c| c.results.get_mut(index))
-                    .filter(|r| Arc::ptr_eq(&r.result, &rs))
+                    .filter(|r| Arc::ptr_eq(&r.result, &rs) && r.coordinate_mapping == mapping)
                     .map(|r| r.geo = Some(Arc::new(data)))
                     .is_some();
                 let active = this.consoles.get(&id).map(|c| c.active_result);
@@ -1501,6 +1504,34 @@ impl Workspace {
             .ok();
         })
         .detach();
+    }
+
+    pub(super) fn open_map_coordinates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active_tab else { return };
+        let Some(console) = self.consoles.get(&id) else { return };
+        let index = console.active_result;
+        let Some(item) = console.results.get(index) else { return };
+        let mapping = item.coordinate_mapping;
+        let rs = item.result.clone();
+        let expected = rs.clone();
+        let weak = cx.entity().downgrade();
+        let apply = Rc::new(move |mapping, window: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |this, cx| {
+                let Some(item) = this.consoles.get_mut(&id).and_then(|c| c.results.get_mut(index)) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&expected, &item.result) || item.coordinate_mapping == mapping {
+                    return;
+                }
+                item.coordinate_mapping = mapping;
+                item.geo = None;
+                if this.active_tab == Some(id) && this.consoles[&id].active_result == index {
+                    this.apply_map(id, index, window, cx);
+                }
+                this.detect_geometry(id, index, expected.clone(), window, cx);
+            });
+        });
+        crate::dialogs::coordinates::open(&rs.columns, mapping, apply, window, cx);
     }
 
     // ------------------------------------------------------------ grid events
