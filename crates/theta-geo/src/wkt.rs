@@ -7,7 +7,7 @@
 //! (`POINT Z`), and `MULTIPOINT` accepts both `(1 2, 3 4)` and `((1 2),(3 4))`.
 
 use crate::error::GeoError;
-use crate::geometry::{Coord, Feature, Geometry};
+use crate::geometry::{Coord, Feature, Geometry, PointElevation};
 
 const MAX_DEPTH: usize = 32;
 
@@ -22,8 +22,7 @@ enum Kind {
     Collection,
 }
 
-/// Map a keyword such as `POINTZM` to its kind. Dimension suffixes carry no information
-/// we keep (Z/M are dropped), so they are only validated.
+/// Map a keyword such as `POINTZM` to its geometry kind.
 fn classify(word: &str) -> Option<Kind> {
     const NAMES: [(&str, Kind); 7] = [
         ("POINT", Kind::Point),
@@ -44,6 +43,7 @@ fn classify(word: &str) -> Option<Kind> {
 struct Parser<'a> {
     text: &'a str,
     pos: usize,
+    point_z: Option<f64>,
 }
 
 type Res<T> = Result<T, GeoError>;
@@ -135,21 +135,29 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// One coordinate tuple: 2 to 4 ordinates (x y [z] [m]); extras are dropped.
     fn coord(&mut self) -> Res<Coord> {
+        self.coord_with_extras().map(|(xy, _, _)| xy)
+    }
+
+    /// One coordinate tuple: 2 to 4 ordinates (x y [z] [m]).
+    fn coord_with_extras(&mut self) -> Res<(Coord, Option<f64>, usize)> {
         let start = self.pos;
         let x = self.number()?;
         let y = self.number()?;
         let mut extra = 0;
+        let mut third = None;
         while !matches!(self.peek(), None | Some(b',') | Some(b')')) {
-            self.number()?;
+            let value = self.number()?;
+            if extra == 0 {
+                third = Some(value);
+            }
             extra += 1;
             if extra > 2 {
                 self.pos = start;
                 return self.err("a coordinate has at most 4 ordinates");
             }
         }
-        Ok([x, y])
+        Ok(([x, y], third, extra))
     }
 
     /// `( item , item , ... )`; items returning `None` (EMPTY members) are skipped.
@@ -191,6 +199,10 @@ impl<'a> Parser<'a> {
                 format!("unknown geometry type '{word}'")
             });
         };
+        let mut dimension = match (kind, word.get(5..)) {
+            (Kind::Point, Some(suffix)) => suffix,
+            _ => "",
+        };
         // Optional separate dimension tag, or EMPTY.
         let mut empty = self.try_empty();
         if !empty {
@@ -199,6 +211,8 @@ impl<'a> Parser<'a> {
             if w.eq_ignore_ascii_case("EMPTY") {
                 empty = true;
             } else if ["Z", "M", "ZM"].iter().any(|t| w.eq_ignore_ascii_case(t)) {
+                // Conflicting/repeated tags do not establish a usable vertical axis.
+                dimension = if dimension.is_empty() { w } else { "?" };
                 empty = self.try_empty();
             } else if !w.is_empty() {
                 self.pos = save;
@@ -219,8 +233,19 @@ impl<'a> Parser<'a> {
         Ok(match kind {
             Kind::Point => {
                 self.expect(b'(')?;
-                let c = self.coord()?;
+                let (c, third, extra) = self.coord_with_extras()?;
                 self.expect(b')')?;
+                if depth == 0 && c.iter().all(|v| v.is_finite()) {
+                    let valid_z = if dimension.eq_ignore_ascii_case("ZM") {
+                        extra == 2
+                    } else if dimension.eq_ignore_ascii_case("Z") {
+                        extra == 1
+                    } else {
+                        // Unmarked WKT is commonly emitted in XYZ or XYZM order.
+                        dimension.is_empty()
+                    };
+                    self.point_z = third.filter(|_| valid_z);
+                }
                 Geometry::Point(Some(c))
             }
             Kind::LineString => Geometry::LineString(self.line()?),
@@ -249,7 +274,12 @@ impl<'a> Parser<'a> {
 
 /// Parse WKT or PostGIS EWKT (`SRID=4326;POINT(1 2)`). Z/M ordinates are dropped.
 pub fn parse_wkt(text: &str) -> Result<Feature, GeoError> {
-    let mut p = Parser { text, pos: 0 };
+    parse_wkt_with_elevation(text).map(|(feature, _)| feature)
+}
+
+/// Decode horizontal geometry and optionally retain an actual point Z (never an M).
+pub(crate) fn parse_wkt_with_elevation(text: &str) -> Result<(Feature, Option<PointElevation>), GeoError> {
+    let mut p = Parser { text, pos: 0, point_z: None };
     p.ws();
     let mut srid = None;
     let rest = &text.as_bytes()[p.pos..];
@@ -273,7 +303,8 @@ pub fn parse_wkt(text: &str) -> Result<Feature, GeoError> {
     if p.peek().is_some() {
         return p.err("unexpected trailing input");
     }
-    Ok(Feature { geometry, srid })
+    let elevation = p.point_z.and_then(|z| PointElevation::new(z, srid == Some(4979)));
+    Ok((Feature { geometry, srid }, elevation))
 }
 
 /// Format one ordinate. `None` precision prints the shortest string that round-trips

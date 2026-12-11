@@ -10,7 +10,8 @@ pub const MAX_MERCATOR_LAT: f64 = 85.051_128_78;
 /// How a geometry's coordinates relate to the globe, for display purposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Crs {
-    /// lon/lat degrees. Covers EPSG:4326 and datums that agree with WGS 84 to within a
+    /// lon/lat degrees. Covers EPSG:4326, the horizontal part of EPSG:4979, and
+    /// datums that agree with WGS 84 to within a
     /// few metres (4269 NAD83, 4283 GDA94, 7844 GDA2020, 4258 ETRS89, ...), which is
     /// invisible on a slippy map.
     Geographic,
@@ -34,7 +35,7 @@ pub fn crs_for_srid(srid: Option<i32>) -> Crs {
     let Some(s) = srid else { return Crs::Planar };
     let utm = |zone: i32, south: bool| Crs::Utm { zone: zone as u8, south };
     match s {
-        4326 | 4269 | 4283 | 7844 | 4258 | 4617 | 4167 | 4171 => Crs::Geographic,
+        4326 | 4979 | 4269 | 4283 | 7844 | 4258 | 4617 | 4167 | 4171 => Crs::Geographic,
         3857 | 3785 | 900913 | 102100 | 102113 => Crs::WebMercator,
         32601..=32660 => utm(s - 32600, false),
         32701..=32760 => utm(s - 32700, true),
@@ -205,6 +206,7 @@ mod tests {
     #[test]
     fn srid_mapping() {
         assert_eq!(crs_for_srid(Some(4326)), Crs::Geographic);
+        assert_eq!(crs_for_srid(Some(4979)), Crs::Geographic);
         for s in [4269, 4283, 7844, 4258] {
             assert_eq!(crs_for_srid(Some(s)), Crs::Geographic);
         }

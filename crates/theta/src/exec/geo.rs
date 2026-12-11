@@ -1,7 +1,8 @@
 //! Finding geometry columns in a result and turning rows into map features.
 
-use theta_core::{Column, ResultSet, TypeKind, Value};
 use std::sync::Arc;
+use theta_core::{Column, ResultSet, TypeKind, Value};
+use theta_geo::{Feature, PointElevation};
 use theta_map_view::{MapFeature, MapLayer, MapValue};
 
 pub const MAX_PROPERTIES: usize = 12;
@@ -16,10 +17,10 @@ pub struct GeoData {
     pub columns: Vec<usize>,
 }
 
-fn decode(v: &Value) -> Option<theta_geo::Feature> {
+fn decode(v: &Value) -> Option<(Feature, Option<PointElevation>)> {
     match v {
-        Value::Geometry(b) => theta_geo::parse_wkb(b).ok(),
-        Value::Text(s) | Value::Unknown(s) | Value::Json(s) => theta_geo::parse_any_text(s),
+        Value::Geometry(b) => theta_geo::parse_wkb_with_elevation(b).ok(),
+        Value::Text(s) | Value::Unknown(s) | Value::Json(s) => theta_geo::parse_any_text_with_elevation(s),
         _ => None,
     }
 }
@@ -63,7 +64,9 @@ fn typed(v: &Value) -> MapValue {
         Value::Int(i) => MapValue::Num(*i as f64),
         Value::UInt(u) => MapValue::Num(*u as f64),
         Value::Float(f) => MapValue::Num(*f),
-        Value::Decimal(d) => d.parse::<f64>().map_or_else(|_| MapValue::Text(cap(d.clone()).into()), MapValue::Num),
+        Value::Decimal(d) => {
+            d.parse::<f64>().map_or_else(|_| MapValue::Text(cap(d.clone()).into()), MapValue::Num)
+        }
         other => MapValue::Text(cap(other.display()).into()),
     }
 }
@@ -87,14 +90,22 @@ pub fn extract(result: &ResultSet) -> Option<GeoData> {
     // showing the first few as display strings.
     let value_cols: Vec<usize> = (0..result.columns.len()).filter(|i| !geo.contains(i)).collect();
     let names: Vec<String> = value_cols.iter().map(|&i| result.columns[i].name.clone()).collect();
-    let layers: Vec<MapLayer> =
+    let mut layers: Vec<MapLayer> =
         geo.iter().map(|&i| MapLayer::new(result.columns[i].name.clone(), names.clone())).collect();
     let prop_cols: Vec<usize> = value_cols.iter().copied().filter(|i| Some(*i) != label).collect();
     let mut features = Vec::new();
+    // Most workspaces have no Z. Keep only the sparse hits during extraction, then
+    // add aligned columns to affected layers without growing every 2D feature.
+    let mut elevation_rows = Vec::new();
+    let mut elevation_fields = vec![[false; 2]; layers.len()];
     for (row_idx, row) in result.rows.iter().enumerate() {
         let mut values: Option<Vec<MapValue>> = None;
         for (layer, &col) in geo.iter().enumerate() {
-            let Some(feature) = row.get(col).and_then(decode) else { continue };
+            let Some((feature, elevation)) = row.get(col).and_then(decode) else { continue };
+            if let Some(z) = elevation {
+                elevation_rows.push((features.len(), z));
+                elevation_fields[layer][usize::from(!z.metres)] = true;
+            }
             let label = label.and_then(|i| row.get(i)).filter(|v| !v.is_null()).map(|v| cap(v.display()));
             let properties = prop_cols
                 .iter()
@@ -104,14 +115,56 @@ pub fn extract(result: &ResultSet) -> Option<GeoData> {
                 })
                 .take(MAX_PROPERTIES)
                 .collect();
-            // One row can feed several layers; its typed values are built once.
-            let values = values
-                .get_or_insert_with(|| value_cols.iter().map(|&i| row.get(i).map_or(MapValue::Null, typed)).collect())
-                .clone();
+            // A one-layer query can build values directly into the feature. For
+            // multi-layer rows, reuse typed cells across each decoded geometry.
+            let reserve = usize::from(elevation_fields[layer].iter().any(|present| *present)) * 2;
+            let values = if geo.len() == 1 {
+                let mut own = Vec::with_capacity(value_cols.len() + reserve);
+                own.extend(value_cols.iter().map(|&i| row.get(i).map_or(MapValue::Null, typed)));
+                own
+            } else {
+                let shared = values.get_or_insert_with(|| {
+                    value_cols.iter().map(|&i| row.get(i).map_or(MapValue::Null, typed)).collect()
+                });
+                let mut own = Vec::with_capacity(shared.len() + reserve);
+                own.extend_from_slice(shared);
+                own
+            };
             features.push(MapFeature { feature, row: row_idx, label, properties, values, layer });
         }
     }
+    if !elevation_rows.is_empty() {
+        for (layer, fields) in layers.iter_mut().zip(&elevation_fields) {
+            for (enabled, name) in fields.iter().zip(["Geometry altitude (m)", "Geometry Z (source units)"]) {
+                if *enabled {
+                    layer.columns.push(unused_column_name(&layer.columns, name));
+                }
+            }
+        }
+        let mut elevations = elevation_rows.into_iter().peekable();
+        for (index, feature) in features.iter_mut().enumerate() {
+            let z = elevations.next_if(|(row, _)| *row == index).map(|(_, z)| z);
+            for (field, enabled) in elevation_fields[feature.layer].iter().enumerate() {
+                if *enabled {
+                    feature.values.push(
+                        z.filter(|v| usize::from(!v.metres) == field)
+                            .map_or(MapValue::Null, |v| MapValue::Num(v.value)),
+                    );
+                }
+            }
+        }
+    }
     (!features.is_empty()).then_some(GeoData { layers, features: Arc::new(features), columns: geo })
+}
+
+fn unused_column_name(columns: &[String], base: &str) -> String {
+    if !columns.iter().any(|c| c == base) {
+        return base.into();
+    }
+    (2..)
+        .map(|n| format!("{base} ({n})"))
+        .find(|candidate| !columns.contains(candidate))
+        .expect("there are finitely many source columns")
 }
 
 #[cfg(test)]
@@ -169,7 +222,10 @@ mod tests {
         };
         let g = extract(&r).unwrap();
         assert_eq!(g.layers[0].columns, vec!["id", "name", "w"]);
-        assert_eq!(g.features[0].values, vec![MapValue::Num(7.0), MapValue::Text("A".into()), MapValue::Num(2.5)]);
+        assert_eq!(
+            g.features[0].values,
+            vec![MapValue::Num(7.0), MapValue::Text("A".into()), MapValue::Num(2.5)]
+        );
     }
 
     #[test]
@@ -190,6 +246,50 @@ mod tests {
             truncated: false,
         };
         assert!(extract(&r).is_none());
+    }
+
+    #[test]
+    fn elevation_is_typed_and_aligned_in_mixed_layers() {
+        let r = ResultSet {
+            columns: vec![
+                col("name", TypeKind::Text),
+                col("Geometry altitude (m)", TypeKind::Text),
+                col("g1", TypeKind::Text),
+                col("g2", TypeKind::Text),
+            ],
+            rows: vec![
+                vec![
+                    Value::Text("A".into()),
+                    Value::Text("label".into()),
+                    Value::Text("SRID=4979;POINT Z (151 -33 -12.5)".into()),
+                    Value::Text("POINT (151 -33)".into()),
+                ],
+                vec![
+                    Value::Text("B".into()),
+                    Value::Null,
+                    Value::Text("POINT Z (149 -35 75)".into()),
+                    Value::Text("POINT M (149 -35 1000)".into()),
+                ],
+                vec![
+                    Value::Text("C".into()),
+                    Value::Null,
+                    Value::Text("POINT (153 -28)".into()),
+                    Value::Null,
+                ],
+            ],
+            truncated: false,
+        };
+        let g = extract(&r).unwrap();
+        assert_eq!(
+            g.layers[0].columns,
+            ["name", "Geometry altitude (m)", "Geometry altitude (m) (2)", "Geometry Z (source units)"],
+        );
+        assert_eq!(g.layers[1].columns, ["name", "Geometry altitude (m)"]);
+        assert_eq!(&g.features[0].values[2..], &[MapValue::Num(-12.5), MapValue::Null]);
+        assert_eq!(&g.features[2].values[2..], &[MapValue::Null, MapValue::Num(75.0)]);
+        assert_eq!(&g.features[4].values[2..], &[MapValue::Null, MapValue::Null]);
+        assert_eq!(g.features[1].values.len(), 2);
+        assert_eq!(g.features[3].values.len(), 2);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! GeoJSON (RFC 7946) reading and writing on top of `serde_json::Value`.
 
 use crate::error::GeoError;
-use crate::geometry::{Coord, Feature, Geometry};
+use crate::geometry::{Coord, Feature, Geometry, PointElevation};
 use serde_json::{Map, Value, json};
 
 const MAX_DEPTH: usize = 32;
@@ -80,9 +80,29 @@ fn crs_srid(v: &Value) -> Option<i32> {
 /// GeoJSON is WGS 84 by definition, so features get `srid = Some(4326)` unless a legacy
 /// `crs` member names another EPSG code. Features whose `geometry` is `null` are skipped.
 pub fn parse_geojson(text: &str) -> Result<Vec<Feature>, GeoError> {
+    parse_geojson_with_elevation(text)
+        .map(|entries| entries.into_iter().map(|(feature, _)| feature).collect())
+}
+
+pub(crate) fn parse_geojson_with_elevation(
+    text: &str,
+) -> Result<Vec<(Feature, Option<PointElevation>)>, GeoError> {
     let root: Value = serde_json::from_str(text).map_err(|e| GeoError::InvalidGeoJson(e.to_string()))?;
-    let srid = Some(crs_srid(&root).unwrap_or(4326));
-    let one = |g: &Value| geometry(g, 0).map(|geometry| Feature { geometry, srid });
+    let named_srid = crs_srid(&root);
+    let srid = Some(named_srid.unwrap_or(4326));
+    let metres = matches!(named_srid, Some(4979)) || root.get("crs").is_none();
+    let one = |g: &Value| {
+        let geometry = geometry(g, 0)?;
+        let elevation = match geometry {
+            Geometry::Point(Some(xy)) if xy.iter().all(|v| v.is_finite()) => g
+                .get("coordinates")
+                .and_then(|positions| positions.get(2))
+                .and_then(Value::as_f64)
+                .and_then(|z| PointElevation::new(z, metres)),
+            _ => None,
+        };
+        Ok((Feature { geometry, srid }, elevation))
+    };
     match root.get("type").and_then(Value::as_str) {
         Some("FeatureCollection") => {
             let Some(items) = root.get("features").and_then(Value::as_array) else {

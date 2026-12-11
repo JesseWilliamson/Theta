@@ -9,7 +9,7 @@
 //! allocated, and collection nesting is capped, so hostile input costs at most O(input).
 
 use crate::error::GeoError;
-use crate::geometry::{Coord, Feature, Geometry};
+use crate::geometry::{Coord, Feature, Geometry, PointElevation};
 
 const MAX_DEPTH: usize = 32;
 const FLAG_Z: u32 = 0x8000_0000;
@@ -79,7 +79,10 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn read_geometry(r: &mut Reader, depth: usize) -> Result<(Geometry, Option<i32>), GeoError> {
+fn read_geometry(
+    r: &mut Reader,
+    depth: usize,
+) -> Result<(Geometry, Option<i32>, Option<PointElevation>), GeoError> {
     if depth > MAX_DEPTH {
         return Err(GeoError::TooDeep);
     }
@@ -101,9 +104,19 @@ fn read_geometry(r: &mut Reader, depth: usize) -> Result<(Geometry, Option<i32>)
     let ndim = 2 + usize::from(has_z) + usize::from(has_m);
     let srid = if raw & FLAG_SRID != 0 { Some(r.u32(le)? as i32) } else { None };
 
+    let mut elevation = None;
     let geometry = match base {
         1 => {
-            let c = r.coord(le, ndim)?;
+            let c = [r.f64(le)?, r.f64(le)?];
+            if has_z {
+                let z = r.f64(le)?;
+                if depth == 0 && c.iter().all(|v| v.is_finite()) {
+                    elevation = PointElevation::new(z, srid == Some(4979));
+                }
+            }
+            if has_m {
+                r.f64(le)?;
+            }
             // PostGIS encodes POINT EMPTY as a point whose ordinates are all NaN.
             Geometry::Point(if c[0].is_nan() && c[1].is_nan() { None } else { Some(c) })
         }
@@ -116,7 +129,7 @@ fn read_geometry(r: &mut Reader, depth: usize) -> Result<(Geometry, Option<i32>)
         }
         _ => return Err(GeoError::UnknownType(raw)),
     };
-    Ok((geometry, srid))
+    Ok((geometry, srid, elevation))
 }
 
 fn read_multi(r: &mut Reader, base: u32, n: usize, depth: usize) -> Result<Geometry, GeoError> {
@@ -126,7 +139,7 @@ fn read_multi(r: &mut Reader, base: u32, n: usize, depth: usize) -> Result<Geome
     let mut geoms = Vec::new();
     for _ in 0..n {
         let at = r.pos;
-        let (child, _) = read_geometry(r, depth + 1)?;
+        let (child, _, _) = read_geometry(r, depth + 1)?;
         let mismatch = |want: &str, got: &Geometry| {
             GeoError::InvalidWkb(format!("{want} child expected at byte {at}, found {}", got.type_name()))
         };
@@ -152,14 +165,25 @@ fn read_multi(r: &mut Reader, base: u32, n: usize, depth: usize) -> Result<Geome
 /// carrying their own byte-order mark). Z and M ordinates are parsed and dropped.
 /// Trailing bytes after the geometry are ignored.
 pub fn parse_wkb(bytes: &[u8]) -> Result<Feature, GeoError> {
+    parse_wkb_with_elevation(bytes).map(|(feature, _)| feature)
+}
+
+/// Decode horizontal geometry and optionally retain an actual point Z (never an M).
+pub fn parse_wkb_with_elevation(bytes: &[u8]) -> Result<(Feature, Option<PointElevation>), GeoError> {
     let mut r = Reader { bytes, pos: 0 };
-    let (geometry, srid) = read_geometry(&mut r, 0)?;
-    Ok(Feature { geometry, srid })
+    let (geometry, srid, elevation) = read_geometry(&mut r, 0)?;
+    Ok((Feature { geometry, srid }, elevation))
 }
 
 /// Decode hex-encoded (E)WKB, which is how PostGIS prints geometry columns as text.
 /// Surrounding whitespace and a leading `\x` (bytea output) are tolerated.
 pub fn parse_hex_wkb(text: &str) -> Result<Feature, GeoError> {
+    parse_hex_wkb_with_elevation(text).map(|(feature, _)| feature)
+}
+
+pub(crate) fn parse_hex_wkb_with_elevation(
+    text: &str,
+) -> Result<(Feature, Option<PointElevation>), GeoError> {
     let trimmed = text.trim();
     let skip = if trimmed.starts_with("\\x") || trimmed.starts_with("0x") { 2 } else { 0 };
     let base = text.len() - text.trim_start().len() + skip;
@@ -179,7 +203,7 @@ pub fn parse_hex_wkb(text: &str) -> Result<Feature, GeoError> {
     for i in (0..digits.len()).step_by(2) {
         bytes.push((nibble(i)? << 4) | nibble(i + 1)?);
     }
-    parse_wkb(&bytes)
+    parse_wkb_with_elevation(&bytes)
 }
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
