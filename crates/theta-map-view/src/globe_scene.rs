@@ -5,8 +5,7 @@ use std::{
 };
 
 use gpui_kit::{
-    BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, Pixels, Point, Rgba, Window, point, px,
-    quad, size,
+    BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, Pixels, Point, Rgba, Window, point, px, quad, size,
 };
 
 use crate::core::Core;
@@ -173,7 +172,9 @@ static LAND: LazyLock<Land> = LazyLock::new(|| {
     let n = u32::from_le_bytes(bytes[..4].try_into().expect("mesh header")) as usize;
     let start = 4 + 4 * n;
     let verts = bytes[4..start]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|b| {
             direction([
                 f64::from(i16::from_le_bytes([b[0], b[1]])) / 100.0,
@@ -182,7 +183,9 @@ static LAND: LazyLock<Land> = LazyLock::new(|| {
         })
         .collect();
     let triangles = bytes[start..]
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|b| std::array::from_fn(|i| usize::from(u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]))))
         .collect();
     Land { verts, triangles }
@@ -428,8 +431,13 @@ fn paint_data(core: &mut Core, view: View, colors: &Colors, window: &mut Window)
             None
         };
         let slot = core.slot(id);
-        let fill = slots.color(slot).opacity(slots.opacity_slot(core, slot));
-        let stem = fill.blend(colors.bg.opacity(0.32));
+        let opacity = slots.opacity_slot(core, slot);
+        if opacity <= 0.001 {
+            continue;
+        }
+        let color = slots.color(slot);
+        let fill = color.opacity(opacity);
+        let stem = color.blend(colors.bg.opacity(0.32)).opacity(opacity);
         let mode = core.globe.elevation.get(f.layer).unwrap_or(&Elevation::Surface);
         let raised = mode.radius(
             mode.column().and_then(|i| core.source[f.src].values.get(i)).and_then(|v| v.num()),
@@ -474,7 +482,7 @@ fn paint_data(core: &mut Core, view: View, colors: &Colors, window: &mut Window)
                     let (mesh, color) = if side == 4 {
                         (dots.slot(slot), fill)
                     } else if side % 2 == 0 {
-                        (bright_sides.slot(slot), fill.blend(colors.fg.opacity(0.12)))
+                        (bright_sides.slot(slot), color.blend(colors.fg.opacity(0.12)).opacity(opacity))
                     } else {
                         (stems.slot(slot), stem)
                     };
@@ -568,8 +576,11 @@ fn paint_data(core: &mut Core, view: View, colors: &Colors, window: &mut Window)
     }
     let fill = |i| slots.color(i).opacity(slots.opacity_slot(core, i));
     lines.flush(fill, window);
-    stems.flush(|i| fill(i).blend(colors.bg.opacity(0.32)), window);
-    bright_sides.flush(|i| fill(i).blend(colors.fg.opacity(0.12)), window);
+    let shade = |i, color: Hsla, amount| {
+        slots.color(i).blend(color.opacity(amount)).opacity(slots.opacity_slot(core, i))
+    };
+    stems.flush(|i| shade(i, colors.bg, 0.32), window);
+    bright_sides.flush(|i| shade(i, colors.fg, 0.12), window);
     dots.flush(fill, window);
     for (p, r) in highlighted {
         view.ring(p, r + 3.5, colors.bg.opacity(0.0), colors.accent, 1.5, window);
