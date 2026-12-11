@@ -124,6 +124,11 @@ pub trait PickerDelegate: 'static {
     fn initial_selection(&self, _items: &[PickerItem]) -> Option<usize> {
         None
     }
+    /// Live theme previews need the real window colors visible, while the backdrop
+    /// still intercepts clicks for modal dismissal.
+    fn dims_backdrop(&self) -> bool {
+        true
+    }
     /// The highlighted item changed through keyboard or pointer: live preview hook.
     fn selection_changed(&mut self, _item: &PickerItem, _cx: &mut App) {}
     /// Enter or click on `item`.
@@ -405,7 +410,7 @@ impl<D: PickerDelegate> Render for Picker<D> {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(theme.overlay)
+            .when(self.delegate.dims_backdrop(), |this| this.bg(theme.overlay))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.cancel(window, cx)))
             .child(
                 v_flex().key_context("Picker").w_full().items_center().pt(px(72.)).px_4().child(

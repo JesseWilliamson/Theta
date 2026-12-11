@@ -442,6 +442,12 @@ so even that can be undone from the list. `up` / `down` (`j` / `k`) choose a sna
   [Messages and history](#messages-and-history)).
 - `mod-shift-p` or `F1` opens the [command palette](#the-command-palette).
 
+## AI Assistant (ACP)
+
+Open **AI Assistant (ACP)…** from the command palette to ask a locally installed agent about SQL.
+Theta shares only what you send, including any SQL you explicitly attach. It never runs the reply as
+a query. See the [ACP setup and safety notes](ACP.md) for agent configuration.
+
 ## Transactions
 
 Each connection is one server session, so `BEGIN`, `COMMIT` and `ROLLBACK` behave as in `psql` or `mysql`.
@@ -1233,25 +1239,24 @@ grid.
 - `m` starts the **measure tool**: click points for a distance, double-click to close a polygon and get the
   area. `esc` leaves it.
 - Right-click for *Copy coordinates*, *Copy as WKT point* and *Copy feature WKT*.
-- Tiles are cached on disk, so panning back is instant and areas seen before still draw offline.
-  "Basemap unavailable" with a **Retry** button appears when nothing can be fetched.
-- **Basemaps** (toolbar menu or Settings › Map; setting `map_basemap`): *OpenStreetMap Standard* (default),
-  *OpenTopoMap* and *None (graticule)*. Each shows its own attribution while it is on the map and has its own
-  deepest zoom (OpenTopoMap 17): beyond it the last level's tiles are scaled up. Tiles are cached per
-  basemap. Dark themes dim light basemaps; a basemap marked *dark* is not dimmed.
-- **Custom basemaps** (Settings › Map › *Custom basemaps*, or `map_custom_basemaps` in `settings.json`): a
-  name, an XYZ URL with `{z}` `{x}` `{y}` and optionally `{s}` (subdomain `a`, `b` or `c`, rotated per
-  tile) and `{r}` (retina suffix; always empty, standard tiles), an attribution, a max zoom and a *dark*
-  flag. An old `map_tile_url` that was changed is migrated into a custom entry named *Custom tiles*.
-- **Why only OpenStreetMap and OpenTopoMap are built in** (checked 2026-11-11). The OpenStreetMap tile
-  policy allows interactive use by a client that identifies itself (Theta sends `Theta/<version>` as the
-  User-Agent), shows attribution and does not prefetch or download in bulk; availability is best-effort.
-  OpenTopoMap is CC-BY-SA with attribution. CARTO's Positron, Dark Matter and Voyager basemaps are reachable,
-  but CARTO's current terms (version 2026-09-29) require a free API key on every request (`?key=`), so they
-  are not built in and *Auto* (dark/light by theme) is not offered. To use them add a custom basemap, for
-  example `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=YOUR_KEY` with attribution
-  `© OpenStreetMap contributors © CARTO`, max zoom 20 and *dark* on. Providers that need a key or forbid
-  this use (Google, Mapbox, Esri imagery) are not offered.
+- **Basemaps** (toolbar menu or Settings › Map): OpenStreetMap Standard (default), OpenStreetMap
+  Monochrome, OpenTopoMap and the keyless graticule. Dim light public basemaps in dark themes
+  with the toolbar toggle. Public XYZ and custom tiles use the local disk cache.
+- **Optional commercial basemaps.** Set `THETA_GOOGLE_MAPS_API_KEY` to your Google Maps Platform
+  key restricted to the [Map Tiles API](https://developers.google.com/maps/documentation/tile/get-api-key)
+  for Google Maps Roadmap and Satellite. Set `THETA_MAPBOX_ACCESS_TOKEN` to a dedicated Mapbox
+  public token (`pk.…`, no secret scopes) for Streets, Satellite, Dark, and Light, using the
+  [Static Tiles API](https://docs.mapbox.com/api/maps/static-tiles/). Restart Theta after setting
+  an environment variable. Use provider quotas or budget alerts as appropriate; these services
+  can bill usage. Theta requests them only when selected. The provider receives visible tile
+  coordinates, not query text or result rows. Provider tiles do not enter the persistent cache,
+  and deck.gl HTML uses a plain background instead of exporting the provider key or tiles.
+  Retry in the map if the provider was temporarily unavailable.
+- **Custom basemaps** (Settings › Map › *Custom basemaps*, or `map_custom_basemaps` in `settings.json`):
+  a name, an XYZ URL with `{z}` `{x}` `{y}` and optionally `{s}` (subdomain) and `{r}` (retina
+  suffix; always empty), attribution, max zoom and a *dark* flag. An old `map_tile_url` that was
+  changed is migrated into *Custom tiles*. Never put private credentials into a custom URL
+  if you plan to export and share the map.
 - A small **scale bar** (a 1px rule with end ticks) sits above the attribution in the bottom-right corner; it
   is hidden on planar data.
 
@@ -1357,7 +1362,8 @@ too.
 ## Themes
 
 Open the theme picker with `mod-k mod-t` (Helix: `space t`, `:theme`). The picker groups themes as
-*Theta*, *Light* and *Dark* and previews each as you move. `:theme tokyo` in Helix picks the only theme
+*Theta*, *Light* and *Dark* and previews each as you move without dimming the rest of the window.
+`:theme tokyo` in Helix picks the only theme
 whose name contains that text. *Theta Dark* is the default; its text area (editor, results grid, plan) is the darkest surface and the
 chrome around it (explorer, tabs, toolbars) one step lighter, so the code and data stand out. 38 themes are bundled (the two Theta themes
 and 36 from 21 gpui-kit theme files: Catppuccin, Gruvbox, Solarized, Tokyo Night, Ayu, Everforest and

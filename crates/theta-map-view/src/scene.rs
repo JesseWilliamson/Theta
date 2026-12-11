@@ -226,10 +226,11 @@ pub fn paint_map(
         let mut tiles_drawn = 0;
         if core.prepared.mode == Mode::Geographic && core.basemap {
             tiles_drawn = paint_tiles(core, &cx, window);
-            if colors.dark && core.dim && !core.basemap_info.dark && tiles_drawn > 0 {
+            let theme_can_tint = core.basemap_info.provider().is_none();
+            if theme_can_tint && colors.dark && core.dim && !core.basemap_info.dark && tiles_drawn > 0 {
                 window.paint_quad(fill(bounds, colors.bg.opacity(0.35)));
             }
-            if tiles_drawn > 0 {
+            if theme_can_tint && tiles_drawn > 0 {
                 dim_repeated_worlds(&cx, sz, window);
             }
         }
@@ -285,6 +286,7 @@ fn paint_tiles(core: &mut Core, cx: &Cx, window: &mut Window) -> usize {
     let ids: Vec<_> = visible.iter().map(|(t, _, _)| *t).collect();
     core.tiles.want(&ids);
     let mut drawn = 0;
+    let monochrome = core.basemap_info.monochrome();
     for (tile, pos, drawn_size) in visible {
         // Snap both edges to whole pixels: adjacent tiles then share an edge exactly, so no
         // hairline of background shows between them.
@@ -296,9 +298,12 @@ fn paint_tiles(core: &mut Core, cx: &Cx, window: &mut Window) -> usize {
         let r = Bounds { origin: point(px(x0), px(y0)), size: size(px(x1 - x0), px(y1 - y0)) };
         let drawn_size = f64::from(x1 - x0);
         if let Some(img) = core.tiles.image(tile) {
-            if window.paint_image(r, r, Corners::default(), img.clone(), 0, false).is_ok() {
+            if window.paint_image(r, r, Corners::default(), img.render.clone(), 0, monochrome).is_ok() {
                 drawn += 1;
             }
+            continue;
+        }
+        if core.basemap_info.provider().is_some() {
             continue;
         }
         // Not loaded yet: scale up the nearest cached ancestor so panning/zooming never
@@ -314,7 +319,7 @@ fn paint_tiles(core: &mut Core, cx: &Cx, window: &mut Window) -> usize {
                     ),
                     size: size(px(full as f32), px(full as f32)),
                 };
-                if window.paint_image(r, image_bounds, Corners::default(), img.clone(), 0, false).is_ok() {
+                if window.paint_image(r, image_bounds, Corners::default(), img.render.clone(), 0, monochrome).is_ok() {
                     drawn += 1;
                 }
                 break;

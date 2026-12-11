@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod admin;
 pub mod app;
+mod assistant;
 pub mod cli;
 pub mod connections;
 pub mod data_compare;

@@ -26,6 +26,7 @@ macro_rules! cmd {
 
 fn commands() -> Vec<Command> {
     vec![
+        cmd!("AI Assistant (ACP)…", "Query", IconName::SquareTerminal, OpenAssistant),
         cmd!("New Console", "Console", IconName::SquareTerminal, NewConsole),
         cmd!("New Connection…", "Connection", IconName::DatabasePlus, NewConnection),
         cmd!("New Connection Folder…", "Connection", IconName::FolderPlus, NewConnectionFolder),
@@ -222,6 +223,9 @@ impl PickerDelegate for ThemePicker {
     }
     fn initial_selection(&self, items: &[PickerItem]) -> Option<usize> {
         items.iter().position(|i| i.checked)
+    }
+    fn dims_backdrop(&self) -> bool {
+        false
     }
     fn selection_changed(&mut self, item: &PickerItem, cx: &mut App) {
         themes::preview(&item.id, cx);
@@ -597,5 +601,19 @@ impl PickerDelegate for ChoicePicker {
         // action puts it.
         let (id, f) = (item.id.to_string(), self.on_pick.clone());
         window.defer(cx, move |window, cx| f(id, window, cx));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_theme_picker_removes_the_scrim() {
+        gpui_kit::TestAppContext::single().update(|cx| {
+            theta_ui::init(cx);
+            assert!(!ThemePicker::new(cx).dims_backdrop());
+            assert!(ChoicePicker::new("Pick one", Vec::new(), |_, _, _| {}).dims_backdrop());
+        });
     }
 }

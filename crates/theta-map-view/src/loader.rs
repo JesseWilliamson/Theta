@@ -7,6 +7,7 @@
 //! the caches where it will be useful when the user pans back.
 
 use crate::decode::decode_tile;
+use crate::providers::{Provider, ProviderClient};
 use crate::tiles::{MAX_IN_FLIGHT, TileKey, disk_path, is_fresh, template_hash};
 use gpui_kit::RenderImage;
 use std::collections::HashSet;
@@ -20,13 +21,19 @@ pub struct TileResult {
     /// Which tile (including the template it was fetched for).
     pub key: TileKey,
     /// Decoded image, or a short error for logs/tooltips.
-    pub image: Result<Arc<RenderImage>, String>,
+    pub image: Result<TileImage, String>,
+}
+
+/// The image and any per-tile provider credits, retained and evicted together.
+pub struct TileImage {
+    pub(crate) render: Arc<RenderImage>,
+    pub(crate) attribution: String,
 }
 
 struct Queue {
     template: String,
     wanted: Vec<TileId>,
-    in_flight: HashSet<TileId>,
+    in_flight: HashSet<TileKey>,
     shutdown: bool,
 }
 
@@ -36,6 +43,7 @@ struct Shared {
     results: async_channel::Sender<TileResult>,
     root: PathBuf,
     user_agent: String,
+    providers: ProviderClient,
 }
 
 /// Handle owned by the panel.
@@ -67,6 +75,7 @@ impl TileLoader {
                 results: tx,
                 root,
                 user_agent: user_agent(),
+                providers: ProviderClient::default(),
             }),
             results: rx,
             workers_started: false,
@@ -89,7 +98,11 @@ impl TileLoader {
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.template = template.to_string();
         // A tile already on the wire must not be queued a second time.
-        q.wanted = wanted.into_iter().filter(|t| !q.in_flight.contains(t)).collect();
+        let hash = template_hash(template);
+        q.wanted = wanted
+            .into_iter()
+            .filter(|t| !q.in_flight.contains(&TileKey { template_hash: hash, tile: *t }))
+            .collect();
         drop(q);
         self.shared.wake.notify_all();
     }
@@ -107,26 +120,33 @@ impl Drop for TileLoader {
 
 fn worker(shared: Arc<Shared>) {
     loop {
-        let (tile, template) = {
+        let (key, template) = {
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if q.shutdown {
                     return;
                 }
-                let pos = q.wanted.iter().position(|t| !q.in_flight.contains(t));
-                if let Some(pos) = pos {
-                    let tile = q.wanted.remove(pos);
-                    q.in_flight.insert(tile);
-                    break (tile, q.template.clone());
+                if !q.wanted.is_empty() {
+                    let tile = q.wanted.remove(0);
+                    let key = TileKey { template_hash: template_hash(&q.template), tile };
+                    q.in_flight.insert(key.clone());
+                    break (key, q.template.clone());
                 }
                 q = shared.wake.wait(q).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let image = fetch(&shared, &template, tile);
+        let image = if let Some(provider) = Provider::parse(&template) {
+            // Never send paid tiles through the persistent cache or its offline stale fallback.
+            shared
+                .providers
+                .download(provider, &shared.user_agent, key.tile)
+                .and_then(|(bytes, attribution)| Ok(TileImage { render: decode_tile(&bytes)?, attribution }))
+        } else {
+            fetch(&shared, &template, key.tile).map(|render| TileImage { render, attribution: String::new() })
+        };
         if let Ok(mut q) = shared.queue.lock() {
-            q.in_flight.remove(&tile);
+            q.in_flight.remove(&key);
         }
-        let key = TileKey { template_hash: template_hash(&template), tile };
         if shared.results.send_blocking(TileResult { key, image }).is_err() {
             return; // the panel is gone
         }
@@ -223,6 +243,7 @@ mod tests {
             results: async_channel::unbounded().0,
             root: dir.path().to_path_buf(),
             user_agent: user_agent(),
+            providers: ProviderClient::default(),
         };
         assert!(fetch(&shared, template, tile).is_ok());
     }
@@ -241,6 +262,7 @@ mod tests {
             results: async_channel::unbounded().0,
             root: dir.path().to_path_buf(),
             user_agent: user_agent(),
+            providers: ProviderClient::default(),
         };
         let r = fetch(&shared, "http://127.0.0.1:9/{z}/{x}/{y}.png", TileId { z: 0, x: 0, y: 0 });
         assert!(r.is_err());
@@ -267,6 +289,7 @@ mod tests {
             results: async_channel::unbounded().0,
             root: dir.path().to_path_buf(),
             user_agent: user_agent(),
+            providers: ProviderClient::default(),
         };
         assert!(fetch(&shared, template, tile).is_ok());
     }
