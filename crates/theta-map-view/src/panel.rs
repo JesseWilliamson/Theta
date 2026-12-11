@@ -1438,8 +1438,8 @@ impl Render for MapPanel {
         if empty {
             return root
                 .child(div().flex_1().child(
-                    EmptyState::new(IconName::MapPinOff, "No geometry in this result").description(
-                        "Run a query that returns a geometry or geography column (PostGIS, MySQL spatial) or WKT/GeoJSON text.",
+                    EmptyState::new(IconName::MapPinOff, "No mappable data in this result").description(
+                        "Return a geometry column, WKT/GeoJSON text, or numeric latitude and longitude columns (lat and lon also work).",
                     ),
                 ))
                 .into_any_element();

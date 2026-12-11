@@ -1219,8 +1219,17 @@ o.customer_id = c.id group by c.id`, then `mod-e`.
 
 Result columns that hold geometry draw on the map: PostGIS and MySQL geometry, WKB/EWKB bytes, and
 WKT/EWKT or GeoJSON text (the demo database stores WKT in `location_wkt`, `area_wkt` and `path_wkt`). The
-*Map* tab shows a count badge when the last result has geometry. Open it, or use **Show on Map** in the
-grid.
+*Map* tab shows a count badge when the last result has features. Open it, or use **Show on Map** on
+a geometry cell in the grid.
+
+Results without a geometry column can also use a pair of numeric `latitude` and `longitude` columns
+(`lat` and `lon` work too, in either order and any letter case). Each valid row becomes a WGS 84
+point; rows with missing or invalid coordinates are skipped. Theta does not guess between duplicate
+latitude/longitude names. Use SQL aliases to choose one pair. For example:
+
+```sql
+SELECT 'Newcastle' AS name, -32.9283 AS lat, 151.7817 AS lon;
+```
 
 - Pan by dragging or with the arrow keys (`h j k l` in the Helix and Vim key maps), zoom with the wheel or `+` / `-`, `0` fits
   everything, double-click zooms in.
@@ -1262,7 +1271,7 @@ grid.
 
 ### Layers, colours and big data
 
-Each geometry column is a *layer*. The **Layers** button (or `shift-l`) opens the Layers panel: the layer list on
+Each geometry column, or the latitude/longitude pair, is a *layer*. The **Layers** button (or `shift-l`) opens the Layers panel: the layer list on
 top (the square shows or hides a layer, clicking its name selects it for editing) and the selected layer's style
 below, in sections: **Type**, **Colour**, **Size**, **Aggregation**, **Labels** and **Simplification and
 tiling** (a section appears only when the type has options for it). Every change shows on the map at once, so the
