@@ -943,12 +943,15 @@ impl Workspace {
                     match result {
                         Ok(file) => {
                             // Dropping the same file again should switch to its saved profile.
-                            let existing = this
-                                .store
-                                .read(cx)
+                            let store = this.store.read(cx);
+                            let existing = store
                                 .configs()
                                 .iter()
-                                .find(|c| c.kind == theta_core::DatabaseKind::Sqlite && c.path == file.path)
+                                .find(|c| {
+                                    c.kind == theta_core::DatabaseKind::Sqlite
+                                        && c.path == file.path
+                                        && !store.is_temporary(&c.id)
+                                })
                                 .map(|c| c.id.clone());
                             if let Some(id) = existing {
                                 this.use_connection(&id, cx);
