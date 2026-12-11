@@ -69,10 +69,15 @@ round-trip time ("Connection successful · PostgreSQL 16.15 · 53 ms").
 | User, Password | the eye button shows the password while you type |
 | Database | database name; empty means the server default |
 | SSL mode | *Disable*; *Prefer* (try TLS, fall back to plain); *Require* (TLS, certificate not verified); *Verify full* (TLS, certificate chain and host name verified). SQL Server calls it *Encryption* (*Encrypt off*, *Encrypt on, trust server certificate*, *Encrypt on, verify certificate*) and ClickHouse *Protocol* (*HTTP*, *HTTPS*) |
-| Database file (SQLite, DuckDB) | *Browse…*, or turn on *Create if missing*; DuckDB also accepts `:memory:` |
+| Database file (SQLite, DuckDB) | *Browse…*, drop a file into the SQLite file field, or turn on *Create if missing*; both accept `:memory:` |
 | Use SSH tunnel | pick a saved SSH configuration; see the next section |
 | Read-only | Theta refuses statements that change data or schema on this connection (see [Read-only connections](#read-only-connections)) |
 | Colour | none, red, orange, green, blue or purple; a coloured bar marks the connection in the title bar and explorer, handy for production |
+
+To skip *Browse…*, drop an existing SQLite file from your file manager onto the Theta window. Theta
+fills in the database type, path and a suggested name; choose **Save & Connect** to use it. Dropping
+an already saved SQLite file switches to that connection. SQLite files don't need a particular file
+extension. If you move a saved database, update its path in *Edit Connection*; Theta won't recreate it.
 
 Passwords go to the operating-system keychain, never to `connections.json`. If there is no keychain (see
 [Troubleshooting](#troubleshooting)) the dialog says "Password will not be saved (no system keychain)" and

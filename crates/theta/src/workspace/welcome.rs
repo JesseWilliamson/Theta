@@ -5,7 +5,7 @@ use crate::actions::*;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
-use gpui_kit::{Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px};
+use gpui_kit::{Context, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px};
 use theta_ui::settings::KeymapMode;
 use theta_ui::{KeyHint, Settings};
 
@@ -83,6 +83,25 @@ impl Workspace {
                             .label("Try the Demo Database")
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(WelcomeDemo), cx)),
                     ),
+            )
+            .child(
+                h_flex()
+                    .id("welcome-sqlite-drop")
+                    .gap_2()
+                    .items_center()
+                    .px_4()
+                    .py_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_dashed()
+                    .border_color(theme.border)
+                    .text_size(px(12.))
+                    .text_color(theme.muted_foreground)
+                    .child(Icon::new(IconName::FileUp).size(px(14.)))
+                    .child("Or drop a SQLite database to open it")
+                    .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                        style.bg(cx.theme().accent).border_color(cx.theme().ring)
+                    }),
             )
             .child(
                 v_flex()

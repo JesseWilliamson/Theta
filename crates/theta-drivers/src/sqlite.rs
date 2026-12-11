@@ -8,6 +8,7 @@
 
 use crate::util::{kind_from_type_name, leading_keyword, reports_rows_affected};
 use async_trait::async_trait;
+use rusqlite::OpenFlags;
 use rusqlite::types::ValueRef;
 use std::collections::BTreeMap;
 use std::sync::mpsc;
@@ -26,12 +27,18 @@ impl Driver for SqliteDriver {
     }
 
     async fn connect(&self, config: &ConnectionConfig) -> Result<Box<dyn Connection>> {
-        if config.path.trim().is_empty() {
+        self.connect_file(&config.path, true).await
+    }
+}
+
+impl SqliteDriver {
+    pub(crate) async fn connect_file(&self, path: &str, allow_create: bool) -> Result<Box<dyn Connection>> {
+        if path.trim().is_empty() {
             return Err(Error::Connect(
                 "no SQLite database path given (use `:memory:` for a scratch database)".into(),
             ));
         }
-        let path = config.path.clone();
+        let path = path.to_owned();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (job_tx, job_rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
@@ -39,8 +46,13 @@ impl Driver for SqliteDriver {
             .spawn(move || {
                 let opened = if path == ":memory:" {
                     rusqlite::Connection::open_in_memory()
-                } else {
+                } else if allow_create {
                     rusqlite::Connection::open(&path)
+                } else {
+                    // Opening a saved path must not recreate a moved database. Disable URI
+                    // interpretation too: a path supplied by the file manager is a literal.
+                    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                    rusqlite::Connection::open_with_flags(&path, flags)
                 };
                 let mut conn = match opened {
                     Ok(c) => c,
@@ -163,7 +175,8 @@ fn map_err(e: rusqlite::Error) -> Error {
                 // The extended code repeats the primary one for most errors ("extended result code 1"
                 // says nothing). It is worth a line only when it carries more, e.g. 787 for a
                 // foreign-key violation or 2067 for a unique one.
-                detail: (f.extended_code > 255).then(|| format!("SQLite extended result code {}", f.extended_code)),
+                detail: (f.extended_code > 255)
+                    .then(|| format!("SQLite extended result code {}", f.extended_code)),
                 hint: None,
                 position: None,
             }

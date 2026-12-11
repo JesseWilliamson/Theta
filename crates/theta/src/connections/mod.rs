@@ -676,9 +676,16 @@ impl ConnectionStore {
         self.catalog_errors.remove(id);
         self.set_state(id, ConnState::Connecting, cx);
         let resolver = self.resolver();
+        let temporary = self.is_temporary(id);
         let work = runtime::spawn_result(async move {
             let config = resolver.runnable(&config)?;
-            let (connection, notices) = open_connection(&config).await?;
+            // Explicit CLI --connect keeps its existing SQLite creation behaviour.
+            // Saved connections are different: a missing file is something to report.
+            let (connection, notices) = if temporary && config.kind == theta_core::DatabaseKind::Sqlite {
+                theta_drivers::connect_with_notices(&config).await?
+            } else {
+                open_connection(&config).await?
+            };
             let connection: Arc<dyn Connection> = Arc::from(connection);
             let server = connection.server_info().await?;
             Ok((connection, server, notices))
@@ -891,6 +898,11 @@ impl Connection for NullConnection {
 
 /// The single place the app calls into the driver crate.
 async fn open_connection(config: &ConnectionConfig) -> Result<(Box<dyn Connection>, Vec<String>), Error> {
+    if config.kind == theta_core::DatabaseKind::Sqlite {
+        // The form creates a file only when requested, and the demo seeds its own file.
+        // A saved profile (including one from a drop) must not silently recreate a missing DB.
+        return theta_drivers::connect_existing_sqlite(&config.path).await.map(|c| (c, Vec::new()));
+    }
     theta_drivers::connect_with_notices(config).await
 }
 
