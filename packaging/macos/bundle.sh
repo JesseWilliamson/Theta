@@ -65,7 +65,9 @@ rw="$stage/Theta-rw.dmg"
 mount="$stage/mount"
 mkdir "$mount"
 echo "Creating a ${image_mib} MiB installer filesystem"
-hdiutil create -size "${image_mib}m" -fs HFS+ -volname Theta -format UDRW "$rw"
+# Blank image creation defaults to read/write UDIF. On macOS 15, -format
+# is only accepted at creation with -srcfolder/-srcdevice; convert below.
+hdiutil create -size "${image_mib}m" -fs HFS+ -volname Theta "$rw"
 hdiutil attach "$rw" -mountpoint "$mount" -nobrowse
 mounted=1
 df -h "$mount"

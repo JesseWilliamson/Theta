@@ -73,6 +73,24 @@ jobs:
         with:
           ref: ${{ env.REF }}
           persist-credentials: false
+      - name: Preflight macOS image tools
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A native fixture large enough to hit the Intel image sizing case,
+          # without waiting for the production Rust or DuckDB compilation.
+          smoke="$RUNNER_TEMP/theta-macos-smoke"
+          mkdir -p "$smoke"
+          cat > "$smoke/fixture.c" <<'EOF'
+          static const unsigned char payload[115 * 1024 * 1024] = {1};
+          int main(int argc, char **argv) { return payload[(unsigned)argc]; }
+          EOF
+          clang -O0 "$smoke/fixture.c" -o "$smoke/fixture"
+          test "$(stat -f %z "$smoke/fixture")" -ge 120586240
+          packaging/macos/bundle.sh "$smoke/fixture" 0.0.0-smoke "$(uname -m)" "$smoke/dist"
+          test -s "$smoke/dist/Theta-0.0.0-smoke-macos-$(uname -m).dmg"
+          test -s "$smoke/dist/Theta-0.0.0-smoke-macos-$(uname -m).zip"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
