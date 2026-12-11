@@ -7,7 +7,15 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 mkdir -p "$out"
 stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
+mounted=0
+cleanup() {
+  if (( mounted )); then
+    # A failed detach must never be followed by deletion through the mount.
+    hdiutil detach "$mount" || hdiutil detach -force "$mount" || return
+  fi
+  rm -rf "$stage"
+}
+trap cleanup EXIT
 mkdir -p "$stage/image"
 app="$stage/image/Theta.app"
 
@@ -46,7 +54,28 @@ codesign --verify --deep --strict "$app"
 
 ln -s /Applications "$stage/image/Applications"
 dmg="$out/Theta-$version-macos-$arch.dmg"
-hdiutil create -ov -volname Theta -srcfolder "$stage/image" -format UDZO "$dmg"
+# Give the installer filesystem explicit capacity. hdiutil's implicit -srcfolder
+# sizing can run out of space inside the mounted image despite a healthy host.
+app_kib=$(du -sk "$stage/image" | awk '{print $1}')
+bin_bytes=$(stat -f %z "$app/Contents/MacOS/theta")
+image_mib=$(( (app_kib + 1023) / 1024 + 128 ))
+min_mib=$(( (bin_bytes + 1048575) / 1048576 + 128 ))
+if (( image_mib < min_mib )); then image_mib=$min_mib; fi
+rw="$stage/Theta-rw.dmg"
+mount="$stage/mount"
+mkdir "$mount"
+echo "Creating a ${image_mib} MiB installer filesystem"
+hdiutil create -size "${image_mib}m" -fs HFS+ -volname Theta -format UDRW "$rw"
+hdiutil attach "$rw" -mountpoint "$mount" -nobrowse
+mounted=1
+df -h "$mount"
+ditto "$stage/image" "$mount"
+test -x "$mount/Theta.app/Contents/MacOS/theta"
+test "$(readlink "$mount/Applications")" = /Applications
+codesign --verify --deep --strict "$mount/Theta.app"
+hdiutil detach "$mount"
+mounted=0
+hdiutil convert "$rw" -format UDZO -ov -o "$dmg"
 if [ -n "${THETA_MACOS_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$THETA_MACOS_SIGN_IDENTITY" "$dmg"
 fi
