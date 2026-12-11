@@ -8950,6 +8950,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "keyring",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
@@ -8967,6 +8968,7 @@ dependencies = [
  "theta-sql",
  "theta-ui",
  "tokio",
+ "ureq",
  "url",
  "uuid",
 ]

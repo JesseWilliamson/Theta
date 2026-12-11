@@ -100,6 +100,7 @@ fn commands() -> Vec<Command> {
         cmd!("Decrease Editor Font Size", "Appearance", IconName::ZoomOut, ZoomOut),
         cmd!("Reset Editor Font Size", "Appearance", IconName::Search, ZoomReset),
         cmd!("Open Settings File", "App", IconName::Settings, OpenSettingsFile),
+        cmd!("Check for Updates…", "Help", IconName::RefreshCw, CheckForUpdates),
         cmd!("About Theta", "Help", IconName::Info, ShowAbout),
         cmd!("Open Website", "Help", IconName::Globe, OpenWebsite),
         cmd!("Open User Guide", "Help", IconName::BookOpen, OpenUserGuide),
