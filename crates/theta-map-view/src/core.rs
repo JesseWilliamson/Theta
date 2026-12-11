@@ -228,6 +228,7 @@ pub struct Built {
     layer_counts: Vec<usize>,
     pub(crate) source: Arc<Vec<MapFeature>>,
     stats: Vec<Vec<crate::layers::ColStat>>,
+    globe: Arc<crate::globe::GlobeData>,
 }
 
 /// Project `features` and index them.
@@ -242,7 +243,8 @@ pub fn build(layers: Vec<MapLayer>, features: Arc<Vec<MapFeature>>) -> Built {
         }
     }
     let stats = layers.iter().enumerate().map(|(i, l)| crate::layers::column_stats(l, i, &prepared, &features)).collect();
-    Built { prepared: Arc::new(prepared), index, layers, layer_counts, source: features, stats }
+    let globe = Arc::new(crate::globe::GlobeData::new(&prepared, &features));
+    Built { prepared: Arc::new(prepared), index, layers, layer_counts, source: features, stats, globe }
 }
 
 /// Everything the panel and its paint code share.
@@ -257,7 +259,8 @@ pub struct Core {
     pub layers: Vec<MapLayer>,
     /// Features per layer.
     pub layer_counts: Vec<usize>,
-    /// The camera.
+    pub(crate) globe: crate::globe_scene::Globe,
+    /// The flat camera.
     pub camera: Camera,
     /// Whether paint has reported a real viewport size yet.
     pub size_known: bool,
@@ -318,6 +321,7 @@ impl Core {
             layers: Vec::new(),
             layer_counts: Vec::new(),
             camera: Camera::fit(Mode::Geographic, None, [800.0, 400.0]),
+            globe: crate::globe_scene::Globe::default(),
             size_known: false,
             pending_fit: false,
             lod: LodCache::default(),
@@ -365,6 +369,11 @@ impl Core {
         let size = self.camera.size();
         self.camera = self.fit_camera(false, size);
         self.pending_fit = true;
+        self.globe.install(b.globe, self.prepared.mode == Mode::Geographic, &self.layers, &self.source);
+        let center = self.camera.transform().invert([size[0] * 0.5, size[1] * 0.5]);
+        if self.prepared.mode == Mode::Geographic {
+            self.globe.camera = crate::globe::GlobeCamera::at(crate::world::world_to_lon_lat(center), 1.0);
+        }
     }
 
     /// Drop all content.
@@ -406,7 +415,20 @@ impl Core {
     /// Fit everything, animated.
     pub fn fit_all(&mut self) {
         let target = self.fit_camera(true, self.camera.size());
-        self.fly_to(&target);
+        if self.globe.active {
+            let size = self.camera.size();
+            let c = target.unproject([size[0] * 0.5, size[1] * 0.5]);
+            // Match the flat fit around a local region, without endlessly zooming on
+            // a one-point data set or treating global data as a Mercator rectangle.
+            let lat_scale = c[1].to_radians().cos().abs().max(0.12);
+            let flat_radius = target.transform().scale[0].abs() / (std::f64::consts::TAU * lat_scale);
+            let base = f64::from(crate::globe::GlobeCamera::default().radius(size));
+            let zoom = (flat_radius / base).clamp(1.0, 32.0) as f32;
+            self.globe.camera = crate::globe::GlobeCamera::at(c, zoom);
+            self.pinned = None;
+        } else {
+            self.fly_to(&target);
+        }
     }
 
     /// Fly to a camera state (the viewport size of `target` is ignored).
@@ -421,6 +443,12 @@ impl Core {
     /// Zoom by `delta` levels around `anchor` (viewport px), smoothly. Repeated calls
     /// accumulate on the pending target so fast wheel spins feel continuous.
     pub fn zoom_by(&mut self, delta: f64, anchor: [f64; 2]) {
+        if self.globe.active {
+            self.globe.camera.zoom_by(delta, anchor, self.camera.size());
+            self.hover = None;
+            self.pinned = None;
+            return;
+        }
         let (lo, hi) = self.camera.level_limits();
         self.anim.fly = None;
         let base = self.anim.zoom.map_or(self.camera.level(), |(t, _)| t);
@@ -429,12 +457,34 @@ impl Core {
 
     /// Pan the viewport by a screen delta in the direction the *viewport* moves.
     pub fn nudge(&mut self, dx: f64, dy: f64) {
+        if self.globe.active {
+            self.pan_by(-dx, -dy);
+            return;
+        }
         self.anim.zoom = None;
         let t = self.camera.transform();
         let (cw, level) = self.anim.fly.unwrap_or((t.center, self.camera.level()));
         // Viewport moving right means world centre moving right.
         let w = [cw[0] + dx / t.scale[0], cw[1] + dy / t.scale[1]];
         self.anim.fly = Some((w, level));
+    }
+
+    pub fn pan_by(&mut self, dx: f64, dy: f64) {
+        if self.globe.active {
+            self.globe.camera.rotate(dx, dy, self.camera.size());
+            self.pinned = None;
+        } else {
+            self.camera.pan_by(dx, dy);
+        }
+    }
+
+    /// A pointer in the map's own coordinate space. Globe sky is not a coordinate.
+    pub fn pointer_coord(&self, p: [f64; 2]) -> Option<Coord> {
+        if self.globe.active {
+            self.globe.camera.pick_surface(p, self.camera.size())
+        } else {
+            Some(self.camera.unproject(p))
+        }
     }
 
     /// Advance animations; true while more frames are needed.
@@ -513,6 +563,9 @@ impl Core {
 
     /// The top-most feature under `p` (viewport px), if any.
     pub fn hit_at(&mut self, p: [f64; 2]) -> Option<usize> {
+        if self.globe.active {
+            return self.globe.hit_at(p);
+        }
         if let Some((_, c)) = self.cluster_under(p) {
             return (c.count == 1).then_some(c.feature as usize);
         }
@@ -603,7 +656,13 @@ impl Core {
             let ctr = bbox.min;
             target.center_on(ctr);
         }
-        self.fly_to(&target);
+        if self.globe.active {
+            let s = self.camera.size();
+            let coord = target.unproject([s[0] * 0.5, s[1] * 0.5]);
+            self.globe.camera = crate::globe::GlobeCamera::at(coord, self.globe.camera.zoom);
+        } else {
+            self.fly_to(&target);
+        }
     }
 
     /// Screen position of a coordinate in the data's own space as the measure tool stores it.

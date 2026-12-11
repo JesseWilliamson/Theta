@@ -1,0 +1,619 @@
+//! Native globe painter: offline land, horizon-clipped data and batched GPUI meshes.
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock},
+};
+
+use gpui_kit::{
+    BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, Pixels, Point, Rgba, Window, hsla, point, px,
+    quad, size,
+};
+
+use crate::core::Core;
+use crate::globe::{
+    AltitudeScale, Elevation, GlobeCamera, GlobeData, GlobeGeometry, Screen, V3, direction, horizon,
+    prism_faces, visible_segment,
+};
+use crate::globe_pick::{Hit, HitIndex};
+use crate::scene::{Colors, Meshes, SlotInfo};
+
+const POINT_LIMIT: usize = 6_000;
+const SEGMENT_LIMIT: usize = 28_000;
+const SHADE_COUNT: usize = 12;
+const MIN_CELL: f32 = 6.0;
+const SELECTED_POINT_LIMIT: usize = 512;
+const PICK_RADIUS: f32 = 7.0;
+
+#[derive(Default)]
+pub(crate) struct Globe {
+    pub(crate) active: bool,
+    pub(crate) camera: GlobeCamera,
+    pub(crate) data: Arc<GlobeData>,
+    pub(crate) elevation: Vec<Elevation>,
+    max: Vec<f64>,
+    saved_elevation: HashMap<String, SavedElevation>,
+    hits: HitIndex,
+    hit_key: Option<HitKey>,
+    backdrop: Option<Backdrop>,
+    pub(crate) thinned: bool,
+}
+
+enum SavedElevation {
+    Surface,
+    Altitude(String, AltitudeScale),
+    Bars(String),
+}
+impl SavedElevation {
+    fn resolve(&self, cols: &[String]) -> Option<Elevation> {
+        match self {
+            Self::Surface => Some(Elevation::Surface),
+            Self::Altitude(name, scale) => {
+                cols.iter().position(|c| c == name).map(|i| Elevation::Altitude(i, *scale))
+            }
+            Self::Bars(name) => cols.iter().position(|c| c == name).map(Elevation::Bars),
+        }
+    }
+}
+
+impl Globe {
+    pub(crate) fn install(
+        &mut self,
+        data: Arc<GlobeData>,
+        can_globe: bool,
+        layers: &[crate::MapLayer],
+        source: &[crate::MapFeature],
+    ) {
+        self.active &= can_globe;
+        self.data = data;
+        self.elevation = vec![Elevation::Surface; layers.len()];
+        self.max = vec![0.0; layers.len()];
+        self.hit_key = None;
+        self.thinned = self.data.omitted > 0;
+        for (i, layer) in layers.iter().enumerate() {
+            if let Some(mode) =
+                self.saved_elevation.get(&layer.name).and_then(|choice| choice.resolve(&layer.columns))
+            {
+                self.apply_elevation(i, mode, source);
+                continue;
+            }
+            let j =
+                layer.columns.iter().position(|s| s.eq_ignore_ascii_case("geometry altitude (m)")).or_else(
+                    || {
+                        layer.columns.iter().position(|s| {
+                            ["altitude_m", "elevation_m"].iter().any(|n| s.eq_ignore_ascii_case(n))
+                        })
+                    },
+                );
+            if let Some(j) = j
+                && source
+                    .iter()
+                    .filter(|f| f.layer == i)
+                    .any(|f| f.values.get(j).and_then(|v| v.num()).is_some())
+            {
+                self.apply_elevation(i, Elevation::Altitude(j, AltitudeScale::Overview), source);
+            }
+        }
+    }
+
+    pub(crate) fn set_elevation(
+        &mut self,
+        id: usize,
+        layer: &crate::MapLayer,
+        mode: Elevation,
+        source: &[crate::MapFeature],
+    ) {
+        let choice = match mode {
+            Elevation::Surface => SavedElevation::Surface,
+            Elevation::Altitude(col, scale) => {
+                let Some(name) = layer.columns.get(col) else {
+                    return;
+                };
+                SavedElevation::Altitude(name.clone(), scale)
+            }
+            Elevation::Bars(col) => {
+                let Some(name) = layer.columns.get(col) else {
+                    return;
+                };
+                SavedElevation::Bars(name.clone())
+            }
+        };
+        // Like flat styles, store assignments by name, not a result column index.
+        self.saved_elevation.insert(layer.name.clone(), choice);
+        self.apply_elevation(id, mode, source);
+    }
+
+    fn apply_elevation(&mut self, layer: usize, mode: Elevation, source: &[crate::MapFeature]) {
+        let Some(slot) = self.elevation.get_mut(layer) else {
+            return;
+        };
+        self.max[layer] = match mode {
+            Elevation::Bars(i) => source
+                .iter()
+                .filter(|f| f.layer == layer)
+                .filter_map(|f| f.values.get(i).and_then(|v| v.num()))
+                .fold(0.0, f64::max),
+            _ => 0.0,
+        };
+        *slot = mode;
+        self.hit_key = None;
+    }
+
+    pub(crate) fn hit_at(&self, p: [f64; 2]) -> Option<usize> {
+        if self.hit_key.as_ref().is_some_and(|key| key.view.camera == self.camera) {
+            self.hits.pick(p.map(|n| n as f32))
+        } else {
+            None
+        }
+    }
+}
+
+struct HitKey {
+    view: View,
+    selected: Option<usize>,
+    visible: Vec<bool>,
+    styles: Vec<u64>,
+}
+
+impl HitKey {
+    fn current(&self, core: &Core, view: View) -> bool {
+        self.view == view
+            && self.selected == core.selected_row
+            && self.styles == core.ls.style_version
+            && self.visible.iter().copied().eq(core.layers.iter().map(|layer| layer.visible))
+    }
+}
+
+struct Land {
+    verts: Vec<V3>,
+    triangles: Vec<[usize; 3]>,
+}
+
+static LAND: LazyLock<Land> = LazyLock::new(|| {
+    let bytes = include_bytes!("../assets/land-110m.bin");
+    let n = u32::from_le_bytes(bytes[..4].try_into().expect("mesh header")) as usize;
+    let start = 4 + 4 * n;
+    let verts = bytes[4..start]
+        .chunks_exact(4)
+        .map(|b| {
+            direction([
+                f64::from(i16::from_le_bytes([b[0], b[1]])) / 100.0,
+                f64::from(i16::from_le_bytes([b[2], b[3]])) / 100.0,
+            ])
+        })
+        .collect();
+    let triangles = bytes[start..]
+        .chunks_exact(6)
+        .map(|b| std::array::from_fn(|i| usize::from(u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]))))
+        .collect();
+    Land { verts, triangles }
+});
+
+static GRID: LazyLock<Vec<Vec<V3>>> = LazyLock::new(|| {
+    let parallels = (-60..=60)
+        .step_by(30)
+        .map(|y| (-180..=180).step_by(4).map(|x| direction([f64::from(x), f64::from(y)])).collect());
+    let meridians = (-180..180)
+        .step_by(30)
+        .map(|x| (-90..=90).step_by(3).map(|y| direction([f64::from(x), f64::from(y)])).collect());
+    parallels.chain(meridians).collect()
+});
+
+#[derive(Copy, Clone, PartialEq)]
+struct View {
+    camera: GlobeCamera,
+    size: Screen,
+    origin: Point<Pixels>,
+    radius: f32,
+}
+
+impl View {
+    fn center(self) -> Screen {
+        self.size.map(|n| n * 0.5)
+    }
+
+    fn xy(self, v: V3, raised: f32) -> Screen {
+        let c = self.center();
+        [c[0] + v[0] * self.radius * raised, c[1] + v[1] * self.radius * raised]
+    }
+
+    fn pt(self, p: Screen) -> Point<Pixels> {
+        point(self.origin.x + px(p[0]), self.origin.y + px(p[1]))
+    }
+
+    fn code(self, p: Screen) -> u8 {
+        outcode_bounds(p, [-12.0; 2], self.size.map(|n| n + 12.0))
+    }
+
+    fn ring(self, at: Screen, r: f32, fill: Hsla, stroke: Hsla, sw: f32, window: &mut Window) {
+        let p = self.pt([at[0] - r, at[1] - r]);
+        let b = Bounds { origin: p, size: size(px(r * 2.0), px(r * 2.0)) };
+        window.paint_quad(quad(b, Corners::all(px(r)), fill, px(sw), stroke, BorderStyle::default()));
+    }
+}
+
+fn outcode_bounds(p: Screen, lo: Screen, hi: Screen) -> u8 {
+    u8::from(p[0] < lo[0])
+        | (u8::from(p[0] > hi[0]) << 1)
+        | (u8::from(p[1] < lo[1]) << 2)
+        | (u8::from(p[1] > hi[1]) << 3)
+}
+
+struct Backdrop {
+    view: View,
+    land: [Option<Path<Pixels>>; SHADE_COUNT],
+    grid: Option<Path<Pixels>>,
+}
+
+fn triangle(path: &mut Option<Path<Pixels>>, [a, b, c]: [Point<Pixels>; 3]) {
+    let st = point(0.0, 1.0);
+    path.get_or_insert_with(|| Path::new(a)).push_triangle((a, b, c), (st, st, st));
+}
+
+fn strip(a: Screen, b: Screen, width: f32) -> Option<[Screen; 4]> {
+    let v = [b[0] - a[0], b[1] - a[1]];
+    let span = v[0].hypot(v[1]);
+    if span <= 0.06 {
+        return None;
+    }
+    let d = [-v[1] * width * 0.5 / span, v[0] * width * 0.5 / span];
+    Some([
+        [a[0] + d[0], a[1] + d[1]],
+        [b[0] + d[0], b[1] + d[1]],
+        [b[0] - d[0], b[1] - d[1]],
+        [a[0] - d[0], a[1] - d[1]],
+    ])
+}
+
+impl Backdrop {
+    fn new(view: View) -> Self {
+        let land_proj: Vec<_> = LAND.verts.iter().map(|&v| view.camera.project(v)).collect();
+        let mut land = std::array::from_fn(|_| None);
+        for &indices in &LAND.triangles {
+            let v = indices.map(|i| land_proj[i]);
+            if v.iter().all(|p| p[2] < 0.0) {
+                continue;
+            }
+            // One clipping plane against a triangle yields at most four vertices.
+            let mut clipped = [[0.0; 3]; 4];
+            let mut n = 0;
+            for i in 0..3 {
+                let (a, b) = (v[i], v[(i + 1) % 3]);
+                if a[2] >= 0.0 {
+                    clipped[n] = a;
+                    n += 1;
+                }
+                if (a[2] >= 0.0) != (b[2] >= 0.0) {
+                    clipped[n] = horizon(a, b);
+                    n += 1;
+                }
+            }
+            let screen = clipped.map(|p| view.xy(p, 1.0));
+            if n < 3 || screen[..n].iter().fold(u8::MAX, |c, &p| c & view.code(p)) != 0 {
+                continue;
+            }
+            let visible = &clipped[..n];
+            let light =
+                visible.iter().map(|v| -0.38 * v[0] - 0.42 * v[1] + 0.82 * v[2]).sum::<f32>() / n as f32;
+            let shade = (((light + 0.72) / 1.72).clamp(0.0, 1.0) * (SHADE_COUNT - 1) as f32).round() as usize;
+            for i in 1..n - 1 {
+                triangle(&mut land[shade], [screen[0], screen[i], screen[i + 1]].map(|p| view.pt(p)));
+            }
+        }
+        let mut grid = None;
+        for line in GRID.iter() {
+            for seg in line.windows(2) {
+                let Some((a, b)) = visible_segment(view.camera.project(seg[0]), view.camera.project(seg[1]))
+                else {
+                    continue;
+                };
+                let (a, b) = (view.xy(a, 1.0), view.xy(b, 1.0));
+                if view.code(a) & view.code(b) != 0 {
+                    continue;
+                }
+                if let Some(quad) = strip(a, b, 0.75) {
+                    let [a, b, c, d] = quad.map(|p| view.pt(p));
+                    triangle(&mut grid, [a, b, c]);
+                    triangle(&mut grid, [a, c, d]);
+                }
+            }
+        }
+        Self { view, land, grid }
+    }
+
+    fn paint(&self, colors: &Colors, window: &mut Window) {
+        let v = self.view;
+        let mid = v.center();
+        let r = v.radius;
+        let rgb = |r, g, b| Hsla::from(Rgba { r, g, b, a: 1.0 });
+        let (ocean_deep, ocean_light, land_dark, land_light, edge) = if colors.dark {
+            (
+                rgb(0.045, 0.10, 0.16),
+                rgb(0.11, 0.25, 0.34),
+                rgb(0.15, 0.24, 0.30),
+                rgb(0.31, 0.46, 0.45),
+                rgb(0.36, 0.63, 0.76),
+            )
+        } else {
+            (
+                rgb(0.59, 0.71, 0.78),
+                rgb(0.87, 0.93, 0.96),
+                rgb(0.38, 0.54, 0.52),
+                rgb(0.65, 0.77, 0.67),
+                rgb(0.30, 0.48, 0.64),
+            )
+        };
+        let transparent = colors.bg.opacity(0.0);
+        v.ring(mid, r + 9.0, transparent, edge.opacity(0.06), 4.0, window);
+        v.ring(mid, r + 5.0, transparent, edge.opacity(0.11), 2.5, window);
+        v.ring(mid, r + 1.5, ocean_deep, edge.opacity(0.50), 1.5, window);
+        // Inscribed shells give the sphere volume with a handful of GPU quads. Each
+        // shell is offset less than its inset, never bleeding over the limb.
+        for i in 1..=14 {
+            let u = i as f32 / 15.0;
+            let radius = r * (1.0 - u * 0.54);
+            let c = [mid[0] - r * u * 0.25, mid[1] - r * u * 0.26];
+            v.ring(c, radius, ocean_deep.blend(ocean_light.opacity(u * 0.94)), transparent, 0.0, window);
+        }
+        for (i, path) in self.land.iter().enumerate() {
+            if let Some(path) = path {
+                let shade = (i as f32 / (SHADE_COUNT - 1) as f32).powf(0.85);
+                let color = land_dark.blend(land_light.opacity(shade));
+                window.paint_path(path.clone(), color);
+            }
+        }
+        if let Some(grid) = &self.grid {
+            window.paint_path(grid.clone(), edge.opacity(if colors.dark { 0.17 } else { 0.21 }));
+        }
+    }
+}
+
+fn draw_diamond(
+    meshes: &mut Meshes,
+    view: View,
+    s: usize,
+    p: Screen,
+    r: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let corners =
+        [[p[0], p[1] - r], [p[0] + r, p[1]], [p[0], p[1] + r], [p[0] - r, p[1]]].map(|p| view.pt(p));
+    let mesh = meshes.slot(s);
+    mesh.triangle(corners[0], corners[1], corners[2], color, window);
+    mesh.triangle(corners[0], corners[2], corners[3], color, window);
+}
+
+fn paint_data(core: &mut Core, view: View, colors: &Colors, window: &mut Window) {
+    let slots = SlotInfo::new(core);
+    // Paint all structural strokes first; their hit targets likewise sit under marks.
+    let mut lines = Meshes::new(core.ls.n_slots);
+    let mut stems = Meshes::new(core.ls.n_slots);
+    let mut bright_sides = Meshes::new(core.ls.n_slots);
+    let mut dots = Meshes::new(core.ls.n_slots);
+    let mut highlighted = Vec::new();
+    let mut points = 0usize;
+    let mut selected_points = 0usize;
+    let mut segments = 0usize;
+    let rebuild_hit = core.globe.hit_key.as_ref().is_none_or(|key| !key.current(core, view));
+    let mut hit = std::mem::take(&mut core.globe.hits);
+    if rebuild_hit {
+        hit.reset(view.size);
+    }
+    // Allocate the budget across the viewport rather than always taking the first
+    // packed prefix of a geography-sorted query. Zoom naturally reveals finer detail.
+    let cell_width = ((view.size[0] * view.size[1]) / (POINT_LIMIT as f32 * 0.94)).sqrt().max(MIN_CELL);
+    let (nx, ny) = ((view.size[0] / cell_width).ceil() as usize, (view.size[1] / cell_width).ceil() as usize);
+    let dense = core.prepared.features.len() > POINT_LIMIT;
+    let cell_cap = nx.saturating_mul(ny).min(4_000_000);
+    let mut cells = if dense { vec![false; cell_cap] } else { Vec::new() };
+    let mut thinned = core.globe.data.omitted > 0;
+    // Draw normal rows, then emphasize selected rows separately; a selected row is
+    // never hidden merely because its screen cell or the scene budget is already full.
+    for (id, g) in core.globe.data.geometry.iter().enumerate() {
+        let f = &core.prepared.features[id];
+        if !core.layer_visible(f) {
+            continue;
+        }
+        let selected = core.selected_row == Some(f.row);
+        let active = selected || core.hover == Some(id);
+        // Most rows in a scatterplot are points. Cull the far hemisphere before
+        // touching row values, layer styles, colours or hit structures.
+        let projected_point = if let GlobeGeometry::Point(v) = g {
+            let v = view.camera.project(*v);
+            if v[2] < 0.0 || view.code(view.xy(v, 0.88)) & view.code(view.xy(v, 1.32)) != 0 {
+                continue;
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let slot = core.slot(id);
+        let fill = slots.color(slot).opacity(slots.opacity_slot(core, slot));
+        let stem = fill.blend(colors.bg.opacity(0.32));
+        let mode = core.globe.elevation.get(f.layer).unwrap_or(&Elevation::Surface);
+        let raised = mode.radius(
+            mode.column().and_then(|i| core.source[f.src].values.get(i)).and_then(|v| v.num()),
+            core.globe.max.get(f.layer).copied().unwrap_or_default(),
+        );
+        let mut add_point = |v: V3| {
+            if v[2] < 0.0 {
+                return;
+            }
+            let base = view.xy(v, 1.0);
+            let cap = view.xy(v, raised);
+            if view.code(base) & view.code(cap) != 0 {
+                return;
+            }
+            if selected {
+                if selected_points >= SELECTED_POINT_LIMIT {
+                    thinned = true;
+                    return;
+                }
+                selected_points += 1;
+            } else {
+                let cell = if dense && view.code(cap) == 0 {
+                    let ix = (cap[0] / cell_width).floor() as usize;
+                    let iy = (cap[1] / cell_width).floor() as usize;
+                    (ix < nx && iy < ny).then(|| iy * nx + ix)
+                } else {
+                    None
+                };
+                if points >= POINT_LIMIT || cell.and_then(|i| cells.get(i)).copied().unwrap_or(false) {
+                    thinned = true;
+                    return;
+                }
+                if let Some(used) = cell.and_then(|i| cells.get_mut(i)) {
+                    *used = true;
+                }
+            }
+            let r = core.ls.radius_of.get(id).copied().unwrap_or(4.0).clamp(2.5, 15.0);
+            if matches!(mode, Elevation::Bars(_)) && raised > 1.0 {
+                let faces = prism_faces(v, raised, (r * 0.70).max(2.0) / view.radius);
+                for (side, face) in faces.into_iter().enumerate() {
+                    let Some(corners) = face else { continue };
+                    let (mesh, color) = if side == 4 {
+                        (dots.slot(slot), fill)
+                    } else if side % 2 == 0 {
+                        (bright_sides.slot(slot), fill.blend(colors.fg.opacity(0.12)))
+                    } else {
+                        (stems.slot(slot), stem)
+                    };
+                    let [a, b, c, d] = corners.map(|p| view.pt(view.xy(p, 1.0)));
+                    mesh.triangle(a, b, c, color, window);
+                    mesh.triangle(a, c, d, color, window);
+                }
+            } else {
+                if let Some(q) = strip(base, cap, 2.0) {
+                    let [a, b, c, d] = q.map(|p| view.pt(p));
+                    let m = stems.slot(slot);
+                    m.triangle(a, b, c, stem, window);
+                    m.triangle(a, c, d, stem, window);
+                }
+                draw_diamond(&mut dots, view, slot, cap, r, fill, window);
+            }
+            if active && highlighted.len() < 500 {
+                highlighted.push((cap, r));
+            }
+            if rebuild_hit {
+                hit.add(
+                    Hit {
+                        a: base,
+                        b: cap,
+                        feature: id,
+                        reach: r.max(PICK_RADIUS),
+                        depth: v[2] * raised,
+                        marker: true,
+                    },
+                    view.size,
+                );
+            }
+            points += 1;
+        };
+        match g {
+            GlobeGeometry::Empty => {}
+            GlobeGeometry::Point(_) => {
+                if let Some(v) = projected_point {
+                    add_point(v);
+                }
+            }
+            GlobeGeometry::Parts(parts) => {
+                parts.points.iter().map(|v| view.camera.project(*v)).for_each(&mut add_point);
+                let width = core.style(f.layer).stroke_width.clamp(1.0, 10.0);
+                for polyline in &parts.lines {
+                    if segments >= SEGMENT_LIMIT {
+                        thinned = true;
+                        break;
+                    }
+                    let mut prev = view.camera.project(polyline[0]);
+                    for &v in &polyline[1..] {
+                        let next = view.camera.project(v);
+                        let clipped = visible_segment(prev, next);
+                        prev = next;
+                        let Some((a, b)) = clipped else {
+                            continue;
+                        };
+                        let depth = (a[2] + b[2]) * 0.5 * raised;
+                        let (a, b) = (view.xy(a, raised), view.xy(b, raised));
+                        if view.code(a) & view.code(b) != 0 {
+                            continue;
+                        }
+                        if let Some(q) = strip(a, b, if active { width + 1.5 } else { width }) {
+                            let [pa, pb, pc, pd] = q.map(|p| view.pt(p));
+                            let m = lines.slot(slot);
+                            m.triangle(pa, pb, pc, fill, window);
+                            m.triangle(pa, pc, pd, fill, window);
+                            if rebuild_hit {
+                                hit.add(
+                                    Hit {
+                                        a,
+                                        b,
+                                        feature: id,
+                                        reach: width.max(PICK_RADIUS),
+                                        depth,
+                                        marker: false,
+                                    },
+                                    view.size,
+                                );
+                            }
+                            segments += 1;
+                            if segments >= SEGMENT_LIMIT {
+                                thinned = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let fill = |i| slots.color(i).opacity(slots.opacity_slot(core, i));
+    lines.flush(fill, window);
+    stems.flush(|i| fill(i).blend(colors.bg.opacity(0.32)), window);
+    bright_sides.flush(|i| fill(i).blend(colors.fg.opacity(0.12)), window);
+    dots.flush(fill, window);
+    for (p, r) in highlighted {
+        view.ring(p, r + 3.5, colors.bg.opacity(0.0), colors.accent, 1.5, window);
+    }
+    core.globe.hits = hit;
+    if rebuild_hit {
+        core.globe.hit_key = Some(HitKey {
+            view,
+            selected: core.selected_row,
+            visible: core.layers.iter().map(|layer| layer.visible).collect(),
+            styles: core.ls.style_version.clone(),
+        });
+    }
+    core.globe.thinned = thinned;
+}
+
+pub(crate) fn paint_globe(core: &mut Core, bounds: Bounds<Pixels>, colors: &Colors, window: &mut Window) {
+    let sz = [f64::from(bounds.size.width), f64::from(bounds.size.height)];
+    let view = View {
+        camera: core.globe.camera,
+        size: sz.map(|p| p as f32),
+        origin: bounds.origin,
+        radius: core.globe.camera.radius(sz),
+    };
+    core.grid_shown = false;
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        if core.globe.backdrop.as_ref().is_none_or(|b| b.view != view) {
+            core.globe.backdrop = Some(Backdrop::new(view));
+        }
+        if let Some(backdrop) = &core.globe.backdrop {
+            backdrop.paint(colors, window);
+        }
+        paint_data(core, view, colors, window);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn baked_land_mesh_is_bounded_and_uses_valid_indices() {
+        assert!((7000..10000).contains(&LAND.verts.len()));
+        assert!(LAND.triangles.iter().flatten().all(|i| *i < LAND.verts.len()));
+        assert!(LAND.verts.iter().all(|v| (crate::globe::dot(*v, *v) - 1.0).abs() < 1e-5));
+    }
+}

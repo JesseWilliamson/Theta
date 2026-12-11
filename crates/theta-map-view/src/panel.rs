@@ -421,8 +421,41 @@ impl MapPanel {
         cx.notify();
     }
 
+    fn toggle_globe(&mut self, cx: &mut Context<Self>) {
+        let mut core = self.core.borrow_mut();
+        if core.is_empty() || core.prepared.mode != Mode::Geographic {
+            return;
+        }
+        core.globe.active = !core.globe.active;
+        core.anim.cancel();
+        core.measuring = false;
+        core.measure = crate::measure_tool::Measurement::new(core.metric());
+        core.grid_shown = false;
+        core.hover = None;
+        core.pinned = None;
+        core.pointer = None;
+        core.drag = None;
+        drop(core);
+        self.menu = None;
+        cx.notify();
+    }
+
+    fn set_globe_elevation(&mut self, layer: usize, mode: crate::globe::Elevation, cx: &mut Context<Self>) {
+        let mut core = self.core.borrow_mut();
+        let source = core.source.clone();
+        let Some(layer_spec) = core.layers.get(layer).cloned() else { return };
+        core.globe.set_elevation(layer, &layer_spec, mode, &source);
+        core.hover = None;
+        core.pinned = None;
+        drop(core);
+        cx.notify();
+    }
+
     fn toggle_measure(&mut self, cx: &mut Context<Self>) {
         let mut core = self.core.borrow_mut();
+        if core.globe.active {
+            return;
+        }
         core.measuring = !core.measuring;
         let metric = core.metric();
         core.measure = crate::measure_tool::Measurement::new(metric);
@@ -487,6 +520,10 @@ impl MapPanel {
             "j" if modal => self.pan_key(0.0, KEY_PAN_PX),
             "0" => {
                 self.core.borrow_mut().fit_all();
+                true
+            }
+            "g" => {
+                self.toggle_globe(cx);
                 true
             }
             "m" => {
@@ -555,9 +592,9 @@ impl MapPanel {
             }
             MouseButton::Right => {
                 let feature = if core.measuring { None } else { core.hit_at(p) };
-                let coord = core.camera.unproject(p);
+                let coord = core.pointer_coord(p);
                 drop(core);
-                self.menu = Some(ContextMenu { at: p, coord, feature });
+                self.menu = coord.map(|coord| ContextMenu { at: p, coord, feature });
             }
             _ => {}
         }
@@ -573,7 +610,7 @@ impl MapPanel {
                 d.last = p;
                 d.travel += dx.hypot(dy);
                 if d.travel > CLICK_SLOP {
-                    core.camera.pan_by(dx, dy);
+                    core.pan_by(dx, dy);
                     core.hover = None;
                 }
                 core.pointer = Some(p);
@@ -614,7 +651,8 @@ impl MapPanel {
             cx.notify();
             return;
         }
-        if let Some((_, c)) = core.cluster_under(p)
+        if !core.globe.active
+            && let Some((_, c)) = core.cluster_under(p)
             && c.count > 1
         {
             core.zoom_to_cluster(&c);
@@ -795,10 +833,11 @@ impl MapPanel {
         let core = self.core.borrow();
         let has_data = !core.is_empty();
         let geographic = core.prepared.mode == Mode::Geographic;
+        let globe = core.globe.active;
         let (basemap, dim, measuring) = (core.basemap, core.dim, core.measuring);
         let basemap_name = core.basemap_info.name.clone();
         let dark_basemap = core.basemap_info.dark || core.basemap_info.provider().is_some();
-        let n_visible = core.prepared.features.iter().filter(|f| core.layer_visible(f)).count();
+        let n_visible = core.layer_counts.iter().enumerate().filter(|(i, _)| core.layers[*i].visible).map(|(_, n)| n).sum::<usize>();
         drop(core);
         let sep = || div().w(px(1.)).h(px(14.)).mx_1().bg(t.border);
         h_flex()
@@ -830,6 +869,16 @@ impl MapPanel {
                     }),
             )
             .child(
+                Button::new("map-projection")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if globe { IconName::Map } else { IconName::Globe }))
+                    .label(if globe { "Flat map" } else { "Globe" })
+                    .tooltip(if !geographic { "A known geographic CRS is needed for the globe" } else { "Switch flat map / globe (G)" })
+                    .disabled(!has_data || !geographic)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_globe(cx))),
+            )
+            .child(
                 tool_button("map-fit", IconName::Maximize, "Fit to data (0)")
                     .disabled(!has_data)
                     .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
@@ -845,8 +894,8 @@ impl MapPanel {
             .child(sep())
             .child(
                 tool_button("map-basemap", IconName::Map, format!("Basemap: {basemap_name}"))
-                    .disabled(!geographic)
-                    .selected(basemap && geographic)
+                    .disabled(!geographic || globe)
+                    .selected(basemap && geographic && !globe)
                     .dropdown_menu(move |mut menu, _, cx| {
                         let current = crate::basemap::selected(Settings::get(cx)).id;
                         for b in crate::basemap::all(Settings::get(cx)) {
@@ -880,8 +929,8 @@ impl MapPanel {
             )
             .child(sep())
             .child(
-                tool_button("map-measure", IconName::Ruler, "Measure distance and area (m)")
-                    .disabled(!has_data)
+                tool_button("map-measure", IconName::Ruler, if globe { "Measure in the flat map" } else { "Measure distance and area (m)" })
+                    .disabled(!has_data || globe)
                     .selected(measuring)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_measure(cx))),
             )
@@ -917,6 +966,92 @@ impl MapPanel {
                         }))
                     })
             })
+    }
+
+    fn globe_controls(&self, core: &Core, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        use crate::globe::{AltitudeScale, Elevation};
+        let layers: Vec<_> = core.layers.iter().enumerate().filter_map(|(i, layer)| {
+            if !layer.visible {
+                return None;
+            }
+            let stats = core.ls.stats.get(i)?;
+            let cols = stats.iter().enumerate().filter(|(_, c)| c.numeric)
+                .map(|(j, col)| (j, col.name.clone())).collect::<Vec<_>>();
+            if cols.is_empty() { return None; }
+            Some((i, layer.name.clone(), core.globe.elevation.get(i).cloned().unwrap_or_default(), cols))
+        }).collect();
+        let has_numeric = !layers.is_empty();
+        let entity = cx.entity().downgrade();
+        let any_altitude = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Altitude(_, _)));
+        let any_bars = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Bars(_)));
+        let exaggerated = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Altitude(_, AltitudeScale::Overview)));
+        let active: Vec<_> = layers.iter().filter_map(|(_, _, mode, cols)|
+            mode.column().and_then(|i| cols.iter().find(|(j, _)| *j == i).map(|(_, name)| name))
+        ).collect();
+        let explain = match (any_altitude, any_bars, exaggerated) {
+            (true, true, true) => "Altitude up to ×100 · relative bars",
+            (true, true, false) => "Altitude in metres · relative bars",
+            (true, false, true) => "Altitude in metres · ×100 overview",
+            (true, false, false) => "Altitude in metres · actual scale",
+            (false, true, _) => "Bar heights relative to each layer",
+            _ => "Drag to rotate · scroll to zoom",
+        };
+        v_flex()
+            .absolute().top(px(8.)).right(px(8.)).gap_1().items_end()
+            .child(
+                h_flex().gap_1().rounded(px(6.)).border_1().border_color(t.border).bg(t.popover.opacity(0.96)).px_1().py(px(2.))
+                    .occlude()
+                    .child(Button::new("globe-overview").ghost().xsmall().label("Overview").tooltip("Zoom back out without changing direction").on_click(cx.listener(|this, _, _, cx| {
+                        let mut c = this.core.borrow_mut();
+                        c.globe.camera = crate::globe::GlobeCamera::at(c.globe.camera.center(), 1.0);
+                        c.hover = None;
+                        c.pinned = None;
+                        drop(c);
+                        cx.notify();
+                    })))
+                    .child(Button::new("globe-height").ghost().xsmall().label("3D height")
+                        .tooltip(if has_numeric { "Use an altitude or another numeric result column for height" } else { "Add a numeric column to your query to use 3D height" })
+                        .disabled(!has_numeric)
+                        .dropdown_menu(move |mut menu, window, cx| {
+                            for (i, layer, current, columns) in layers.iter().cloned() {
+                                let e = entity.clone();
+                                menu = menu.submenu(layer, window, cx, move |m, w, cx| {
+                                    let flat = e.clone();
+                                    let m = m.item(PopupMenuItem::new("On the surface").checked(current == Elevation::Surface)
+                                        .on_click(move |_, _, cx| { flat.update(cx, |this, cx| this.set_globe_elevation(i, Elevation::Surface, cx)).ok(); }));
+                                    let mut m = m;
+                                    for (label, scale) in [("Altitude (metres, ×100)", AltitudeScale::Overview), ("Altitude (metres, actual scale)", AltitudeScale::Actual)] {
+                                        let altitude = e.clone();
+                                        let alt_cols = columns.clone();
+                                        let alt_check = current.clone();
+                                        m = m.submenu(label, w, cx, move |mut m, _, _| {
+                                            for (j, col) in alt_cols.iter().cloned() {
+                                                let a = altitude.clone();
+                                                m = m.item(PopupMenuItem::new(col).checked(alt_check == Elevation::Altitude(j, scale))
+                                                    .on_click(move |_, _, cx| { a.update(cx, |this, cx| this.set_globe_elevation(i, Elevation::Altitude(j, scale), cx)).ok(); }));
+                                            }
+                                            m
+                                        });
+                                    }
+                                    let bars = e.clone();
+                                    let bar_cols = columns.clone();
+                                    let bar_check = current.clone();
+                                    m.submenu("Relative bars", w, cx, move |mut m, _, _| {
+                                        for (j, col) in bar_cols.iter().cloned() {
+                                            let b = bars.clone();
+                                            m = m.item(PopupMenuItem::new(col).checked(bar_check == Elevation::Bars(j))
+                                                .on_click(move |_, _, cx| { b.update(cx, |this, cx| this.set_globe_elevation(i, Elevation::Bars(j), cx)).ok(); }));
+                                        }
+                                        m
+                                    })
+                                });
+                            }
+                            menu
+                        })),
+            )
+            .child(chip(t).child(explain))
+            .when(active.len() == 1, |d| d.child(chip(t).max_w(px(230.)).truncate().child(active[0].clone())))
+            .into_any_element()
     }
 
     fn feature_card(&self, core: &Core, id: usize, t: &Theme, pinned: bool) -> AnyElement {
@@ -958,6 +1093,7 @@ impl MapPanel {
                     }),
             )
             .child(muted_text(t, describe(&src.feature)))
+            .when_some(globe_height_inspection(core, id), |d, text| d.child(muted_text(t, text)))
             .when(!rows.is_empty(), |d| {
                 d.child(div().h(px(1.)).my_0p5().bg(t.border)).children(rows.into_iter().map(|(k, v)| {
                     h_flex()
@@ -990,13 +1126,13 @@ impl MapPanel {
         }
         if let Some(n) = self.preparing {
             chips = chips.child(chip(t).child(format!("Preparing {n} feature{}\u{2026}", if n == 1 { "" } else { "s" })));
-        } else if core.ls.tiles_missing > 0 || core.agg_pending() {
+        } else if !core.globe.active && (core.ls.tiles_missing > 0 || core.agg_pending()) {
             chips = chips.child(chip(t).child("Updating layers\u{2026}"));
         }
-        if core.prepared.mode == Mode::Geographic && let Some(hint) = core.basemap_info.configuration_hint() {
+        if !core.globe.active && core.prepared.mode == Mode::Geographic && let Some(hint) = core.basemap_info.configuration_hint() {
             chips = chips.child(chip(t).child(hint));
         }
-        if core.prepared.mode == Mode::Geographic && core.basemap && core.tiles.offline() {
+        if !core.globe.active && core.prepared.mode == Mode::Geographic && core.basemap && core.tiles.offline() {
             chips = chips.child(
                 chip(t)
                     .child(Icon::new(IconName::WifiOff).size(px(12.)).text_color(t.muted_fg))
@@ -1044,11 +1180,11 @@ impl MapPanel {
                     }),
             );
         }
-        for (layer, zoom) in core.ls.labels_waiting.iter().filter(|(l, _)| core.layers.get(*l).is_some_and(|x| x.visible) && core.kind(*l) == crate::LayerKind::Labels) {
+        for (layer, zoom) in core.ls.labels_waiting.iter().filter(|(l, _)| !core.globe.active && core.layers.get(*l).is_some_and(|x| x.visible) && core.kind(*l) == crate::LayerKind::Labels) {
             let name = core.layers.get(*layer).map_or("", |l| l.name.as_str());
             chips = chips.child(chip(t).child(format!("Zoom in to level {zoom:.0} to see the labels of {name}")));
         }
-        let mut thinned: Vec<_> = core.ls.thinned.iter().filter(|(l, (s, w))| *s < *w && core.layers.get(**l).is_some_and(|l| l.visible)).collect();
+        let mut thinned: Vec<_> = core.ls.thinned.iter().filter(|(l, (s, w))| !core.globe.active && *s < *w && core.layers.get(**l).is_some_and(|l| l.visible)).collect();
         thinned.sort_by_key(|(l, _)| **l);
         for (layer, (shown, wanted)) in thinned {
             let name = core.layers.get(*layer).map_or("", |l| l.name.as_str());
@@ -1062,6 +1198,12 @@ impl MapPanel {
             chips = chips.child(
                 chip(t).child("Click to add points \u{00b7} double-click to close \u{00b7} Esc to exit"),
             );
+        }
+        if core.globe.active {
+            if core.globe.thinned {
+                chips = chips.child(chip(t).child("Some marks simplified for this view"));
+            }
+            out.push(self.globe_controls(&core, t, cx));
         }
         out.push(chips.into_any_element());
 
@@ -1097,15 +1239,19 @@ impl MapPanel {
         // Attribution (always shown with a basemap) in the bottom-right corner, and a quiet
         // scale bar just above it: no box, a 1px rule with end ticks and a haloed label, so
         // it reads over light and dark tiles without drawing the eye.
-        let paid = if core.prepared.mode == Mode::Geographic && core.basemap {
+        let paid = if !core.globe.active && core.prepared.mode == Mode::Geographic && core.basemap {
             self.provider_attribution(&core, size)
         } else {
             None
         };
-        let attribution = (core.prepared.mode == Mode::Geographic && core.basemap && core.basemap_info.provider().is_none())
-            .then(|| crate::basemap::attribution_text(&core.basemap_info))
-            .filter(|s| !s.is_empty());
-        if let Some(mpp) = core.camera.meters_per_pixel() {
+        let attribution = if core.globe.active {
+            Some("Land: Natural Earth".into())
+        } else {
+            (core.prepared.mode == Mode::Geographic && core.basemap && core.basemap_info.provider().is_none())
+                .then(|| crate::basemap::attribution_text(&core.basemap_info))
+                .filter(|s| !s.is_empty())
+        };
+        if let Some(mpp) = (!core.globe.active).then(|| core.camera.meters_per_pixel()).flatten() {
             let (bar_px, label) = theta_geo::nice_scale_bar(mpp, 100.0);
             if bar_px > 1.0 {
                 let above = if paid.is_some() { 40. } else if attribution.is_some() { 20. } else { 6. };
@@ -1217,6 +1363,7 @@ impl MapPanel {
         }
         // Hover value of a hexagon or grid cell.
         if let Some(p) = core.pointer
+            && !core.globe.active
             && core.drag.is_none()
             && self.menu.is_none()
             && core.hover.is_none()
@@ -1281,21 +1428,22 @@ impl MapPanel {
     fn status_bar(&self, t: &Theme) -> impl IntoElement {
         let core = self.core.borrow();
         let geographic = core.prepared.mode == Mode::Geographic;
-        let pointer = core.pointer.map(|p| {
-            let c = core.camera.unproject(p);
+        let pointer = core.pointer.and_then(|p| core.pointer_coord(p)).map(|c| {
             if geographic {
                 format!("Lon {:.5}  Lat {:.5}", c[0], c[1])
             } else {
                 format!("X {}  Y {}", format_units(c[0]), format_units(c[1]))
             }
         });
-        let zoom = if geographic {
+        let zoom = if core.globe.active {
+            format!("Globe {:.1}×", core.globe.camera.zoom)
+        } else if geographic {
             format!("Zoom {:.1}", core.camera.level())
         } else {
             let t = core.camera.transform();
             format!("{} units/px", format_units(1.0 / t.scale[0].abs()))
         };
-        let n = core.prepared.features.iter().filter(|f| core.layer_visible(f)).count();
+        let n = core.layer_counts.iter().enumerate().filter(|(i, _)| core.layers[*i].visible).map(|(_, n)| n).sum::<usize>();
         let mut parts: Vec<String> = Vec::new();
         parts.push(pointer.unwrap_or_else(|| "\u{2014}".into()));
         parts.push(zoom);
@@ -1394,7 +1542,27 @@ fn card_height(core: &Core, id: usize) -> f64 {
     let src = &core.source[core.prepared.features[id].src];
     let rows = src.properties.len().min(crate::props::MAX_ROWS);
     let more = usize::from(src.properties.len() > crate::props::MAX_ROWS);
-    60.0 + 17.0 * (rows + more) as f64 + if rows > 0 { 8.0 } else { 0.0 }
+    let height = usize::from(globe_height_inspection(core, id).is_some());
+    60.0 + 17.0 * (rows + more + height) as f64 + if rows > 0 { 8.0 } else { 0.0 }
+}
+
+fn globe_height_inspection(core: &Core, id: usize) -> Option<String> {
+    use crate::globe::Elevation;
+    if !core.globe.active {
+        return None;
+    }
+    let feature = &core.prepared.features[id];
+    let mode = core.globe.elevation.get(feature.layer)?;
+    let i = mode.column()?;
+    let col = core.layers.get(feature.layer)?.columns.get(i)?;
+    let value = core.source[feature.src].values.get(i);
+    let number = value.filter(|v| v.num().is_some()).and_then(|v| v.text());
+    Some(match (mode, number) {
+        (Elevation::Altitude(_, _), Some(n)) => format!("Height · {col}: {n} m"),
+        (Elevation::Bars(_), Some(n)) => format!("Bar · {col}: {n}"),
+        (_, None) => format!("Height · {col}: no numeric value"),
+        (Elevation::Surface, _) => return None,
+    })
 }
 
 impl Render for MapPanel {
@@ -1468,7 +1636,15 @@ impl Render for MapPanel {
                     let grid_before = c.grid_shown;
                     let updating_before = c.ls.tiles_missing > 0 || c.agg_pending();
                     let started = Instant::now();
-                    paint_map(&mut c, bounds, &colors, window, cx);
+                    let before_thinning = c.globe.thinned;
+                    if c.globe.active {
+                        crate::globe_scene::paint_globe(&mut c, bounds, &colors, window);
+                    } else {
+                        paint_map(&mut c, bounds, &colors, window, cx);
+                    }
+                    if c.globe.active && c.globe.thinned != before_thinning {
+                        window.request_animation_frame();
+                    }
                     let ms = started.elapsed().as_secs_f64() * 1000.0;
                     c.paint_stats = (c.paint_stats.0 + 1, c.paint_stats.1 + ms, c.paint_stats.2.max(ms));
                     // Labels are rendered before paint from `grid_shown`; one more frame fixes them.
@@ -1482,7 +1658,7 @@ impl Render for MapPanel {
                         CursorStyle::Crosshair
                     } else if c.drag.as_ref().is_some_and(|d| d.travel > CLICK_SLOP) {
                         CursorStyle::ClosedHand
-                    } else if c.hover.is_some() || c.pointer.is_some_and(|p| c.cluster_under(p).is_some()) {
+                    } else if c.hover.is_some() || (!c.globe.active && c.pointer.is_some_and(|p| c.cluster_under(p).is_some())) {
                         CursorStyle::PointingHand
                     } else {
                         CursorStyle::OpenHand
