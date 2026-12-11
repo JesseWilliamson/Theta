@@ -1260,6 +1260,22 @@ grid.
 - A small **scale bar** (a 1px rule with end ticks) sits above the attribution in the bottom-right corner; it
   is hidden on planar data.
 
+### Draw an area for spatial SQL
+
+On a geographic map, open the code icon (**Draw area for PostGIS SQL**) and choose **Draw box for SQL**
+or **Draw polygon for SQL**. For a box, click two opposite corners. For a polygon, click at least three
+vertices in order. Use **Undo vertex** to correct the outline, or **Preview SQL** to close it and see
+the editable filter. **Copy SQL** copies your edited text; drawing and previewing never run a query.
+
+The predicate tests intersection (including contact with the boundary) against a PostGIS **geometry**
+column. Paste it into the `WHERE` clause of your own query, for example
+`SELECT * FROM public.parcels AS q WHERE <predicate>;`. Replace the table, alias and geometry column
+as necessary. The final `ST_Transform` argument defaults to 4326; set it to your column's actual SRID
+(for instance 3857 or 28356). The sketch itself is always longitude/latitude in WGS 84, so leave
+the earlier 4326 in place. Draw small areas with simple outlines: polygon edges are straight in
+longitude/latitude, not geodesic. Unknown/projected-only views, antimeridian-spanning sketches
+and self-crossing polygons are not supported.
+
 ### Layers, colours and big data
 
 Each geometry column is a *layer*. The **Layers** button (or `shift-l`) opens the Layers panel: the layer list on
