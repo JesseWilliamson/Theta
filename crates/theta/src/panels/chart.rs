@@ -1038,7 +1038,9 @@ impl ChartPanel {
                 let (data_for_paint, hover) = (data.clone(), self.hover);
                 let bounds_cell = self.plot_bounds.clone();
                 let layout_cell = self.painted_layout.clone();
-                let notes = data.notes.clone();
+                let mut notes = data.notes.iter();
+                let statistic = data.kind.is_distribution().then(|| notes.next()).flatten().cloned();
+                let warnings: Vec<_> = notes.cloned().collect();
                 let titles = format!("{}  ·  {}", data.y_title, data.x_title);
                 let plot = canvas(
                     {
@@ -1053,13 +1055,27 @@ impl ChartPanel {
                             f64::from(f32::from(bounds.size.width)),
                             f64::from(f32::from(bounds.size.height)),
                         );
-                        if w > 10.0 && h > 10.0 {
-                            let mut cache = layout_cell.borrow_mut();
+                        let mut cache = layout_cell.borrow_mut();
+                        if w >= 120.0 && h >= 64.0 {
                             if cache.as_ref().is_none_or(|(cw, ch, _)| *cw != w || *ch != h) {
                                 *cache = Some((w, h, Layout::new(&data_for_paint, w, h)));
                             }
                             let (_, _, layout) = cache.as_ref().expect("a valid plot has a layout");
                             paint_chart(window, cx, bounds, &data_for_paint, layout, hover, &style);
+                        } else {
+                            cache.take();
+                            let hint = "Expand results to fit the chart";
+                            let line = shape(window, hint, px(11.0), style.muted, &style.font);
+                            if line.width + px(16.0) <= bounds.size.width && h >= 18.0 {
+                                let _ = line.paint(
+                                    bounds.origin + point(px(8.0), px((h as f32 - LINE_H) * 0.5)),
+                                    px(LINE_H),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                     },
                 )
@@ -1094,7 +1110,8 @@ impl ChartPanel {
                             .text_size(gpui_kit::px(11.))
                             .text_color(theme.muted_foreground)
                             .child(div().child(titles))
-                            .children(notes.into_iter().map(|n| div().text_color(theme.warning).child(n))),
+                            .children(statistic.into_iter().map(|n| div().child(n)))
+                            .children(warnings.into_iter().map(|n| div().text_color(theme.warning).child(n))),
                     )
                     .into_any_element()
             }

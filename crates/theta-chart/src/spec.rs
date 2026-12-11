@@ -120,8 +120,8 @@ pub fn suggest(rs: &ResultSet) -> Option<ChartSpec> {
 }
 
 /// Y columns worth sharing one axis: the first candidate, then the following ones whose largest value is
-/// within a factor of `SCALE_RATIO` of it. Revenue in the thousands next to an order count in the tens would
-/// squash the smaller line flat; it stays one click away in the Y chips.
+/// within a factor of `SCALE_RATIO` of it. These defaults read only a prefix so changing result tabs does
+/// not block the UI; the chart itself sees all loaded rows. A smaller-scale series stays one click away.
 fn comparable_scale(rs: &ResultSet, candidates: &[usize]) -> Vec<usize> {
     const SCALE_RATIO: f64 = 20.0;
     let peak = |col: usize| {
