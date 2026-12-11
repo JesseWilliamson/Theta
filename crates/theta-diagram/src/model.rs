@@ -4,6 +4,7 @@
 //! layout and the two exporters need to know about a column (is it a key, does it allow NULL) is copied in
 //! here, so they never see the catalog.
 
+use std::collections::HashMap;
 use theta_core::{Catalog, ColumnInfo, ForeignKey, Table, TableKind};
 
 /// What to draw.
@@ -77,9 +78,11 @@ impl Graph {
     }
 
     pub fn node_index(&self, schema: &str, name: &str) -> Option<usize> {
-        self.nodes
-            .iter()
-            .position(|n| n.schema.eq_ignore_ascii_case(schema) && n.name.eq_ignore_ascii_case(name))
+        self.nodes.iter().position(|n| n.schema == schema && n.name == name).or_else(|| {
+            self.nodes
+                .iter()
+                .position(|n| n.schema.eq_ignore_ascii_case(schema) && n.name.eq_ignore_ascii_case(name))
+        })
     }
 
     /// Tables joined to `node` by at least one edge (either direction), without `node` itself.
@@ -129,10 +132,19 @@ fn col_is(cols: &[String], name: &str) -> bool {
 
 /// Build the graph for `scope`. A scope that names nothing in the catalog gives an empty graph.
 pub fn from_catalog(cat: &Catalog, scope: &Scope) -> Graph {
+    build(cat, Some(scope))
+}
+
+/// All base tables and their directed foreign keys, for the interactive explorer.
+pub(crate) fn database_graph(cat: &Catalog) -> Graph {
+    build(cat, None)
+}
+
+fn build(cat: &Catalog, scope: Option<&Scope>) -> Graph {
     // (schema index, table index) of every table that gets a box.
     let mut members: Vec<(usize, usize)> = Vec::new();
     match scope {
-        Scope::Schema(name) => {
+        Some(Scope::Schema(name)) => {
             if let Some(si) = cat.schemas.iter().position(|s| s.name.eq_ignore_ascii_case(name)) {
                 for (ti, t) in cat.schemas[si].tables.iter().enumerate() {
                     if is_diagram_table(t) {
@@ -141,7 +153,7 @@ pub fn from_catalog(cat: &Catalog, scope: &Scope) -> Graph {
                 }
             }
         }
-        Scope::Table { schema, table } => {
+        Some(Scope::Table { schema, table }) => {
             let found = cat.schemas.iter().position(|s| s.name.eq_ignore_ascii_case(schema)).and_then(|si| {
                 cat.schemas[si]
                     .tables
@@ -169,11 +181,31 @@ pub fn from_catalog(cat: &Catalog, scope: &Scope) -> Graph {
                 }
             }
         }
+        None => {
+            for (si, schema) in cat.schemas.iter().enumerate() {
+                for (ti, table) in schema.tables.iter().enumerate() {
+                    if is_diagram_table(table) {
+                        members.push((si, ti));
+                    }
+                }
+            }
+        }
     }
     members.sort_by_key(|&(si, ti)| {
         (cat.schemas[si].name.to_lowercase(), cat.schemas[si].tables[ti].name.to_lowercase(), si, ti)
     });
     members.dedup();
+
+    // Exact names first (quoted SQL identifiers can differ only in case). Keep
+    // the usual case-insensitive match for catalogues with inconsistent casing.
+    let mut by_name: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
+    let mut folded: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    for (i, &(si, ti)) in members.iter().enumerate() {
+        let schema = cat.schemas[si].name.as_str();
+        let name = cat.schemas[si].tables[ti].name.as_str();
+        by_name.entry(schema).or_default().entry(name).or_insert(i);
+        folded.entry(schema.to_ascii_lowercase()).or_default().entry(name.to_ascii_lowercase()).or_insert(i);
+    }
 
     let mut g = Graph::default();
     let mut outside = 0usize;
@@ -183,7 +215,17 @@ pub fn from_catalog(cat: &Catalog, scope: &Scope) -> Graph {
     for (from, &(si, ti)) in members.iter().enumerate() {
         let t = &cat.schemas[si].tables[ti];
         for fk in &t.foreign_keys {
-            match resolve(cat, &cat.schemas[si].name, fk).and_then(|r| members.iter().position(|m| *m == r)) {
+            let schema = fk.referenced_schema.as_deref().unwrap_or(&cat.schemas[si].name);
+            let to = by_name
+                .get(schema)
+                .and_then(|tables| tables.get(fk.referenced_table.as_str()))
+                .or_else(|| {
+                    folded
+                        .get(&schema.to_ascii_lowercase())
+                        .and_then(|tables| tables.get(&fk.referenced_table.to_ascii_lowercase()))
+                })
+                .copied();
+            match to {
                 Some(to) => {
                     referenced[to].extend(fk.referenced_columns.iter().cloned());
                     raw_edges.push((from, to, fk, t));
@@ -227,7 +269,7 @@ pub fn from_catalog(cat: &Catalog, scope: &Scope) -> Graph {
             if outside == 1 { "is" } else { "are" }
         ));
     }
-    if matches!(scope, Scope::Schema(_)) {
+    if matches!(scope, Some(Scope::Schema(_))) {
         g.notes.push("Views are not drawn: the catalogue has no foreign keys for them".to_string());
     }
     g

@@ -190,7 +190,11 @@ diagram, the same in the three key maps. A status line at the bottom edge turns 
 | `0` / `f` | back to 100% / fit the whole diagram in the window |
 | `tab` / `shift-tab` | select the next / previous table, left to right then top to bottom; the view follows |
 | `/` | jump to a table by fuzzy name: type, `up` / `down` or `tab` choose, `enter` selects, `esc` closes |
-| `enter` | open the selected table's rows in a console (double-click does the same) |
+| `shift-enter` | focus the diagram on the selected table’s foreign-key neighbourhood (click does the same) |
+| `[` / `]` | decrease / increase neighbourhood depth (up to five foreign-key hops) |
+| `alt-left` / `alt-right` | go back / forward in diagram navigation history |
+| `shift` + drag a table | reposition that table until you navigate to another view or reload |
+| `enter` | open the selected table’s rows in a console |
 | `esc` | close the jump box, else clear the selection |
 | `s` | save the diagram as an SVG file |
 | `m` | copy the diagram as Mermaid `erDiagram` text |

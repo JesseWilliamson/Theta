@@ -788,11 +788,16 @@ plus every table it references and every table that references it, with the tabl
 - **Layout** puts referenced tables to the left of the tables that reference them, orders each column of tables to
   cut crossings, and routes edges at right angles through gaps that no table occupies. Tables with no foreign
   keys are packed in rows at the bottom. The same schema always gives the same picture.
-- **Moving around**: drag, scroll or `hjkl` to pan, `+` / `-` / ctrl-scroll to zoom, `f` to fit. `tab` and
-  `shift-tab` select tables, `/` jumps to one by fuzzy name, `enter` opens its rows. The selected table's edges are
-  drawn in the accent colour and its neighbours get an accent border; the rest dims. Below 42% zoom the tables are
-  plain blocks (their text would be unreadable) and the selected table's name floats above it.
-- **Export**: `s` saves an SVG that carries the current theme's colours (the file is written by Theta's own
+- **Explore relationships**: click a table to centre the diagram on its neighbourhood. **Depth** is the
+  number of foreign-key hops (either direction, 0–5). Use **Back** and **Forward** or Alt+Left/Right to
+  revisit tables and depth changes. **Schema overview** returns to all tables in the focused table’s schema.
+- **Moving around**: drag, scroll or `hjkl` to pan, `+` / `-` / Ctrl-scroll to zoom, `f` to fit. Shift-drag
+  a table to reposition it and update its attached routes. Manual positions apply only to the current
+  view and are reset when you navigate or reload. `tab` and `shift-tab` select tables, `/` jumps to one
+  by fuzzy name, Shift+Enter explores the selection, and Enter or **Open table** opens its rows. The
+  selected table’s edges and nearby tables are highlighted. At overview zoom the diagram hides column
+  text and edge details until you zoom in.
+- **Export the current neighbourhood**: `s` saves an SVG that carries the current theme's colours (the file is written by Theta's own
   serializer and uses only rectangles, lines and text). `m` copies Mermaid `erDiagram` text for pasting into a README or
   an issue; Mermaid has no composite-key or dash notation, so a nullable key becomes a "zero or one" parent and a
   composite key is one relationship labelled with the constraint's name. There is no PNG export: GPUI can render an

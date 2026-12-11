@@ -203,6 +203,35 @@ fn the_jump_box_selects_by_fuzzy_name(cx: &mut TestAppContext) {
     assert_eq!(v.read_with(vcx, |v, _| v.selected_label()), None, "escape clears the selection");
 }
 
+#[gpui_kit::test]
+fn er_explorer_walks_relationships_and_restores_depth_with_navigation(cx: &mut TestAppContext) {
+    let (f, vcx) = boot(cx);
+    let id =
+        f.ws.update_in(vcx, |ws, w, cx| {
+            ws.open_diagram(f.conn.clone(), theta_diagram::Scope::Schema("main".into()), w, cx)
+        })
+        .unwrap();
+    vcx.run_until_parked();
+    let v = diagram(&f, vcx, id);
+    vcx.simulate_keystrokes("tab shift-enter");
+    v.read_with(vcx, |v, _| {
+        assert_eq!(v.selected_label().as_deref(), Some("customers"));
+        assert_eq!(v.graph().nodes.len(), 2);
+    });
+    vcx.simulate_keystrokes("]");
+    assert_eq!(v.read_with(vcx, |v, _| v.graph().nodes.len()), 3);
+    vcx.simulate_keystrokes("alt-left");
+    assert_eq!(v.read_with(vcx, |v, _| v.graph().nodes.len()), 2);
+    vcx.simulate_keystrokes("alt-left");
+    v.read_with(vcx, |v, _| {
+        assert_eq!(v.selected_label(), None);
+        assert_eq!(v.graph().nodes.len(), 3);
+    });
+    vcx.simulate_keystrokes("alt-right");
+    assert_eq!(v.read_with(vcx, |v, _| v.selected_label()).as_deref(), Some("customers"));
+    assert_eq!(v.read_with(vcx, |v, _| v.graph().nodes.len()), 2);
+}
+
 fn picked(conn: &str, source: &str, target: &str) -> crate::dialogs::compare_pick::Picked {
     use crate::dialogs::compare_pick::{Picked, Side};
     let side = |s: &str| Side { conn_id: conn.to_string(), schema: s.to_string(), table: None };

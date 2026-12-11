@@ -626,3 +626,22 @@ fn end_marks_put_a_crow_s_foot_on_the_owner_and_a_bar_on_the_parent() {
     assert_eq!(marks.len(), 4, "three prongs and one bar");
     assert_eq!(crate::layout::end_marks(&l.edges[0], true).len(), 2, "unique: a bar at each end");
 }
+
+#[test]
+fn moving_one_box_preserves_key_direction_and_keeps_other_boxes_fixed() {
+    let g = from_catalog(&catalog(), &Scope::Schema("public".into()));
+    // Use a real routed edge so the test checks the directed model, not just a moved rectangle.
+    let mut l = layout(&g, &Metrics::default());
+    let Some(ed) = g.edges.iter().find(|e| e.from != e.to) else { panic!("fixture must have an FK") };
+    let n = ed.from;
+    let original = l.clone();
+    let old = &original.boxes[n];
+    l.move_box(&g, n, old.x + 50., old.y + 66.);
+    assert_eq!(l.boxes[n].rows.first().unwrap().y, old.rows[0].y + 66.);
+    assert!(l.boxes.iter().zip(&original.boxes).all(|(a, b)| a.node == n || a == b));
+    for id in g.edges_of(n) {
+        let e = &l.edges[id];
+        assert_eq!(e.owner_at_start, original.edges[id].owner_at_start);
+        assert!(e.points.windows(2).all(|w| w[0].0 == w[1].0 || w[0].1 == w[1].1));
+    }
+}
