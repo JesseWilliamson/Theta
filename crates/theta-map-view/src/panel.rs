@@ -3,7 +3,7 @@
 use crate::core::{Core, grid_spec};
 use crate::layout::card_origin;
 use crate::measure_tool::format_units;
-use crate::model::{MapEvent, MapFeature, MapLayer, RowInfo};
+use crate::model::{GeometryHeight, MapEvent, MapFeature, MapLayer, RowInfo};
 use crate::style::{LayerStyle, MapDefaults};
 use crate::layers::{Legend, LegendBody};
 use crate::palette::layer_color;
@@ -976,7 +976,7 @@ impl MapPanel {
             }
             let stats = core.ls.stats.get(i)?;
             let cols = stats.iter().enumerate().filter(|(_, c)| c.numeric)
-                .map(|(j, col)| (j, col.name.clone())).collect::<Vec<_>>();
+                .map(|(j, col)| (j, col.name.clone(), layer.geometry_height(j))).collect::<Vec<_>>();
             if cols.is_empty() { return None; }
             Some((i, layer.name.clone(), core.globe.elevation.get(i).cloned().unwrap_or_default(), cols))
         }).collect();
@@ -986,7 +986,7 @@ impl MapPanel {
         let any_bars = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Bars(_)));
         let exaggerated = layers.iter().any(|(_, _, mode, _)| matches!(mode, Elevation::Altitude(_, AltitudeScale::Overview)));
         let active: Vec<_> = layers.iter().filter_map(|(_, _, mode, cols)|
-            mode.column().and_then(|i| cols.iter().find(|(j, _)| *j == i).map(|(_, name)| name.clone()))
+            mode.column().and_then(|i| cols.iter().find(|(j, _, _)| *j == i).map(|(_, name, _)| name.clone()))
         ).collect();
         let explain = match (any_altitude, any_bars, exaggerated) {
             (true, true, true) => "Altitude up to ×100 · relative bars",
@@ -1022,7 +1022,12 @@ impl MapPanel {
                                     let mut m = m;
                                     for (label, scale) in [("Altitude (metres, ×100)", AltitudeScale::Overview), ("Altitude (metres, actual scale)", AltitudeScale::Actual)] {
                                         let altitude = e.clone();
-                                        let alt_cols = columns.clone();
+                                        let alt_cols: Vec<_> = columns.iter().filter_map(|(j, name, provenance)| {
+                                            metre_choice_label(name, *provenance).map(|label| (*j, label))
+                                        }).collect();
+                                        if alt_cols.is_empty() {
+                                            continue;
+                                        }
                                         let alt_check = current.clone();
                                         m = m.submenu(label, w, cx, move |mut m, _, _| {
                                             for (j, col) in alt_cols.iter().cloned() {
@@ -1037,7 +1042,7 @@ impl MapPanel {
                                     let bar_cols = columns.clone();
                                     let bar_check = current.clone();
                                     m.submenu("Relative bars", w, cx, move |mut m, _, _| {
-                                        for (j, col) in bar_cols.iter().cloned() {
+                                        for (j, col, _) in bar_cols.iter().cloned() {
                                             let b = bars.clone();
                                             m = m.item(PopupMenuItem::new(col).checked(bar_check == Elevation::Bars(j))
                                                 .on_click(move |_, _, cx| { b.update(cx, |this, cx| this.set_globe_elevation(i, Elevation::Bars(j), cx)).ok(); }));
@@ -1550,6 +1555,14 @@ fn card_height(core: &Core, id: usize) -> f64 {
     60.0 + 17.0 * (rows + more + height) as f64 + if rows > 0 { 8.0 } else { 0.0 }
 }
 
+fn metre_choice_label(name: &str, provenance: Option<GeometryHeight>) -> Option<String> {
+    match provenance {
+        Some(GeometryHeight::RawZ) => None,
+        Some(GeometryHeight::EllipsoidalMetres) => Some(name.to_owned()),
+        None => Some(format!("{name} (assume metres)")),
+    }
+}
+
 fn globe_height_inspection(core: &Core, id: usize) -> Option<String> {
     use crate::globe::Elevation;
     if !core.globe.active {
@@ -1558,11 +1571,18 @@ fn globe_height_inspection(core: &Core, id: usize) -> Option<String> {
     let feature = &core.prepared.features[id];
     let mode = core.globe.elevation.get(feature.layer)?;
     let i = mode.column()?;
-    let col = core.layers.get(feature.layer)?.columns.get(i)?;
+    let layer = core.layers.get(feature.layer)?;
+    let col = layer.columns.get(i)?;
+    if matches!(mode, Elevation::Altitude(_, _)) && !layer.permits_metric_height(i) {
+        return None;
+    }
     let value = core.source[feature.src].values.get(i);
     let number = value.filter(|v| v.num().is_some()).and_then(|v| v.text());
     Some(match (mode, number) {
-        (Elevation::Altitude(_, _), Some(n)) => format!("Height · {col}: {n} m"),
+        (Elevation::Altitude(_, _), Some(n)) => {
+            let note = if layer.geometry_height(i).is_some() { "ellipsoidal" } else { "assumed metres" };
+            format!("Height · {col}: {n} m ({note})")
+        }
         (Elevation::Bars(_), Some(n)) => format!("Bar · {col}: {n}"),
         (_, None) => format!("Height · {col}: no numeric value"),
         (Elevation::Surface, _) => return None,
@@ -1745,4 +1765,39 @@ fn ensure_bindings(cx: &mut App) {
         gpui_kit::KeyBinding::new("tab", gpui_kit::NoAction, Some("LayersPanel")),
         gpui_kit::KeyBinding::new("shift-tab", gpui_kit::NoAction, Some("LayersPanel")),
     ]);
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+    use crate::globe::{AltitudeScale, Elevation};
+
+    #[test]
+    fn metre_menu_and_inspector_follow_typed_provenance_not_the_label() {
+        assert_eq!(metre_choice_label("Raw field (2)", Some(GeometryHeight::RawZ)), None);
+        assert_eq!(
+            metre_choice_label("Geometry Z (source units)", None).as_deref(),
+            Some("Geometry Z (source units) (assume metres)"),
+        );
+        assert_eq!(
+            metre_choice_label("Geometry altitude (m) (2)", Some(GeometryHeight::EllipsoidalMetres)).as_deref(),
+            Some("Geometry altitude (m) (2)"),
+        );
+        let mut layer = MapLayer::new("geom", vec!["ordinary".into()]);
+        layer.push_geometry_height("synthetic (2)".into(), GeometryHeight::RawZ);
+        let source = MapFeature {
+            feature: Feature::new(Geometry::Point(Some([151.7, -32.9])), Some(7843)),
+            row: 0, label: None, properties: vec![],
+            values: vec![crate::MapValue::Num(82.0), crate::MapValue::Num(7.0)], layer: 0,
+        };
+        let mut core = Core::new(String::new());
+        core.set_features(vec![layer], vec![source]);
+        core.globe.active = true;
+        core.globe.elevation[0] = Elevation::Altitude(1, AltitudeScale::Actual);
+        assert_eq!(globe_height_inspection(&core, 0), None);
+        core.globe.elevation[0] = Elevation::Bars(1);
+        assert_eq!(globe_height_inspection(&core, 0).as_deref(), Some("Bar · synthetic (2): 7"));
+        core.globe.elevation[0] = Elevation::Altitude(0, AltitudeScale::Actual);
+        assert_eq!(globe_height_inspection(&core, 0).as_deref(), Some("Height · ordinary: 82 m (assumed metres)"));
+    }
 }

@@ -14,6 +14,7 @@ use crate::globe::{
     prism_faces, visible_segment,
 };
 use crate::globe_pick::{Hit, HitIndex};
+use crate::model::{GeometryHeight, MapLayer};
 use crate::scene::{Colors, Meshes, SlotInfo};
 
 const POINT_LIMIT: usize = 6_000;
@@ -37,19 +38,46 @@ pub(crate) struct Globe {
     pub(crate) thinned: bool,
 }
 
+enum SavedColumn {
+    /// Synthetic labels are only presentation: a newly colliding SQL column can shift their suffix.
+    Geometry(GeometryHeight),
+    Result(String),
+}
+
+impl SavedColumn {
+    fn from_column(layer: &MapLayer, column: usize) -> Option<Self> {
+        let name = layer.columns.get(column)?;
+        Some(layer.geometry_height(column).map_or_else(|| Self::Result(name.clone()), Self::Geometry))
+    }
+
+    fn resolve(&self, layer: &MapLayer) -> Option<usize> {
+        let mut matches = layer.columns.iter().enumerate().filter_map(|(i, name)| {
+            let provenance = layer.geometry_height(i);
+            match self {
+                Self::Geometry(kind) => (provenance == Some(*kind)).then_some(i),
+                Self::Result(saved) => (provenance.is_none() && saved == name).then_some(i),
+            }
+        });
+        // An unaliased duplicate name cannot identify the original result field on reload.
+        let i = matches.next()?;
+        matches.next().is_none().then_some(i)
+    }
+}
+
 enum SavedElevation {
     Surface,
-    Altitude(String, AltitudeScale),
-    Bars(String),
+    Altitude(SavedColumn, AltitudeScale),
+    Bars(SavedColumn),
 }
 impl SavedElevation {
-    fn resolve(&self, cols: &[String]) -> Option<Elevation> {
+    fn resolve(&self, layer: &MapLayer) -> Option<Elevation> {
         match self {
             Self::Surface => Some(Elevation::Surface),
-            Self::Altitude(name, scale) => {
-                cols.iter().position(|c| c == name).map(|i| Elevation::Altitude(i, *scale))
+            Self::Altitude(column, scale) => {
+                let i = column.resolve(layer)?;
+                layer.permits_metric_height(i).then_some(Elevation::Altitude(i, *scale))
             }
-            Self::Bars(name) => cols.iter().position(|c| c == name).map(Elevation::Bars),
+            Self::Bars(column) => column.resolve(layer).map(Elevation::Bars),
         }
     }
 }
@@ -69,26 +97,13 @@ impl Globe {
         self.hit_key = None;
         self.thinned = self.data.omitted > 0;
         for (i, layer) in layers.iter().enumerate() {
-            if let Some(mode) =
-                self.saved_elevation.get(&layer.name).and_then(|choice| choice.resolve(&layer.columns))
+            if let Some(mode) = self.saved_elevation.get(&layer.name).and_then(|choice| choice.resolve(layer))
             {
+                // Keep the remembered column if this page has only nulls, without drawing a false altitude.
                 self.apply_elevation(i, mode, source);
                 continue;
             }
-            let j =
-                layer.columns.iter().position(|s| s.eq_ignore_ascii_case("geometry altitude (m)")).or_else(
-                    || {
-                        layer.columns.iter().position(|s| {
-                            ["altitude_m", "elevation_m"].iter().any(|n| s.eq_ignore_ascii_case(n))
-                        })
-                    },
-                );
-            if let Some(j) = j
-                && source
-                    .iter()
-                    .filter(|f| f.layer == i)
-                    .any(|f| f.values.get(j).and_then(|v| v.num()).is_some())
-            {
+            if let Some(j) = SavedColumn::Geometry(GeometryHeight::EllipsoidalMetres).resolve(layer) {
                 self.apply_elevation(i, Elevation::Altitude(j, AltitudeScale::Overview), source);
             }
         }
@@ -97,43 +112,45 @@ impl Globe {
     pub(crate) fn set_elevation(
         &mut self,
         id: usize,
-        layer: &crate::MapLayer,
+        layer: &MapLayer,
         mode: Elevation,
         source: &[crate::MapFeature],
     ) {
         let choice = match mode {
             Elevation::Surface => SavedElevation::Surface,
-            Elevation::Altitude(col, scale) => {
-                let Some(name) = layer.columns.get(col) else {
-                    return;
-                };
-                SavedElevation::Altitude(name.clone(), scale)
+            Elevation::Altitude(col, scale) if layer.permits_metric_height(col) => {
+                let Some(key) = SavedColumn::from_column(layer, col) else { return };
+                SavedElevation::Altitude(key, scale)
             }
+            Elevation::Altitude(_, _) => return,
             Elevation::Bars(col) => {
-                let Some(name) = layer.columns.get(col) else {
-                    return;
-                };
-                SavedElevation::Bars(name.clone())
+                let Some(key) = SavedColumn::from_column(layer, col) else { return };
+                SavedElevation::Bars(key)
             }
         };
-        // Like flat styles, store assignments by name, not a result column index.
-        self.saved_elevation.insert(layer.name.clone(), choice);
-        self.apply_elevation(id, mode, source);
+        if self.apply_elevation(id, mode, source) {
+            self.saved_elevation.insert(layer.name.clone(), choice);
+        }
     }
 
-    fn apply_elevation(&mut self, layer: usize, mode: Elevation, source: &[crate::MapFeature]) {
-        let Some(slot) = self.elevation.get_mut(layer) else {
-            return;
-        };
-        self.max[layer] = mode.column().map_or(0.0, |i| {
-            source
+    fn apply_elevation(&mut self, layer: usize, mode: Elevation, source: &[crate::MapFeature]) -> bool {
+        let Some(slot) = self.elevation.get_mut(layer) else { return false };
+        self.max[layer] = if let Some(i) = mode.column() {
+            let Some(max) = source
                 .iter()
                 .filter(|f| f.layer == layer)
                 .filter_map(|f| f.values.get(i).and_then(|v| v.num()))
-                .fold(0.0, f64::max)
-        });
+                .reduce(f64::max)
+            else {
+                return false;
+            };
+            max.max(0.0)
+        } else {
+            0.0
+        };
         *slot = mode;
         self.hit_key = None;
+        true
     }
 
     pub(crate) fn reserve_height_room(&mut self, layers: &[crate::MapLayer]) {
@@ -656,6 +673,89 @@ mod tests {
         globe.install(Arc::default(), true, &[swapped], &source);
         assert_eq!(globe.elevation[0], Elevation::Bars(0));
         assert_eq!(globe.max[0], 320.0);
+    }
+
+    #[test]
+    fn synthetic_height_selection_survives_alias_collisions_and_raw_z_never_becomes_metres() {
+        use crate::{MapFeature, MapValue};
+        use theta_geo::{Feature, Geometry};
+        let f = |row, values| MapFeature {
+            feature: Feature::new(Geometry::Point(Some([151.7, -32.9])), Some(7843)),
+            layer: 0,
+            row,
+            label: None,
+            properties: vec![],
+            values,
+        };
+        let mut original = MapLayer::new(
+            "stations",
+            vec!["Geometry altitude (m)".into(), "Geometry Z (source units)".into(), "sample_count".into()],
+        );
+        original.push_geometry_height("Geometry altitude (m) (2)".into(), GeometryHeight::EllipsoidalMetres);
+        original.push_geometry_height("Geometry Z (source units) (2)".into(), GeometryHeight::RawZ);
+        let num = MapValue::Num;
+        let nil = MapValue::Null;
+        let source = [
+            f(0, vec![num(900.0), num(900.0), num(82.0), num(42.0), nil.clone()]),
+            f(1, vec![num(900.0), num(900.0), num(5.0), num(-12.0), nil.clone()]),
+            f(2, vec![num(900.0), num(900.0), num(3.0), nil.clone(), num(7.0)]),
+        ];
+        let mut globe = Globe::default();
+        globe.install(Arc::default(), true, std::slice::from_ref(&original), &source);
+        assert_eq!(globe.elevation[0], Elevation::Altitude(3, AltitudeScale::Overview));
+        assert_eq!(globe.max[0], 42.0);
+        for scale in [AltitudeScale::Overview, AltitudeScale::Actual] {
+            globe.set_elevation(0, &original, Elevation::Altitude(4, scale), &source);
+            assert_eq!(globe.elevation[0], Elevation::Altitude(3, AltitudeScale::Overview));
+            assert!(!globe.saved_elevation.contains_key("stations"));
+            assert!(
+                SavedElevation::Altitude(SavedColumn::Geometry(GeometryHeight::RawZ), scale)
+                    .resolve(&original)
+                    .is_none()
+            );
+        }
+        globe.set_elevation(0, &original, Elevation::Altitude(3, AltitudeScale::Actual), &source);
+        let mut no_collision = MapLayer::new("stations", vec!["sample_count".into()]);
+        no_collision.push_geometry_height("Geometry altitude (m)".into(), GeometryHeight::EllipsoidalMetres);
+        let single = [f(0, vec![num(82.0), num(42.0)])];
+        globe.install(Arc::default(), true, &[no_collision], &single);
+        assert_eq!(globe.elevation[0], Elevation::Altitude(1, AltitudeScale::Actual));
+        globe.install(Arc::default(), true, std::slice::from_ref(&original), &source);
+        assert_eq!(globe.elevation[0], Elevation::Altitude(3, AltitudeScale::Actual));
+        globe.set_elevation(0, &original, Elevation::Altitude(2, AltitudeScale::Actual), &source);
+        assert_eq!(globe.elevation[0], Elevation::Altitude(2, AltitudeScale::Actual));
+        globe.set_elevation(0, &original, Elevation::Bars(4), &source);
+        assert_eq!(globe.elevation[0], Elevation::Bars(4));
+        assert_eq!(globe.max[0], 7.0);
+
+        let mut reload = MapLayer::new("stations", vec!["sample_count".into()]);
+        reload.push_geometry_height("Geometry altitude (m)".into(), GeometryHeight::EllipsoidalMetres);
+        reload.push_geometry_height("Geometry Z (source units)".into(), GeometryHeight::RawZ);
+        let sparse = [f(0, vec![num(8.0), num(42.0), nil.clone()])];
+        globe.install(Arc::default(), true, std::slice::from_ref(&reload), &sparse);
+        assert_eq!(globe.elevation[0], Elevation::Surface);
+        let revised = [f(0, vec![num(8.0), nil, num(9.0)])];
+        globe.install(Arc::default(), true, std::slice::from_ref(&reload), &revised);
+        assert_eq!(globe.elevation[0], Elevation::Bars(2));
+        assert_eq!(globe.max[0], 9.0);
+
+        let mut raw_only = MapLayer::new("stations", vec!["Geometry altitude (m)".into()]);
+        raw_only.push_geometry_height("Geometry Z (source units)".into(), GeometryHeight::RawZ);
+        let mut clean = Globe::default();
+        clean.install(Arc::default(), true, &[raw_only], &[f(0, vec![num(200.0), num(7.0)])]);
+        assert_eq!(clean.elevation[0], Elevation::Surface);
+
+        let literal = MapLayer::new("stations", vec!["altitude_m".into()]);
+        globe.install(Arc::default(), true, &[literal], &[f(0, vec![num(200.0)])]);
+        assert_eq!(globe.elevation[0], Elevation::Surface);
+        let stale = SavedElevation::Altitude(
+            SavedColumn::Result("Geometry Z (source units)".into()),
+            AltitudeScale::Actual,
+        );
+        assert!(
+            stale.resolve(&reload).is_none(),
+            "a previously ordinary field can never resolve to synthetic raw Z"
+        );
     }
 
     #[test]
