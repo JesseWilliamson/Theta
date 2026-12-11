@@ -33,6 +33,7 @@ mod layout;
 mod loader;
 mod lod;
 mod measure_tool;
+mod spatial_sql;
 mod model;
 mod palette;
 mod panel;

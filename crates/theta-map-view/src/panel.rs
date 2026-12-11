@@ -9,9 +9,11 @@ use crate::layers::{Legend, LegendBody};
 use crate::palette::layer_color;
 use crate::props::card_rows;
 use crate::scene::{Colors, paint_map};
+use crate::spatial_sql::{Shape, Sketch, predicate};
 use crate::world::{Mode, lon_lat_to_world, world_to_lon_lat};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex,
@@ -19,7 +21,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{Anchor, AnchoredPositionMode, anchored, deferred, point};
 use gpui_kit::{
-    AnyElement, App, AsyncApp, ClipboardItem, Context, CursorStyle, DispatchPhase, EventEmitter, FocusHandle,
+    AnyElement, App, AppContext as _, AsyncApp, ClipboardItem, Context, CursorStyle, DispatchPhase, Entity, EventEmitter, FocusHandle,
     FontWeight, HitboxBehavior, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PinchEvent, Render, ScrollDelta,
     ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, canvas, div, hsla,
@@ -83,6 +85,9 @@ pub struct MapPanel {
     /// How much of the result is loaded.
     rows: Option<RowInfo>,
     menu: Option<ContextMenu>,
+    sketch: Option<Sketch>,
+    sketch_error: Option<&'static str>,
+    spatial_preview: Option<Entity<InputState>>,
     /// A data set is being projected and indexed on a worker.
     preparing: Option<usize>,
     /// Counts builds so a slow one never replaces a newer data set.
@@ -261,6 +266,9 @@ impl MapPanel {
             saved_styles: HashMap::new(),
             rows: None,
             menu: None,
+            sketch: None,
+            sketch_error: None,
+            spatial_preview: None,
             preparing: None,
             build_gen: 0,
             _tasks: tasks,
@@ -289,6 +297,7 @@ impl MapPanel {
         self.build_gen += 1;
         let gen_ = self.build_gen;
         self.preparing = Some(features.len());
+        self.cancel_spatial_sql();
         self.layers_open = false;
         self.menu = None;
         let task = cx.background_executor().spawn(async move { crate::core::build(layers, features) });
@@ -368,6 +377,7 @@ impl MapPanel {
         self.build_gen += 1;
         self.preparing = None;
         self.rows = None;
+        self.cancel_spatial_sql();
         self.core.borrow_mut().clear();
         self.layers_open = false;
         self.menu = None;
@@ -421,7 +431,60 @@ impl MapPanel {
         cx.notify();
     }
 
+    fn start_spatial_sql(&mut self, shape: Shape, cx: &mut Context<Self>) {
+        let mut core = self.core.borrow_mut();
+        if core.is_empty() || core.prepared.mode != Mode::Geographic || self.preparing.is_some() {
+            return;
+        }
+        core.measuring = true;
+        core.measure = crate::measure_tool::Measurement::new(core.metric());
+        core.drag = None;
+        core.hover = None;
+        core.pinned = None;
+        drop(core);
+        self.menu = None;
+        self.layers_open = false;
+        self.sketch = Some(Sketch::new(shape));
+        self.sketch_error = None;
+        self.spatial_preview = None;
+        cx.notify();
+    }
+
+    fn cancel_spatial_sql(&mut self) {
+        if self.sketch.take().is_some() {
+            let mut core = self.core.borrow_mut();
+            core.measuring = false;
+            core.measure = crate::measure_tool::Measurement::new(core.metric());
+            core.drag = None;
+        }
+        self.sketch_error = None;
+        self.spatial_preview = None;
+    }
+
+    fn preview_spatial_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sketch) = &self.sketch else { return };
+        let mut core = self.core.borrow_mut();
+        let column = if core.layers.len() == 1 {
+            core.layers[0].name.as_str()
+        } else {
+            "geom"
+        };
+        match predicate(sketch, column) {
+            Ok((ring, sql)) => {
+                core.measuring = false;
+                core.measure.points = ring;
+                core.measure.closed = true;
+                drop(core);
+                self.spatial_preview = Some(cx.new(|cx| InputState::new(window, cx).default_value(sql)));
+                self.sketch_error = None;
+            }
+            Err(message) => self.sketch_error = Some(message),
+        }
+        cx.notify();
+    }
+
     fn toggle_measure(&mut self, cx: &mut Context<Self>) {
+        self.cancel_spatial_sql();
         let mut core = self.core.borrow_mut();
         core.measuring = !core.measuring;
         let metric = core.metric();
@@ -447,6 +510,9 @@ impl MapPanel {
     fn key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         if k.modifiers.control || k.modifiers.alt || k.modifiers.platform {
+            return;
+        }
+        if self.spatial_preview.is_some() && k.key != "escape" {
             return;
         }
         let modal = Settings::get(cx).keymap.is_modal();
@@ -518,6 +584,10 @@ impl MapPanel {
         if self.menu.take().is_some() || std::mem::take(&mut self.layers_open) {
             return;
         }
+        if self.sketch.is_some() {
+            self.cancel_spatial_sql();
+            return;
+        }
         let mut core = self.core.borrow_mut();
         if core.measuring {
             core.measuring = false;
@@ -545,7 +615,7 @@ impl MapPanel {
             MouseButton::Left => {
                 core.anim.cancel();
                 core.drag = Some(crate::core::Drag { last: p, travel: 0.0 });
-                if ev.click_count >= 2 {
+                if ev.click_count >= 2 && self.sketch.is_none() {
                     if core.measuring {
                         core.measure.close();
                     } else {
@@ -609,7 +679,31 @@ impl MapPanel {
         }
         if core.measuring {
             let c = core.measure_coord_at(p);
-            core.measure.push(c);
+            if let Some(sketch) = &mut self.sketch {
+                let screen = core.measure_screen(c);
+                let size = core.camera.size();
+                if !(0.0..=size[0]).contains(&p[0])
+                    || !(0.0..=size[1]).contains(&p[1])
+                    || (p[0] - screen[0]).hypot(p[1] - screen[1]) > 1.0
+                {
+                    self.sketch_error = Some("Draw within the centre copy of the map.");
+                } else if sketch.points.len() < sketch.point_limit() && sketch.points.last() != Some(&c) {
+                    sketch.points.push(c);
+                    core.measure.push(c);
+                    self.sketch_error = None;
+                    if sketch.shape == Shape::Box && sketch.points.len() == 2 {
+                        match sketch.ring() {
+                            Ok(ring) => {
+                                core.measure.points = ring;
+                                core.measure.closed = true;
+                            }
+                            Err(error) => self.sketch_error = Some(error),
+                        }
+                    }
+                }
+            } else {
+                core.measure.push(c);
+            }
             drop(core);
             cx.notify();
             return;
@@ -791,6 +885,59 @@ pub(crate) fn floating(at: [f64; 2], el: impl IntoElement) -> AnyElement {
 }
 
 impl MapPanel {
+    fn spatial_sql_bar(&self, t: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sketch = self.sketch.as_ref()?;
+        let close = Button::new("spatial-sql-close").ghost().xsmall()
+            .label(if self.spatial_preview.is_some() { "Close" } else { "Cancel" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_spatial_sql();
+                cx.notify();
+            }));
+        let bar = v_flex().flex_shrink_0().px_3().py_1().gap_1().border_b_1().border_color(t.border);
+        if let Some(input) = &self.spatial_preview {
+            Some(bar
+                .child(h_flex().gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(input)))
+                    .child(Button::new("spatial-sql-copy").ghost().xsmall().label("Copy SQL")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(input) = &this.spatial_preview {
+                                let sql = input.read(cx).value().to_string();
+                                this.copy(sql, cx);
+                            }
+                        })))
+                    .child(close))
+                .child(muted_text(t, "Editable predicate only. Set the table alias, geometry column and target SRID (last argument) before use. Nothing runs here."))
+                .into_any_element())
+        } else {
+            let hint = self.sketch_error.unwrap_or(if sketch.shape == Shape::Box {
+                "Click two opposite corners, then Preview SQL. Esc cancels."
+            } else {
+                "Click to add at least three polygon vertices, then Preview SQL. Esc cancels."
+            });
+            let min = if sketch.shape == Shape::Box { 2 } else { 3 };
+            Some(bar
+                .child(h_flex().gap_2()
+                    .child(div().flex_1().child(muted_text(t, hint)))
+                    .child(Button::new("spatial-sql-undo").ghost().xsmall().label("Undo vertex")
+                        .disabled(sketch.points.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(sketch) = &mut this.sketch {
+                                sketch.points.pop();
+                                let mut core = this.core.borrow_mut();
+                                core.measure.points.clone_from(&sketch.points);
+                                core.measure.closed = false;
+                                this.sketch_error = None;
+                                cx.notify();
+                            }
+                        })))
+                    .child(Button::new("spatial-sql-preview").ghost().xsmall().label("Preview SQL")
+                        .disabled(sketch.points.len() < min)
+                        .on_click(cx.listener(|this, _, window, cx| this.preview_spatial_sql(window, cx))))
+                    .child(close))
+                .into_any_element())
+        }
+    }
+
     fn toolbar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let core = self.core.borrow();
         let has_data = !core.is_empty();
@@ -882,9 +1029,25 @@ impl MapPanel {
             .child(
                 tool_button("map-measure", IconName::Ruler, "Measure distance and area (m)")
                     .disabled(!has_data)
-                    .selected(measuring)
+                    .selected(measuring && self.sketch.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_measure(cx))),
             )
+            .child({
+                let entity = cx.entity().downgrade();
+                tool_button("map-spatial-sql", IconName::Code, "Draw area for PostGIS SQL")
+                    .disabled(!has_data || !geographic || self.preparing.is_some())
+                    .selected(self.sketch.is_some())
+                    .dropdown_menu(move |menu, _, _| {
+                        let a = entity.clone();
+                        let b = entity.clone();
+                        menu.item(PopupMenuItem::new("Draw box for SQL").on_click(move |_, _, cx| {
+                            let _ = a.update(cx, |this, cx| this.start_spatial_sql(Shape::Box, cx));
+                        }))
+                        .item(PopupMenuItem::new("Draw polygon for SQL").on_click(move |_, _, cx| {
+                            let _ = b.update(cx, |this, cx| this.start_spatial_sql(Shape::Polygon, cx));
+                        }))
+                    })
+            })
             .child(
                 tool_button("map-layers", IconName::Layers, "Layers")
                     .disabled(!has_data)
@@ -1058,7 +1221,7 @@ impl MapPanel {
                 crate::layer_rows::thousands(*wanted)
             )));
         }
-        if core.measuring && core.measure.points.is_empty() {
+        if self.sketch.is_none() && core.measuring && core.measure.points.is_empty() {
             chips = chips.child(
                 chip(t).child("Click to add points \u{00b7} double-click to close \u{00b7} Esc to exit"),
             );
@@ -1135,7 +1298,7 @@ impl MapPanel {
         }
 
         // Measure labels.
-        if !core.measure.points.is_empty() {
+        if self.sketch.is_none() && !core.measure.points.is_empty() {
             let m = &core.measure;
             let screen: Vec<[f64; 2]> = m.points.iter().map(|c| core.measure_screen(*c)).collect();
             let segs = m.segments();
@@ -1433,7 +1596,8 @@ impl Render for MapPanel {
             .key_context(if self.layers_open { "ThetaMap LayersPanel" } else { "ThetaMap" })
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key_down(ev, cx)))
-            .child(self.toolbar(&t, cx));
+            .child(self.toolbar(&t, cx))
+            .children(self.spatial_sql_bar(&t, cx));
 
         if empty {
             return root
