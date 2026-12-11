@@ -294,7 +294,8 @@ impl Layout {
                     format!("{} = {}", data.x_title, distribution_number(lo))
                 } else {
                     let end = if t.point + 2 == edges.len() { ']' } else { ')' };
-                    format!("[{}, {}{end}", distribution_number(lo), distribution_number(hi))
+                    let (lo, hi) = distribution_range(lo, hi);
+                    format!("[{lo}, {hi}{end}")
                 };
                 let total: f64 = data.series[0].points.iter().map(|v| v.y).sum();
                 let share = 100.0 * p.y / total;
@@ -307,18 +308,16 @@ impl Layout {
             Some(Distribution::Boxes(boxes)) => {
                 let b = boxes.get(t.point)?;
                 let row = |key: &str, value: String| (0, key.into(), value);
+                let interval = |a, b| {
+                    let (a, b) = distribution_range(a, b);
+                    format!("{a} … {b}")
+                };
                 return Some(Readout {
                     title: data.categories[t.point].clone(),
                     rows: vec![
                         row("Median", distribution_number(b.median)),
-                        row(
-                            "Middle 50%",
-                            format!("{} … {}", distribution_number(b.q1), distribution_number(b.q3)),
-                        ),
-                        row(
-                            "Whiskers",
-                            format!("{} … {}", distribution_number(b.lower), distribution_number(b.upper)),
-                        ),
+                        row("Middle 50%", interval(b.q1, b.q3)),
+                        row("Whiskers", interval(b.lower, b.upper)),
                         row(
                             "Outliers",
                             format!(
@@ -400,9 +399,31 @@ fn distribution_axis(range: (f64, f64), target: usize) -> ticks::Axis {
     ticks::Axis { min: lo, max: hi, ticks: values, step }
 }
 
-/// Rust's shortest round-trip representation preserves the actual edges displayed by a readout.
+/// Readouts use a short display value; the copied JSON stores the full numeric thresholds.
 fn distribution_number(v: f64) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    let e = v.abs().log10().floor() as i32;
+    if !(-4..9).contains(&e) {
+        let s = format!("{v:.8e}");
+        let (mantissa, exponent) = s.split_once('e').expect("scientific notation");
+        format!("{}e{exponent}", mantissa.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        let places = (8 - e).max(0) as usize;
+        let s = format!("{v:.places$}");
+        if places == 0 { s } else { s.trim_end_matches('0').trim_end_matches('.').into() }
+    }
+}
+
+fn precise_number(v: f64) -> String {
     if v != 0.0 && (v.abs() < 1e-4 || v.abs() >= 1e12) { format!("{v:e}") } else { v.to_string() }
+}
+
+fn distribution_range(lo: f64, hi: f64) -> (String, String) {
+    let (a, b) = (distribution_number(lo), distribution_number(hi));
+    // Do not present a non-empty narrow interval as if its boundaries were equal.
+    if lo != hi && a == b { (precise_number(lo), precise_number(hi)) } else { (a, b) }
 }
 
 fn axis_number(v: f64, step: f64) -> String {
@@ -411,7 +432,7 @@ fn axis_number(v: f64, step: f64) -> String {
     } else if v.abs() > 1e12 || v.abs() < 1e-7 {
         format!("{v:.2e}")
     } else if step < 1e-7 {
-        distribution_number(v)
+        precise_number(v)
     } else {
         format_number(v, step)
     }
@@ -441,6 +462,18 @@ mod tests {
         };
         build(&rs, &ChartSpec { x: 0, ys: vec![1, 2], series: None, kind, aggregate: Aggregate::Sum })
             .unwrap()
+    }
+
+    #[test]
+    fn distribution_readouts_hide_float_noise_but_keep_distinct_adjacent_edges() {
+        assert_eq!(
+            distribution_range(21.34400000000001, 36.065000000000005),
+            ("21.344".into(), "36.065".into())
+        );
+        let (lo, hi) = distribution_range(2.0, 2.0_f64.next_up());
+        assert_ne!(lo, hi);
+        assert_eq!(distribution_number(100_000_000.0), "100000000");
+        assert_eq!(distribution_number(f64::MAX), "1.79769313e308");
     }
 
     #[test]

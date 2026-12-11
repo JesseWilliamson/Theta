@@ -11,7 +11,8 @@ scatter and pie have the existing X/Y, series and aggregate controls.
   at 64. Bins are equal-width on the numeric axis, start at the minimum, and
   include the lower edge; only the last bin includes its upper edge too.
   Constant data is one bin. Hover a bin to see its interval, count and share
-  of usable rows. Empty bins have no bar. One numeric column on its own defaults
+  of usable rows. Tooltips use rounded display labels; copied JSON retains full
+  numeric boundaries. Empty bins have no bar. One numeric column on its own defaults
   to a histogram.
 - **Box plot**: choose a numeric **Value** and optionally a **Group** column.
   The horizontal line is the median; the box is the middle 50%. Whiskers use the

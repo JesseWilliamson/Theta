@@ -145,7 +145,12 @@ pub(crate) fn build(rs: &ResultSet, spec: &ChartSpec, bins: Bins) -> Result<Char
         }
         chart.x_range = (lo, hi);
         chart.y_range = (0.0, counts.iter().copied().max().unwrap_or(1) as f64);
-        chart.notes.push(format!("{} bins · {} values", counts.len(), n));
+        chart.notes.push(format!(
+            "{} {} · {} values",
+            counts.len(),
+            if counts.len() == 1 { "bin" } else { "bins" },
+            crate::ticks::format_exact(n as f64),
+        ));
         chart.series.push(Series {
             name: metric.name.clone(),
             points: counts
