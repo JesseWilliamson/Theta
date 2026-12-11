@@ -114,7 +114,10 @@ jobs:
               curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage; then
             echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  appimagetool" | sha256sum --check
             chmod +x appimagetool
-            export APPIMAGETOOL=$PWD/appimagetool
+            # Reuse the verified ELF runtime embedded in the pinned tool. Without
+            # an explicit runtime file the tool downloads a mutable continuous build.
+            head -c "$(./appimagetool --appimage-offset)" appimagetool > appimage-runtime
+            export APPIMAGETOOL=$PWD/appimagetool APPIMAGE_RUNTIME=$PWD/appimage-runtime
           fi
           packaging/linux/package.sh target/${{ matrix.target }}/release/theta ${{ steps.v.outputs.version }} dist
           packaging/linux/deb.sh target/${{ matrix.target }}/release/theta ${{ steps.v.outputs.version }} dist

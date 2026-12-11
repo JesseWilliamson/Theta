@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds theta-<version>-linux-x86_64.tar.gz and, when appimagetool is available, the AppImage.
+# Builds theta-<version>-linux-x86_64.tar.gz and an AppImage when a tool and verified runtime are provided.
 #   packaging/linux/package.sh <theta-binary> <version> <out-dir>
 set -euo pipefail
 bin=$1 version=$2 out=$3
@@ -23,7 +23,7 @@ echo "$out/$name.tar.gz"
 
 # AppImage: the binary loads libvulkan, libxkbcommon, libwayland and fontconfig from the host at
 # run time, so nothing is bundled; it is the same program as the tarball in a single file.
-if [ -n "${APPIMAGETOOL:-}" ]; then
+if [ -n "${APPIMAGETOOL:-}" ] && [ -n "${APPIMAGE_RUNTIME:-}" ]; then
   appdir=$(mktemp -d)/Theta.AppDir
   mkdir -p "$appdir/usr/bin" "$appdir/usr/share/icons/hicolor" "$appdir/usr/share/applications"
   install -m755 "$bin" "$appdir/usr/bin/theta"
@@ -37,6 +37,6 @@ if [ -n "${APPIMAGETOOL:-}" ]; then
 exec "$(dirname "$(readlink -f "$0")")/usr/bin/theta" "$@"
 RUN
   chmod +x "$appdir/AppRun"
-  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --no-appstream "$appdir" "$out/Theta-$version-linux-x86_64.AppImage"
+  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" --runtime-file "$APPIMAGE_RUNTIME" --no-appstream "$appdir" "$out/Theta-$version-linux-x86_64.AppImage"
   echo "$out/Theta-$version-linux-x86_64.AppImage"
 fi
