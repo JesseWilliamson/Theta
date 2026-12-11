@@ -713,30 +713,31 @@
       <div class="section-head">
         <p class="eyebrow"><span class="num">07</span> Download</p>
         <h2 id="download-title">Get the alpha.</h2>
-        <p>Builds are attached to each release on GitHub, with a <code>SHA256SUMS</code> file (check with <code>sha256sum -c SHA256SUMS --ignore-missing</code>). Replace <code>&lt;version&gt;</code> with the release you pick.</p>
+        <p>Pick a release on GitHub and expand <strong>Assets</strong>. The installer names below apply from <code>0.1.0-alpha.12</code>; older releases may only have archives. Compare your download against that release’s <code>SHA256SUMS</code>.</p>
       </div>
 
       <div class="dl-wrap">
         <table class="dl">
           <thead><tr><th scope="col">Platform</th><th scope="col">File</th><th scope="col">Install</th></tr></thead>
           <tbody>
+            <tr data-os="linux"><th scope="row">Debian / Ubuntu x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-linux-amd64.deb</code></td><td>Download the file, then run <code>sudo apt install ./theta-&lt;version&gt;-linux-amd64.deb</code>.</td></tr>
             <tr data-os="linux"><th scope="row">Linux x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-linux-x86_64.tar.gz</code></td><td>Extract and run <code>./install.sh</code> (installs to <code>~/.local</code>).</td></tr>
-            <tr data-os="linux"><th scope="row">Linux x86_64 <span class="mono" style="font-weight:400;color:var(--muted)">AppImage</span><span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-linux-x86_64.AppImage</code></td><td><code>chmod +x</code> and run.</td></tr>
-            <tr data-os="mac-arm"><th scope="row">macOS, Apple Silicon<span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-macos-arm64.zip</code></td><td>Unzip, drag <code>Theta.app</code> to Applications.</td></tr>
-            <tr data-os="mac-intel"><th scope="row">macOS, Intel<span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-macos-x86_64.zip</code></td><td>Unzip, drag <code>Theta.app</code> to Applications.</td></tr>
-            <tr data-os="windows"><th scope="row">Windows x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-windows-x86_64.zip</code></td><td>Unzip and run <code>theta.exe</code>.</td></tr>
+            <tr data-os="linux"><th scope="row">Linux x86_64 <span class="mono" style="font-weight:400;color:var(--muted)">AppImage (if available)</span><span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-linux-x86_64.AppImage</code></td><td><code>chmod +x</code> and run.</td></tr>
+            <tr data-os="mac-arm"><th scope="row">macOS, Apple Silicon<span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-macos-arm64.dmg</code></td><td>Open the disk image and drag <code>Theta.app</code> to Applications.</td></tr>
+            <tr data-os="mac-intel"><th scope="row">macOS, Intel<span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-macos-x86_64.dmg</code></td><td>Open the disk image and drag <code>Theta.app</code> to Applications.</td></tr>
+            <tr data-os="windows"><th scope="row">Windows x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-windows-x86_64-setup.exe</code></td><td>Run the per-user installer. There’s also a portable ZIP.</td></tr>
           </tbody>
         </table>
       </div>
 
       <div class="dl-cta">
-        <a class="btn btn-primary" href="https://github.com/JesseWilliamson/Theta/releases/latest" data-repo="/releases/latest"><svg aria-hidden="true"><use href="#i-download"/></svg>Open the latest release</a>
-        <a class="btn" href="https://github.com/JesseWilliamson/Theta/releases" data-repo="/releases">All releases</a>
+        <a class="btn btn-primary" href="https://github.com/JesseWilliamson/Theta/releases" data-repo="/releases"><svg aria-hidden="true"><use href="#i-download"/></svg>Browse releases</a>
+        <a class="btn" href="https://github.com/JesseWilliamson/Theta/blob/main/docs/INSTALL.md" data-repo="/blob/main/docs/INSTALL.md">Install and update guide</a>
       </div>
 
       <div class="notes">
-        <div><h3>macOS</h3><p>The app is ad-hoc signed but not notarised, so Gatekeeper blocks the first launch. Run <code>xattr -dr com.apple.quarantine /Applications/Theta.app</code>, or open the app once and choose <em>Open Anyway</em> in System Settings, Privacy &amp; Security. Older macOS versions also accept right-click, <em>Open</em>.</p></div>
-        <div><h3>Windows</h3><p>The executable is not code-signed, so SmartScreen warns on first launch. Choose <em>More info</em>, then <em>Run anyway</em>.</p></div>
+        <div><h3>macOS</h3><p>These alpha builds are ad-hoc signed, not notarised. Gatekeeper may block the first launch. Verify your download before deciding whether to open it.</p></div>
+        <div><h3>Windows</h3><p>The alpha installer is unsigned, so SmartScreen may warn. Verify your download before deciding whether to run it.</p></div>
         <div><h3>Linux</h3><p>You need a working Vulkan driver (Mesa, or the proprietary one) plus <code>libxkbcommon</code>, <code>libwayland-client</code>, <code>libxcb</code> and <code>fontconfig</code>. The AppImage uses the ones on your system.</p></div>
       </div>
 
