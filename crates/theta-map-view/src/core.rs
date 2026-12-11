@@ -1072,6 +1072,38 @@ mod tests {
     }
 
     #[test]
+    fn globe_interaction_leaves_flat_camera_unchanged_and_keeps_the_selected_row() {
+        let mut c = core_with(vec![pt(0.0, 18.0, 0), pt(175.0, -5.0, 1)]);
+        c.camera.set_size([900.0, 600.0]);
+        c.camera.pan_by(84.0, -35.0);
+        let flat = c.camera.transform();
+        let globe = c.globe.camera;
+        c.globe.active = true;
+        c.pan_by(120.0, 30.0);
+        c.zoom_by(1.0, [450.0, 300.0]);
+        assert_ne!(c.globe.camera, globe);
+        assert_eq!(c.globe.camera.zoom, 2.0);
+        assert_eq!(c.pointer_coord([450.0, 300.0]), Some(c.globe.camera.center()));
+        c.select_row(Some(1), true);
+        assert!((c.globe.camera.center()[0] - 175.0).abs() < 0.001);
+        c.globe.active = false;
+        assert_eq!(c.camera.transform(), flat);
+        assert_eq!(c.selected_row, Some(1));
+    }
+
+    #[test]
+    fn installing_unknown_coordinates_exits_globe_without_fake_lon_lat() {
+        let mut c = core_with(vec![pt(10.0, 35.0, 0)]);
+        c.globe.active = true;
+        let mut xy = pt(5100.0, 6480.0, 0);
+        xy.feature.srid = None;
+        c.set_features(vec![MapLayer::new("geom", vec![])], vec![xy]);
+        assert_eq!(c.prepared.mode, Mode::Planar);
+        assert!(!c.globe.active);
+        assert!(c.globe.data.geometry.is_empty());
+    }
+
+    #[test]
     fn stale_template_results_are_ignored() {
         let mut c = core_with(vec![pt(0.0, 0.0, 0)]);
         let old = c.tiles.key(TileId { z: 1, x: 0, y: 0 });

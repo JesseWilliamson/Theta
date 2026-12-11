@@ -622,6 +622,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn remembers_selected_height_by_column_name_and_does_not_infer_text_altitude() {
+        use crate::{MapFeature, MapLayer, MapValue};
+        use theta_geo::{Feature, Geometry};
+        let original = MapLayer::new("stations", vec!["altitude_m".into(), "samples".into()]);
+        let source = [MapFeature {
+            feature: Feature::new(Geometry::Point(Some([151.7, -32.9])), Some(4326)),
+            layer: 0,
+            row: 0,
+            label: None,
+            properties: vec![],
+            values: vec![MapValue::Text("missing".into()), MapValue::Num(320.0)],
+        }];
+        let mut globe = Globe::default();
+        globe.install(Arc::default(), true, std::slice::from_ref(&original), &source);
+        assert_eq!(globe.elevation[0], Elevation::Surface);
+        globe.set_elevation(0, &original, Elevation::Bars(1), &source);
+        assert_eq!(globe.max[0], 320.0);
+        let swapped = MapLayer::new("stations", vec!["samples".into(), "altitude_m".into()]);
+        let mut source = source;
+        source[0].values.swap(0, 1);
+        globe.install(Arc::default(), true, &[swapped], &source);
+        assert_eq!(globe.elevation[0], Elevation::Bars(0));
+        assert_eq!(globe.max[0], 320.0);
+    }
+
+    #[test]
     fn baked_land_mesh_is_bounded_and_uses_valid_indices() {
         assert!((7000..10000).contains(&LAND.verts.len()));
         assert!(LAND.triangles.iter().flatten().all(|i| *i < LAND.verts.len()));
