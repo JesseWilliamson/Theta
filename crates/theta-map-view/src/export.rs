@@ -46,12 +46,13 @@ pub fn deck_input(core: &Core, title: &str) -> Result<DeckIn, String> {
     if core.is_empty() {
         return Err("There is nothing on the map to export.".into());
     }
-    let crate::camera::Camera::Geo(view) = core.camera else {
+    let crate::camera::Camera::Geo(view) = &core.camera else {
         return Err("deck.gl needs geographic data. This result has no known SRID, so it cannot be placed on a world map.".into());
     };
     if core.prepared.mode != Mode::Geographic {
         return Err("deck.gl needs geographic data. This result has no known SRID, so it cannot be placed on a world map.".into());
     }
+    let [lon, lat] = view.center();
     let dark = core.ls.dark;
     let mut layers = Vec::new();
     let mut legends: Vec<Legend> = Vec::new();
@@ -100,8 +101,10 @@ pub fn deck_input(core: &Core, title: &str) -> Result<DeckIn, String> {
         layers,
         legends,
         basemap: core.basemap_info.clone(),
-        view: [view.center[0], view.center[1], view.zoom],
-        dark,
+        view: [lon, lat, view.z],
+        // Meridian rotates the map beneath the camera. MapLibre uses the camera heading.
+        bearing: -view.angle.to_degrees(),
+        pitch: view.pitch.to_degrees(),
         title: title.to_string(),
     })
 }
@@ -129,7 +132,7 @@ mod tests {
     }
 
     fn core() -> Core {
-        let mut c = Core::new("http://127.0.0.1:9/{z}/{x}/{y}.png".into());
+        let mut c = Core::new(String::new());
         c.set_features(
             vec![MapLayer::new("a", vec![]), MapLayer { visible: false, ..MapLayer::new("b", vec![]) }],
             vec![
@@ -156,9 +159,23 @@ mod tests {
 
     #[test]
     fn empty_export_is_a_valid_collection() {
-        let c = Core::new("x".into());
+        let c = Core::new(String::new());
         let v: serde_json::Value = serde_json::from_str(&geojson(&c)).unwrap();
         assert_eq!(v["features"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn deck_export_tracks_meridian_camera() {
+        let mut c = core();
+        let crate::camera::Camera::Geo(view) = &mut c.camera else { panic!("geographic features") };
+        view.angle = 45_f64.to_radians();
+        view.pitch = 60_f64.to_radians();
+        let [lon, lat] = view.center();
+        let z = view.z;
+        let deck = deck_input(&c, "map").unwrap();
+        assert_eq!(deck.view, [lon, lat, z]);
+        assert!((deck.bearing + 45.0).abs() < 1e-6);
+        assert!((deck.pitch - 60.0).abs() < 1e-6);
     }
 
     #[test]

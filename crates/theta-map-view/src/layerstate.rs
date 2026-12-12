@@ -1,7 +1,9 @@
 //! The layer model at run time: resolved styles, colour classes, the tile pyramid and the
 //! aggregation results, plus the `Core` methods that keep them consistent.
 
-use crate::agg::{AggDone, AggJob, AggOutput, AggSource, AggView, AggWorker, BinResult, Cluster};
+use crate::agg::{
+    AggDone, AggJob, AggOutput, AggSource, AggView, AggWorker, BinResult, Cluster, HeatPixels, HeatTarget,
+};
 use crate::camera::Transform;
 use crate::core::Core;
 use crate::layers::{ColStat, Coloring, Legend, bins_legend, color_layer, default_rgb, heat_legend, radii};
@@ -24,6 +26,8 @@ pub struct LayerRt {
     pub vertices: usize,
     /// Only point geometry.
     pub only_points: bool,
+    pub kinds: crate::world::Kinds,
+    pub has_names: bool,
     /// The colour classes.
     pub coloring: Coloring,
     /// First slot of the layer (slot = base + class).
@@ -40,10 +44,24 @@ pub struct AggState {
     pub view: AggView,
     /// The result.
     pub out: AggOutput,
+    pub image_target: Option<HeatTarget>,
     /// Heatmap image.
     pub image: Option<Arc<RenderImage>>,
     /// Column used for the legend title of bins.
     pub bin_column: Option<String>,
+}
+
+pub fn to_image(pixels: HeatPixels) -> Option<Arc<RenderImage>> {
+    ImageBuffer::from_raw(pixels.width, pixels.height, pixels.bgra)
+        .map(|b: ImageBuffer<image::Rgba<u8>, Vec<u8>>| Arc::new(RenderImage::new(vec![Frame::new(b)])))
+}
+
+#[derive(PartialEq)]
+struct RequestKey {
+    transform: Transform,
+    size: [f64; 2],
+    target: Option<HeatTarget>,
+    version: u64,
 }
 
 /// Counters for the performance report.
@@ -88,7 +106,7 @@ pub struct LayerState {
     /// Results per layer.
     pub agg: HashMap<usize, AggState>,
     /// What each layer's last request was for.
-    pub agg_req: HashMap<usize, (Transform, [f64; 2], u64)>,
+    agg_req: HashMap<usize, RequestKey>,
     /// Request counter.
     pub seq: u64,
     /// Dark theme (default hues differ).
@@ -262,12 +280,17 @@ impl Core {
         let nl = self.layers.len();
         let mut feats = vec![0usize; nl];
         let mut verts = vec![0usize; nl];
-        let mut non_points = vec![false; nl];
+        let mut geometry = vec![crate::world::Kinds::default(); nl];
+        let mut names = vec![false; nl];
         for f in self.prepared.features.iter() {
             if f.layer < nl {
                 feats[f.layer] += 1;
                 verts[f.layer] += f.vertices;
-                non_points[f.layer] |= f.kinds.lines || f.kinds.polygons;
+                let k = &mut geometry[f.layer];
+                k.points |= f.kinds.points;
+                k.lines |= f.kinds.lines;
+                k.polygons |= f.kinds.polygons;
+                names[f.layer] |= self.source[f.src].label.as_ref().is_some_and(|s| !s.is_empty());
             }
         }
         self.ls.class_of = vec![0; n];
@@ -277,40 +300,69 @@ impl Core {
         let mut rt = Vec::with_capacity(nl);
         let mut base = 0;
         for li in 0..nl {
-            let only_points = !non_points[li];
+            let kinds = geometry[li];
+            let only_points = !kinds.lines && !kinds.polygons;
             let columns = self.layers[li].columns.clone();
             let defaults = self.ls.defaults.clone();
             if self.layers[li].style.is_none() {
                 self.ls.auto_style[li] = true;
             }
-            let st = self
-                .layers[li]
+            let st = self.layers[li]
                 .style
                 .get_or_insert_with(|| LayerStyle::automatic_with(feats[li], only_points, &defaults));
             st.sanitize(&columns);
             let st = st.clone();
-            let coloring = color_layer(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.class_of);
+            let coloring =
+                color_layer(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.class_of);
             radii(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.radius_of);
             let by = match st.kind {
                 LayerKind::Arcs => st.arcs.width_by.as_ref(),
                 _ => st.lines.width_by.as_ref(),
             };
-            crate::layers::widths(by, st.stroke_width + 0.5, li, &columns, &self.prepared, &self.source, &mut self.ls.width_of);
+            crate::layers::widths(
+                by,
+                st.stroke_width + 0.5,
+                li,
+                &columns,
+                &self.prepared,
+                &self.source,
+                &mut self.ls.width_of,
+            );
             let slots = coloring.colors.len().max(1);
-            let tiled = st.kind.can_tile()
-                && tiling_enabled(&st.tiling, feats[li], verts[li]);
-            rt.push(LayerRt { features: feats[li], vertices: verts[li], only_points, coloring, base_slot: base, tiled });
+            let tiled = st.kind.can_tile() && tiling_enabled(&st.tiling, feats[li], verts[li]);
+            rt.push(LayerRt {
+                features: feats[li],
+                vertices: verts[li],
+                only_points,
+                kinds,
+                has_names: names[li],
+                coloring,
+                base_slot: base,
+                tiled,
+            });
             base += slots;
         }
         self.ls.n_slots = base.max(1);
         self.ls.rt = rt;
     }
 
-    /// Edit the style of `layer`; everything derived from it is recomputed.
+    /// Update the edited layer without classifying every feature for preview-only changes.
     pub fn update_style(&mut self, layer: usize, edit: impl FnOnce(&mut LayerStyle)) {
         let Some(l) = self.layers.get_mut(layer) else { return };
         let Some(st) = l.style.as_mut() else { return };
+        let before = st.clone();
         edit(st);
+        st.sanitize(&l.columns);
+        if before == *st {
+            return;
+        }
+        let recalculate = before.kind != st.kind
+            || before.color != st.color
+            || before.points != st.points
+            || before.lines != st.lines
+            || before.arcs != st.arcs
+            || before.stroke_width != st.stroke_width
+            || before.tiling != st.tiling;
         if let Some(a) = self.ls.auto_style.get_mut(layer) {
             *a = false;
         }
@@ -318,8 +370,10 @@ impl Core {
             *v += 1;
         }
         self.ls.agg_req.remove(&layer);
-        self.ls.last_plan.clear();
-        self.apply_styles();
+        if recalculate {
+            self.ls.last_plan.clear();
+            self.apply_styles();
+        }
     }
 
     /// Absorb a built tile; true when it belongs to the current data.
@@ -334,18 +388,21 @@ impl Core {
 
     /// Absorb an aggregation result; true when it should be shown.
     pub fn accept_agg(&mut self, d: AggDone) -> bool {
-        if d.generation != self.ls.generation || d.layer >= self.layers.len() {
+        if d.generation != self.ls.generation || self.ls.style_version.get(d.layer) != Some(&d.version) {
             return false;
         }
         self.ls.perf.last_agg_ms = d.millis;
         let kind = self.kind(d.layer);
-        let image = match &d.out {
-            AggOutput::Heat(h) => ImageBuffer::from_raw(h.w as u32, h.h as u32, h.bgra.clone())
-                .map(|b: ImageBuffer<image::Rgba<u8>, Vec<u8>>| Arc::new(RenderImage::new(vec![Frame::new(b)]))),
-            _ => None,
+        let (image_target, image) = if let Some((target, projected)) = d.projected {
+            (Some(target), to_image(projected))
+        } else {
+            (None, None)
         };
         let bin_column = self.style(d.layer).bins.column.clone();
-        if let Some(old) = self.ls.agg.insert(d.layer, AggState { kind, view: d.view, out: d.out, image, bin_column })
+        if let Some(old) = self
+            .ls
+            .agg
+            .insert(d.layer, AggState { kind, view: d.view, out: d.out, image_target, image, bin_column })
             && let Some(img) = old.image
         {
             self.ls.retired.push(img);
@@ -354,16 +411,24 @@ impl Core {
     }
 
     /// Queue an aggregation for `layer` unless the last request already covers this view.
-    pub fn request_agg(&mut self, layer: usize, view: AggView) {
+    pub fn request_agg(&mut self, layer: usize, view: AggView, target: Option<HeatTarget>) {
         let ver = self.ls.style_version.get(layer).copied().unwrap_or(0);
-        let key = (view.transform, view.size, ver);
+        let key = RequestKey { transform: view.transform, size: view.size, version: ver, target };
         if self.ls.agg_req.get(&layer) == Some(&key) {
             return;
         }
         let Some(source) = self.ls.agg_source.clone() else { return };
         self.ls.agg_req.insert(layer, key);
         self.ls.seq += 1;
-        let job = AggJob { layer, source, style: self.style(layer).clone(), view, seq: self.ls.seq };
+        let job = AggJob {
+            layer,
+            source,
+            style: self.style(layer).clone(),
+            view,
+            target,
+            version: ver,
+            seq: self.ls.seq,
+        };
         self.ls.agg_worker.submit(job);
     }
 
@@ -383,26 +448,23 @@ impl Core {
             if !l.visible {
                 continue;
             }
-            if self.globe.active {
-                // The globe paints the original features in the same colour slots as
-                // the flat map, but it does not paint flat density grids or bins.
-                out.extend(self.ls.rt[i].coloring.legend.clone());
-                continue;
-            }
             let st = self.style(i);
             match st.kind {
-                LayerKind::Auto | LayerKind::Points => out.extend(self.ls.rt[i].coloring.legend.clone()),
+                LayerKind::Auto
+                | LayerKind::Points
+                | LayerKind::Clusters
+                | LayerKind::Lines
+                | LayerKind::Arcs => out.extend(self.ls.rt[i].coloring.legend.clone()),
                 LayerKind::Heatmap => out.push(heat_legend(&st.heatmap, st.heatmap.weight.as_deref())),
                 LayerKind::Hexagons | LayerKind::Grid => {
-                    if let Some(AggState { out: AggOutput::Bins(b), kind, bin_column, .. }) = self.ls.agg.get(&i)
+                    if let Some(AggState { out: AggOutput::Bins(b), kind, bin_column, .. }) =
+                        self.ls.agg.get(&i)
                         && *kind == st.kind
                     {
                         out.push(bins_legend(b, bin_column.as_deref()));
                     }
                 }
-                LayerKind::Lines => out.extend(self.ls.rt[i].coloring.legend.clone()),
-                LayerKind::Arcs => out.extend(self.ls.rt[i].coloring.legend.clone()),
-                LayerKind::Clusters | LayerKind::Labels => {}
+                LayerKind::Labels => {}
             }
         }
         out
@@ -418,8 +480,7 @@ impl Core {
 
     /// A line describing the hexagon or grid cell under `p`, e.g. "Sum 1,234 · 56 features".
     pub fn bin_hover(&self, p: [f64; 2]) -> Option<String> {
-        let t = self.camera.transform();
-        let w = t.invert(p);
+        let w = self.pointer_world(p)?;
         for (i, l) in self.layers.iter().enumerate().rev() {
             if !l.visible || !matches!(self.kind(i), LayerKind::Hexagons | LayerKind::Grid) {
                 continue;
@@ -444,12 +505,13 @@ impl Core {
 
     /// The cluster circle under `p` (screen px), topmost first. Single points report their feature.
     pub fn cluster_under(&self, p: [f64; 2]) -> Option<(usize, Cluster)> {
-        let t = self.camera.transform();
         for (i, l) in self.layers.iter().enumerate().rev() {
             if !l.visible || self.kind(i) != LayerKind::Clusters {
                 continue;
             }
-            let Some(AggState { out: AggOutput::Clusters(cl), kind: LayerKind::Clusters, view, .. }) = self.ls.agg.get(&i) else {
+            let Some(AggState { out: AggOutput::Clusters(cl), kind: LayerKind::Clusters, view, .. }) =
+                self.ls.agg.get(&i)
+            else {
                 continue;
             };
             let mut best: Option<(f64, &Cluster)> = None;
@@ -459,10 +521,15 @@ impl Core {
                     if c.xy[0] < rect.min[0] - 0.01 || c.xy[0] > rect.max[0] + 0.01 {
                         continue;
                     }
-                    let s = t.apply([c.xy[0] + k, c.xy[1]]);
-                    let d = (s[0] - p[0]).hypot(s[1] - p[1]);
-                    if d <= f64::from(crate::agg::cluster_radius(c.count)) + 2.0 && best.is_none_or(|b| d < b.0) {
-                        best = Some((d, c));
+                    let Some(s) = self.project_world([c.xy[0] + k, c.xy[1]]) else { continue };
+                    let hit = if c.count == 1 {
+                        self.on_marker(c.feature as usize, s, p)
+                    } else {
+                        (s[0] - p[0]).hypot(s[1] - p[1])
+                            <= f64::from(crate::agg::cluster_radius(c.count)) + 2.
+                    };
+                    if hit && best.is_none_or(|(y, prev)| (s[1], c.feature) > (y, prev.feature)) {
+                        best = Some((s[1], c));
                     }
                 }
             }
@@ -487,7 +554,8 @@ impl Core {
     /// Fly to frame a cluster's points.
     pub fn zoom_to_cluster(&mut self, c: &Cluster) {
         let size = self.camera.size();
-        let mut target = crate::camera::Camera::fit_boxes(self.prepared.mode, std::iter::once(c.bbox), size, 90.0);
+        let mut target =
+            crate::camera::Camera::fit_boxes(self.prepared.mode, std::iter::once(c.bbox), size, 90.0);
         // Identical points would zoom to the camera limit; two levels in is a useful step.
         if c.bbox.width() == 0.0 && c.bbox.height() == 0.0 {
             let mid = [size[0] / 2.0, size[1] / 2.0];

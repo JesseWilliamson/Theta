@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 /// A named palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PaletteId {
+    /// Cool blue through pale gold to hot red.
+    Thermal,
     /// Perceptually uniform, dark purple to yellow.
     Viridis,
     /// Black to cream through purple and orange.
@@ -23,6 +25,10 @@ pub enum PaletteId {
     Tableau10,
 }
 
+const THERMAL: &[[u8; 3]] = &[
+    [37, 83, 198], [57, 143, 231], [119, 204, 244], [187, 233, 242],
+    [255, 241, 200], [255, 186, 107], [251, 115, 66], [238, 55, 58], [179, 21, 57],
+];
 const VIRIDIS: &[[u8; 3]] = &[
     [68, 1, 84],
     [72, 40, 120],
@@ -90,7 +96,8 @@ pub const OTHER_GREY: [u8; 3] = [140, 140, 148];
 
 impl PaletteId {
     /// Every palette, in menu order.
-    pub const ALL: [PaletteId; 6] = [
+    pub const ALL: [PaletteId; 7] = [
+        PaletteId::Thermal,
         PaletteId::Viridis,
         PaletteId::Magma,
         PaletteId::Cividis,
@@ -102,6 +109,7 @@ impl PaletteId {
     /// Menu label.
     pub fn label(self) -> &'static str {
         match self {
+            PaletteId::Thermal => "Thermal",
             PaletteId::Viridis => "Viridis",
             PaletteId::Magma => "Magma",
             PaletteId::Cividis => "Cividis",
@@ -118,6 +126,7 @@ impl PaletteId {
 
     fn stops(self) -> &'static [[u8; 3]] {
         match self {
+            PaletteId::Thermal => THERMAL,
             PaletteId::Viridis => VIRIDIS,
             PaletteId::Magma => MAGMA,
             PaletteId::Cividis => CIVIDIS,

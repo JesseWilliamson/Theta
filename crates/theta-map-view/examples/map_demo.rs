@@ -1,12 +1,12 @@
 //! Interactive demo of the map viewer.
 //!
 //!     cargo run -p theta-map-view --example map_demo -- [--theme "Theta Light"]
-//!         [--cities | --planar | --utm | --mixed | --stress N | --points N | --polys N] [--select ROW]
+//!         [--empty | --cities | --planar | --utm | --mixed | --stress N | --points N | --polys N] [--select ROW]
 //!         [--kind auto|points|heatmap|hexagons|grid|clusters] [--color-by COLUMN] [--tiles on|off]
 //!         [--boundaries] [--bin-value sum|mean|count] [--simplify off|vw]
 //!
 //! `THETA_WINDOW_SIZE=WxH` sets the window size, like the app. `THETA_TILE_URL_OVERRIDE`
-//! replaces the tile URL template (point it at an unreachable host to see offline behaviour).
+//! selects a local or HTTPS vector PMTiles archive.
 
 #![allow(clippy::field_reassign_with_default)]
 

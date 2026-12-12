@@ -2,21 +2,19 @@
 //!
 //! All pure functions over a [`PointSet`] (one representative point per feature: the point
 //! itself, or the centre of a line's or polygon's box) so they can run on a worker thread
-//! and be tested without a window. The expensive part of each is done once per zoom level
-//! and cached by the worker (`FineGrid`, cluster levels), so panning at a zoom is cheap.
+//! and be tested without a window. The worker caches heat indices across all zoom
+//! levels and cluster results at half-octave intervals.
 
 use crate::camera::Transform;
 use crate::classify;
 use crate::model::MapFeature;
+use crate::projection::Surface;
 use crate::style::{BinOptions, BinValue, HeatmapOptions, LayerStyle};
 use crate::world::{Part, Prepared, for_each_part};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use theta_geo::{BBox, Coord};
-
-/// Raster pixels per two screen pixels' worth: the heatmap is computed at half resolution.
-pub const HEAT_RES: f64 = 2.0;
 
 /// Representative points of one layer's features.
 #[derive(Clone, Debug, Default)]
@@ -75,75 +73,238 @@ pub struct AggView {
 
 // ---- heatmap -------------------------------------------------------------------------
 
-/// Points pre-binned into cells of about one pixel at an integer zoom level.
-#[derive(Clone, Debug)]
-pub struct FineGrid {
-    /// Cell side in world units.
-    pub cell: f64,
-    /// Occupied cells sorted by `(cx, cy)`, with summed weight.
-    pub bins: Vec<Bin>,
+#[derive(Clone, Copy)]
+struct Sample {
+    xy: Coord,
+    weight: f32,
 }
 
-/// One occupied fine cell.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bin {
-    /// Cell column.
-    pub cx: i32,
-    /// Cell row.
-    pub cy: i32,
-    /// Summed weight (1 per point when unweighted).
-    pub w: f32,
+/// A camera-independent tree shared by the live view and the precision pass.
+/// Each branch stores a weighted centre, so collapsing a dense neighbourhood
+/// preserves its mass and first moment as the camera moves.
+pub struct HeatIndex {
+    points: Vec<Sample>,
+    nodes: Vec<HeatNode>,
+}
+
+struct HeatNode {
+    bounds: BBox,
+    centre: Sample,
+    points: std::ops::Range<usize>,
+    children: Option<[usize; 2]>,
+}
+
+impl HeatIndex {
+    pub fn new(set: &PointSet, weights: Option<&[f32]>) -> Self {
+        let points = set
+            .xy
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &xy)| {
+                let weight = weights.map_or(1., |w| w[i]);
+                (weight.is_finite() && weight > 0.).then_some(Sample { xy, weight })
+            })
+            .collect();
+        let mut index = Self { points, nodes: Vec::new() };
+        if !index.points.is_empty() {
+            index.build(0, index.points.len());
+        }
+        index
+    }
+
+    fn build(&mut self, start: usize, end: usize) -> usize {
+        let points = &mut self.points[start..end];
+        let first = points[0].xy;
+        let mut bounds = BBox { min: first, max: first };
+        let mut sum = [0.; 2];
+        let mut mass = 0.;
+        for &Sample { xy, weight } in points.iter() {
+            bounds = bounds.union(BBox { min: xy, max: xy });
+            mass += f64::from(weight);
+            for axis in 0..2 {
+                sum[axis] += (xy[axis] - first[axis]) * f64::from(weight);
+            }
+        }
+        let xy = [first[0] + sum[0] / mass, first[1] + sum[1] / mass];
+        let centre = Sample { xy, weight: mass as f32 };
+        let children = if points.len() > 16 && bounds.min != bounds.max {
+            let axis = usize::from(bounds.width() < bounds.height());
+            let mid = points.len() / 2;
+            points.select_nth_unstable_by(mid, |a, b| a.xy[axis].total_cmp(&b.xy[axis]));
+            Some([self.build(start, start + mid), self.build(start + mid, end)])
+        } else {
+            None
+        };
+        self.nodes.push(HeatNode { bounds, centre, points: start..end, children });
+        self.nodes.len() - 1
+    }
+
+    fn visit(
+        &self,
+        visible: impl Fn(BBox) -> bool,
+        tolerance: f64,
+        budget: usize,
+        cancel: &dyn Fn() -> bool,
+        mut emit: impl FnMut(Sample),
+    ) -> Option<()> {
+        let Some(root) = self.nodes.len().checked_sub(1) else { return Some(()) };
+        if !visible(self.nodes[root].bounds) {
+            return Some(());
+        }
+        let mut stack = vec![(root, budget)];
+        let mut count = 0usize;
+        while let Some((i, budget)) = stack.pop() {
+            count += 1;
+            if count.is_multiple_of(2048) && cancel() {
+                return None;
+            }
+            let n = &self.nodes[i];
+            if budget <= 1 || n.bounds.width().max(n.bounds.height()) <= tolerance {
+                emit(n.centre);
+            } else if let Some([a, b]) = n.children {
+                // Spend the whole budget on the visible side when zoomed in.
+                let left = visible(self.nodes[a].bounds);
+                let right = visible(self.nodes[b].bounds);
+                let share = if left && right { budget / 2 } else { budget };
+                if left {
+                    stack.push((a, share));
+                }
+                if right {
+                    stack.push((b, share));
+                }
+            } else if n.points.len() <= budget {
+                for p in &self.points[n.points.clone()] {
+                    emit(*p);
+                }
+            } else {
+                emit(n.centre);
+            }
+        }
+        Some(())
+    }
 }
 
 fn cell_index(v: f64, cell: f64) -> i32 {
     (v / cell).floor().clamp(-1.0e9, 1.0e9) as i32
 }
 
-/// Bin `pts` for zoom `level`: O(n) to key plus one sort. NaN weights count as zero.
-pub fn fine_grid(pts: &PointSet, w: Option<&[f32]>, level: i32) -> FineGrid {
-    let level = level.clamp(-30, 30);
-    let cell = 2f64.powi(-level);
-    let mut v: Vec<Bin> = pts
-        .xy
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            let wt = w.map_or(1.0, |w| if w[i].is_nan() { 0.0 } else { w[i] });
-            Bin { cx: cell_index(c[0], cell), cy: cell_index(c[1], cell), w: wt }
-        })
-        .collect();
-    v.sort_unstable_by_key(|b| (b.cx, b.cy));
-    let mut bins: Vec<Bin> = Vec::with_capacity(v.len() / 2 + 1);
-    for b in v {
-        match bins.last_mut() {
-            Some(l) if l.cx == b.cx && l.cy == b.cy => l.w += b.w,
-            _ => bins.push(b),
-        }
-    }
-    FineGrid { cell, bins }
-}
-
-/// The computed heatmap image.
+/// Keep the scalar field separate from the colour ramp. Sampling pre-coloured
+/// cells mixes transparent black into the edges and loses intermediate colours.
 #[derive(Clone, Debug)]
 pub struct HeatRaster {
-    /// Width in raster px.
     pub w: usize,
-    /// Height in raster px.
     pub h: usize,
-    /// Premultiplied BGRA, row-major.
-    pub bgra: Vec<u8>,
-    /// World coordinates of the raster's top-left corner.
-    pub origin: Coord,
-    /// World size of one raster px.
-    pub px_world: [f64; 2],
-    /// The density that mapped to the top of the ramp.
-    #[cfg_attr(not(test), allow(dead_code))]
+    density: Vec<f32>,
+    ramp: Vec<[u8; 4]>,
+    step: f64,
+    #[cfg(test)]
     pub max_density: f32,
+}
+
+impl HeatRaster {
+    fn sample(&self, [x, y]: Coord) -> [u8; 4] {
+        let (u, v) = (x / self.step, y / self.step);
+        if !(0.0..self.w as f64).contains(&u) || !(0.0..self.h as f64).contains(&v) {
+            return [0; 4];
+        }
+        let (u, v) = ((u - 0.5).max(0.), (v - 0.5).max(0.));
+        let (x0, y0) = (u as usize, v as usize);
+        let (x1, y1) = ((x0 + 1).min(self.w - 1), (y0 + 1).min(self.h - 1));
+        let (dx, dy) = (u.fract() as f32, v.fract() as f32);
+        let row = |y: usize| self.density[y * self.w + x0] * (1. - dx) + self.density[y * self.w + x1] * dx;
+        let d = row(y0) * (1. - dy) + row(y1) * dy;
+        self.ramp[(d.round() as usize).min(self.ramp.len() - 1)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeatTarget {
+    pub transform: Transform,
+    pub surface: Option<Surface>,
+    pub size: Coord,
+    pub scale_factor: f64,
+}
+
+pub struct HeatPixels {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+impl HeatTarget {
+    fn screen(self, world: Coord) -> Option<Coord> {
+        self.surface.map_or_else(|| Some(self.transform.apply(world)), |s| s.project(world))
+    }
+
+    /// Zoomed into a small patch of the globe, restrict preview work to
+    /// nearby branches. A view that includes sky falls back to the globe.
+    fn globe_patch(self, padding: f64) -> Option<BBox> {
+        let s = self.surface?;
+        let center = self.transform.center;
+        let mut b = BBox { min: center, max: center };
+        for i in 0..=4 {
+            for j in 0..=4 {
+                let point = |axis: usize, t| (self.size[axis] + 2. * padding) * f64::from(t) / 4. - padding;
+                let mut xy = s.unproject([point(0, i), point(1, j)])?;
+                xy[0] += (center[0] - xy[0]).round();
+                b = b.union(BBox { min: xy, max: xy });
+            }
+        }
+        Some(b)
+    }
+
+    pub fn render(
+        self,
+        index: &HeatIndex,
+        view: &AggView,
+        style: &LayerStyle,
+        live: bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<HeatPixels> {
+        let field = screen_density(index, view, self, &style.heatmap, style.opacity, live, cancel)?;
+        self.project(&field, if live { 196_608. } else { 16_777_216. }, cancel)
+    }
+
+    fn project(self, field: &HeatRaster, max_samples: f64, cancel: &dyn Fn() -> bool) -> Option<HeatPixels> {
+        let [w, h] = self.size;
+        let scale = self.scale_factor.min((max_samples / (w * h)).sqrt());
+        let width = (w * scale).round().max(1.) as u32;
+        let height = (h * scale).round().max(1.) as u32;
+        let mut bgra = vec![0; width as usize * height as usize * 4];
+        let dx = w / f64::from(width);
+        let dy = h / f64::from(height);
+        for (y, row) in bgra.chunks_exact_mut(width as usize * 4).enumerate() {
+            if y % 16 == 0 && cancel() {
+                return None;
+            }
+            let py = (y as f64 + 0.5) * dy;
+            for (i, chunk) in row.as_chunks_mut::<4>().0.chunks_mut(64).enumerate() {
+                let p = |j: usize| [((i * 64 + j) as f64 + 0.5) * dx, py];
+                for (j, pixel) in chunk.iter_mut().enumerate() {
+                    *pixel = field.sample(p(j));
+                }
+                // Only test the globe silhouette where a kernel can
+                // cross the horizon. Interior spans need no inverse map.
+                if let Some(s) = self.surface
+                    && chunk.iter().any(|v| v[3] > 0)
+                    && (s.unproject(p(0)).is_none() || s.unproject(p(chunk.len() - 1)).is_none())
+                {
+                    for (j, pixel) in chunk.iter_mut().enumerate() {
+                        if pixel[3] > 0 && s.unproject(p(j)).is_none() {
+                            *pixel = [0; 4];
+                        }
+                    }
+                }
+            }
+        }
+        Some(HeatPixels { width, height, bgra })
+    }
 }
 
 fn gaussian_kernel(sigma: f64) -> Vec<f32> {
     let half = (sigma * 3.0).ceil().max(1.0) as isize;
-    let mut k: Vec<f32> = (-half..=half).map(|i| (-((i * i) as f64) / (2.0 * sigma * sigma)).exp() as f32).collect();
+    let mut k: Vec<f32> =
+        (-half..=half).map(|i| (-((i * i) as f64) / (2.0 * sigma * sigma)).exp() as f32).collect();
     let sum: f32 = k.iter().sum();
     k.iter_mut().for_each(|x| *x /= sum);
     k
@@ -161,104 +322,166 @@ fn blur(src: &[f32], w: usize, h: usize, kernel: &[f32], cancel: &dyn Fn() -> bo
         if row.iter().all(|v| *v == 0.0) {
             continue;
         }
-        for x in 0..w {
-            let mut a = 0.0;
-            for (ki, kv) in kernel.iter().enumerate() {
-                let sx = x as isize + ki as isize - half;
-                if sx >= 0 && (sx as usize) < w {
-                    a += row[sx as usize] * kv;
-                }
+        let dst = &mut tmp[y * w..(y + 1) * w];
+        for (x, &weight) in row.iter().enumerate().filter(|(_, v)| **v != 0.) {
+            let start = x.saturating_sub(half as usize);
+            let end = (x + half as usize + 1).min(w);
+            let offset = start + half as usize - x;
+            for (d, k) in dst[start..end].iter_mut().zip(&kernel[offset..]) {
+                *d += weight * k;
             }
-            tmp[y * w + x] = a;
         }
     }
+    // Accumulate whole rows so the vertical pass reads contiguous memory.
     let mut out = vec![0f32; w * h];
-    for x in 0..w {
-        if x % 32 == 0 && cancel() {
+    for (y, row) in tmp.chunks_exact(w).enumerate() {
+        if y % 16 == 0 && cancel() {
             return None;
         }
-        for y in 0..h {
-            let mut a = 0.0;
-            for (ki, kv) in kernel.iter().enumerate() {
-                let sy = y as isize + ki as isize - half;
-                if sy >= 0 && (sy as usize) < h {
-                    a += tmp[sy as usize * w + x] * kv;
+        if row.iter().all(|v| *v == 0.) {
+            continue;
+        }
+        for (i, &k) in kernel.iter().enumerate() {
+            let dy = (y + i) as isize - half;
+            if (0..h as isize).contains(&dy) {
+                let start = dy as usize * w;
+                for (d, v) in out[start..start + w].iter_mut().zip(row) {
+                    *d += v * k;
                 }
             }
-            out[y * w + x] = a;
         }
     }
     Some(out)
 }
 
-/// Map a normalised density to a premultiplied BGRA pixel (transparent below `threshold`).
+/// GPUI applies the image alpha during compositing. Premultiplying here too
+/// darkens translucent colours and leaves a grey ring around each hotspot.
 pub fn heat_color(t: f32, o: &HeatmapOptions, opacity: f32) -> [u8; 4] {
-    let t = t.clamp(0.0, 1.0);
-    if t <= o.threshold || t <= 0.0 {
+    let t = ((t - o.threshold) / (1. - o.threshold)).clamp(0., 1.);
+    if t <= 0. || opacity <= 0. {
         return [0; 4];
     }
-    // Fade in over the first part of the ramp so the edge of a hot spot is soft, not a contour
-    // (and ramps that start near black do not leave a dark ring on a dark map).
-    let a = (((t - o.threshold) / 0.4).clamp(0.0, 1.0)).powf(1.2) * 0.92 * opacity;
+    let x = (t / 0.32).min(1.);
+    let alpha = x * x * (3. - 2. * x) * (0.86 + 0.10 * t) * opacity;
     let [r, g, b] = o.palette.sample(t, o.reversed);
-    let p = |c: u8| (f32::from(c) * a).round() as u8;
-    [p(b), p(g), p(r), (a * 255.0).round() as u8]
+    [b, g, r, (alpha * 255.).round() as u8]
 }
 
-/// Gaussian kernel density of `fine` in screen space, at half the viewport resolution.
-/// `None` when `cancel` fired.
-pub fn kde(fine: &FineGrid, view: &AggView, o: &HeatmapOptions, opacity: f32, cancel: &dyn Fn() -> bool) -> Option<HeatRaster> {
-    let (rw, rh) = ((view.size[0] / HEAT_RES).ceil().max(1.0) as usize, (view.size[1] / HEAT_RES).ceil().max(1.0) as usize);
+#[cfg(test)]
+pub fn kde(
+    index: &HeatIndex,
+    view: &AggView,
+    o: &HeatmapOptions,
+    opacity: f32,
+    cancel: &dyn Fn() -> bool,
+) -> Option<HeatRaster> {
+    let target = HeatTarget { transform: view.transform, size: view.size, surface: None, scale_factor: 1. };
+    screen_density(index, view, target, o, opacity, false, cancel)
+}
+
+/// Project centres first so the radius stays in screen pixels through pitch,
+/// rotation and changes in globe curvature. The separable Gaussian runs on
+/// a finer lattice for narrow kernels. Colour is evaluated at display scale.
+fn screen_density(
+    index: &HeatIndex,
+    view: &AggView,
+    source: HeatTarget,
+    o: &HeatmapOptions,
+    opacity: f32,
+    live: bool,
+    cancel: &dyn Fn() -> bool,
+) -> Option<HeatRaster> {
+    let step = if live {
+        // Bound the preview cost in screen space. Only sampling density
+        // changes with quality, never the positions or kernel radius.
+        (view.size[0] * view.size[1] / 80_000.).sqrt().max(2.)
+    } else {
+        (f64::from(o.radius_px) / 8.).clamp(1., 2.)
+    };
+    let (rw, rh) =
+        ((view.size[0] / step).ceil().max(1.0) as usize, (view.size[1] / step).ceil().max(1.0) as usize);
     let sigma_screen = f64::from(o.radius_px) / 2.0;
-    let sigma = (sigma_screen / HEAT_RES).max(0.5);
-    let margin = sigma_screen * 3.0;
-    let t = &view.transform;
-    let mut acc = vec![0f32; rw * rh];
-    let mw = margin / t.scale[0].abs().max(1e-300);
-    for (k, r) in &view.copies {
-        let k = *k;
-        let (x0, x1) = (cell_index(r.min[0] - mw, fine.cell), cell_index(r.max[0] + mw, fine.cell));
-        let (y0, y1) = (cell_index(r.min[1] - mw, fine.cell), cell_index(r.max[1] + mw, fine.cell));
-        let start = fine.bins.partition_point(|b| b.cx < x0);
-        for (n, b) in fine.bins[start..].iter().enumerate() {
-            if b.cx > x1 {
-                break;
+    let sigma = (sigma_screen / step).max(0.5);
+    // Include the kernel outside the viewport so panning past a point
+    // gradually reveals its influence before the point itself enters.
+    let kernel = gaussian_kernel(sigma);
+    let pad = kernel.len() / 2;
+    let (w, h) = (rw + 2 * pad, rh + 2 * pad);
+    let margin = (pad + 1) as f64 * step;
+    let mut acc = vec![0f32; w * h];
+    let scale = view.transform.scale[0].abs().max(1e-300);
+    let mw = margin / scale;
+    let tolerance = if live { (sigma_screen * 0.25).min(6.) } else { 0.5 } / scale;
+    let budget = if !live {
+        usize::MAX
+    } else if source.surface.is_some() {
+        16_384
+    } else {
+        65_536
+    };
+    let patch = if live { source.globe_patch(margin) } else { None };
+    for &(k, mut area) in &view.copies {
+        if cancel() {
+            return None;
+        }
+        area.min = area.min.map(|v| v - mw);
+        area.max = area.max.map(|v| v + mw);
+        let visible = |mut b: BBox| {
+            if let Some(patch) = patch {
+                let shift = (patch.center()[0] - b.center()[0]).round();
+                b.min[0] += shift;
+                b.max[0] += shift;
+                return patch.intersects(&b);
             }
-            if n % 65536 == 0 && cancel() {
-                return None;
+            area.intersects(&b)
+        };
+        index.visit(visible, tolerance, budget, cancel, |p| {
+            let Some(s) = source.screen([p.xy[0] + k, p.xy[1]]) else { return };
+            if s[0] < -margin
+                || s[1] < -margin
+                || s[0] > view.size[0] + margin
+                || s[1] > view.size[1] + margin
+            {
+                return;
             }
-            if b.cy < y0 || b.cy > y1 || b.w == 0.0 {
-                continue;
-            }
-            let s = t.apply([(f64::from(b.cx) + 0.5) * fine.cell + k, (f64::from(b.cy) + 0.5) * fine.cell]);
-            let (fx, fy) = (s[0] / HEAT_RES - 0.5, s[1] / HEAT_RES - 0.5);
+            let (fx, fy) = (s[0] / step + pad as f64 - 0.5, s[1] / step + pad as f64 - 0.5);
             let (ix, iy) = (fx.floor(), fy.floor());
             let (ax, ay) = ((fx - ix) as f32, (fy - iy) as f32);
-            for (dx, dy, wt) in [(0, 0, (1.0 - ax) * (1.0 - ay)), (1, 0, ax * (1.0 - ay)), (0, 1, (1.0 - ax) * ay), (1, 1, ax * ay)] {
+            for (dx, dy, wt) in [
+                (0, 0, (1.0 - ax) * (1.0 - ay)),
+                (1, 0, ax * (1.0 - ay)),
+                (0, 1, (1.0 - ax) * ay),
+                (1, 1, ax * ay),
+            ] {
                 let (px, py) = (ix as isize + dx, iy as isize + dy);
-                if px >= 0 && py >= 0 && (px as usize) < rw && (py as usize) < rh {
-                    acc[py as usize * rw + px as usize] += b.w * wt;
+                if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                    acc[py as usize * w + px as usize] += p.weight * wt;
                 }
             }
-        }
+        })?;
     }
-    let dens = blur(&acc, rw, rh, &gaussian_kernel(sigma), cancel)?;
-    let max = dens.iter().copied().fold(0f32, f32::max);
-    let mut bgra = vec![0u8; rw * rh * 4];
-    if max > 0.0 {
-        for (i, d) in dens.iter().enumerate() {
-            let px = heat_color(d / max * o.intensity, o, opacity);
-            bgra[i * 4..i * 4 + 4].copy_from_slice(&px);
-        }
+    let dens = blur(&acc, w, h, &kernel, cancel)?;
+    let rows = dens.chunks_exact(w).skip(pad).take(rh).map(|r| &r[pad..pad + rw]);
+    let max = rows.clone().flatten().copied().fold(0f32, f32::max);
+    // An isolated, unweighted observation stays cool even when there are
+    // no denser neighbourhoods in view. Keep values above 1 until sampling
+    // so interpolation can recover the true edge of a saturated hotspot.
+    let unit_peak = kernel[pad].powi(2);
+    let scale = if o.weight.is_none() { max.max(3.5 * unit_peak) } else { max };
+    const LAST: usize = 4095;
+    let ramp = (0..=LAST).map(|i| heat_color(i as f32 / LAST as f32, o, opacity)).collect();
+    let gain = if scale > 0. { LAST as f32 * o.intensity / scale } else { 0. };
+    let mut density = Vec::with_capacity(rw * rh);
+    for row in rows {
+        density.extend(row.iter().map(|d| d * gain));
     }
-    let origin = t.invert([0.0, 0.0]);
-    let far = t.invert([rw as f64 * HEAT_RES, rh as f64 * HEAT_RES]);
     Some(HeatRaster {
         w: rw,
         h: rh,
-        bgra,
-        origin,
-        px_world: [(far[0] - origin[0]) / rw as f64, (far[1] - origin[1]) / rh as f64],
+        density,
+        ramp,
+        step,
+        #[cfg(test)]
         max_density: max,
     })
 }
@@ -363,7 +586,14 @@ pub fn hex_corners(cell_world: f64, center: Coord) -> [Coord; 6] {
 /// Bin the visible points into hexagons or squares of `o.cell_px` px at the view's scale.
 /// The lattice is anchored at the world origin, so panning never reshuffles membership.
 /// `w` holds the numeric column for Sum/Mean/Min/Max.
-pub fn bin(pts: &PointSet, w: Option<&[f32]>, view: &AggView, hex: bool, o: &BinOptions, cancel: &dyn Fn() -> bool) -> Option<BinResult> {
+pub fn bin(
+    pts: &PointSet,
+    w: Option<&[f32]>,
+    view: &AggView,
+    hex: bool,
+    o: &BinOptions,
+    cancel: &dyn Fn() -> bool,
+) -> Option<BinResult> {
     let scale = view.transform.scale[0].abs();
     let cell_world = f64::from(o.cell_px) / scale;
     let mw = f64::from(o.cell_px) / scale;
@@ -422,7 +652,16 @@ pub fn bin(pts: &PointSet, w: Option<&[f32]>, view: &AggView, hex: bool, o: &Bin
         c.class = classify::class_of(&edges, c.value) as u8;
     }
     let lookup = cells.iter().enumerate().map(|(i, c)| ((c.cx, c.cy), i)).collect();
-    Some(BinResult { hex, cell_world, scale, cells, lookup, edges, colors: o.palette.classes(n, o.reversed), what })
+    Some(BinResult {
+        hex,
+        cell_world,
+        scale,
+        cells,
+        lookup,
+        edges,
+        colors: o.palette.classes(n, o.reversed),
+        what,
+    })
 }
 
 // ---- clusters ------------------------------------------------------------------------
@@ -448,7 +687,12 @@ pub fn cluster_level(scale: f64) -> i32 {
 /// Greedy clustering for `level`: each point joins the first cluster within `radius_px`
 /// (found through a cell grid), else starts one. Deterministic in input order. `None` when
 /// `cancel` fired.
-pub fn cluster(pts: &PointSet, level: i32, radius_px: f64, cancel: &dyn Fn() -> bool) -> Option<Vec<Cluster>> {
+pub fn cluster(
+    pts: &PointSet,
+    level: i32,
+    radius_px: f64,
+    cancel: &dyn Fn() -> bool,
+) -> Option<Vec<Cluster>> {
     let scale = 2f64.powf(f64::from(level) / 2.0);
     let r = radius_px / scale;
     let r2 = r * r;
@@ -520,14 +764,16 @@ pub struct AggJob {
     pub style: LayerStyle,
     /// The view.
     pub view: AggView,
-    /// Request number; results echo it so the panel can tell what they answer.
+    pub target: Option<HeatTarget>,
+    pub version: u64,
+    /// Request number used to cancel superseded work.
     pub seq: u64,
 }
 
 /// What a job produced.
 pub enum AggOutput {
-    /// A heatmap image.
-    Heat(HeatRaster),
+    /// Camera-independent input to live and full-resolution density passes.
+    Heat(Arc<HeatIndex>),
     /// Hexagon or grid cells.
     Bins(BinResult),
     /// Clusters at a level.
@@ -542,6 +788,8 @@ pub struct AggDone {
     pub generation: u64,
     /// The view it was computed for.
     pub view: AggView,
+    pub version: u64,
+    pub projected: Option<(HeatTarget, HeatPixels)>,
     /// The result.
     pub out: AggOutput,
     /// Milliseconds spent computing (for the performance report).
@@ -621,8 +869,8 @@ impl Drop for AggWorker {
     }
 }
 
-/// Data set, layer, weight column, zoom level.
-type FineKey = (u64, usize, Option<usize>, i32);
+/// Data set, layer, weight column.
+type HeatKey = (u64, usize, Option<usize>);
 /// Data set, layer, half-octave level, radius bits.
 type ClusterKey = (u64, usize, i32, u32);
 
@@ -630,12 +878,13 @@ type ClusterKey = (u64, usize, i32, u32);
 struct Caches {
     sets: HashMap<(u64, usize), Arc<PointSet>>,
     weights: HashMap<(u64, usize, usize), Arc<Vec<f32>>>,
-    fine: Vec<(FineKey, Arc<FineGrid>)>,
+    heat: HashMap<HeatKey, Arc<HeatIndex>>,
     clusters: Vec<(ClusterKey, Arc<Vec<Cluster>>)>,
 }
 
 fn worker_loop(shared: Arc<AggShared>) {
     let mut caches = Caches::default();
+    let mut generation = None;
     loop {
         let job = {
             let mut p = shared.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -657,12 +906,24 @@ fn worker_loop(shared: Arc<AggShared>) {
             }
             p.remove(0)
         };
+        if generation != Some(job.source.generation) {
+            caches = Caches::default();
+            generation = Some(job.source.generation);
+        }
         let seq = job.seq;
         let layer = job.layer;
         let cancel = || shared.latest.lock().map_or(true, |l| l.get(&layer) != Some(&seq));
         let started = std::time::Instant::now();
         let Some(out) = run_job(&job, &mut caches, &cancel) else { continue };
+        let projected = if let (Some(target), AggOutput::Heat(index)) = (job.target, &out) {
+            let Some(image) = target.render(index, &job.view, &job.style, false, &cancel) else { continue };
+            Some((target, image))
+        } else {
+            None
+        };
         let done = AggDone {
+            version: job.version,
+            projected,
             layer,
             generation: job.source.generation,
             view: job.view,
@@ -690,36 +951,38 @@ fn run_job(job: &AggJob, c: &mut Caches, cancel: &dyn Fn() -> bool) -> Option<Ag
     let cols = src.columns.get(job.layer).map(Vec::as_slice).unwrap_or(&[]);
     let mut weights_for = |col: Option<usize>| -> Option<Arc<Vec<f32>>> {
         let col = col?;
-        Some(c.weights.entry((gen_, job.layer, col)).or_insert_with(|| Arc::new(weights(&src.features, &src.prepared, &set, col))).clone())
+        Some(
+            c.weights
+                .entry((gen_, job.layer, col))
+                .or_insert_with(|| Arc::new(weights(&src.features, &src.prepared, &set, col)))
+                .clone(),
+        )
     };
     let st = &job.style;
     match st.kind {
         crate::style::LayerKind::Heatmap => {
             let col = column_index(cols, &st.heatmap.weight);
             let w = weights_for(col);
-            let level = job.view.transform.lod_level();
-            let key = (gen_, job.layer, col, level.clamp(-30, 30));
-            let fine = match c.fine.iter().find(|(k, _)| *k == key) {
-                Some((_, f)) => f.clone(),
-                None => {
-                    let f = Arc::new(fine_grid(&set, w.as_deref().map(Vec::as_slice), level));
-                    c.fine.retain(|(k, _)| k.0 == gen_);
-                    if c.fine.len() >= 3 {
-                        c.fine.remove(0);
-                    }
-                    c.fine.push((key, f.clone()));
-                    f
-                }
-            };
-            if cancel() {
-                return None;
-            }
-            kde(&fine, &job.view, &st.heatmap, st.opacity, cancel).map(AggOutput::Heat)
+            let key = (gen_, job.layer, col);
+            c.heat.retain(|k, _| k.1 != job.layer || *k == key);
+            let index = c
+                .heat
+                .entry(key)
+                .or_insert_with(|| Arc::new(HeatIndex::new(&set, w.as_deref().map(Vec::as_slice))));
+            (!cancel()).then(|| AggOutput::Heat(index.clone()))
         }
         crate::style::LayerKind::Hexagons | crate::style::LayerKind::Grid => {
             let col = column_index(cols, &st.bins.column).filter(|_| st.bins.value != BinValue::Count);
             let w = weights_for(col);
-            bin(&set, w.as_deref().map(Vec::as_slice), &job.view, st.kind == crate::style::LayerKind::Hexagons, &st.bins, cancel).map(AggOutput::Bins)
+            bin(
+                &set,
+                w.as_deref().map(Vec::as_slice),
+                &job.view,
+                st.kind == crate::style::LayerKind::Hexagons,
+                &st.bins,
+                cancel,
+            )
+            .map(AggOutput::Bins)
         }
         crate::style::LayerKind::Clusters => {
             let level = cluster_level(job.view.transform.scale[0]);
@@ -752,10 +1015,96 @@ mod tests {
 
     fn view(scale: f64, center: Coord) -> AggView {
         AggView {
-            transform: Transform { half: [200.0, 100.0], center, scale: [scale, scale] },
+            transform: Transform::linear(center, [200.0, 100.0], [scale, scale]),
             size: [400.0, 200.0],
             copies: vec![(0.0, BBox { min: [-1e9, -1e9], max: [1e9, 1e9] })],
         }
+    }
+
+    #[test]
+    fn heat_interpolates_density_before_colour_and_uses_device_pixels() {
+        let source = HeatTarget {
+            transform: Transform::linear([1., 0.5], [2., 1.], [2., 2.]),
+            size: [4., 2.],
+            surface: None,
+            scale_factor: 2.,
+        };
+        let ramp = vec![[0; 4], [0, 255, 0, 255], [255, 0, 0, 255]];
+        let field = HeatRaster { w: 2, h: 1, density: vec![0., 2.], ramp, step: 2., max_density: 1. };
+        let output = source.project(&field, 100., &never).unwrap();
+        assert_eq!((output.width, output.height), (8, 4));
+        // A colour halfway along the ramp cannot be obtained by
+        // interpolating the two endpoint colours in BGRA space.
+        assert_eq!(output.bgra[12..16], [0, 255, 0, 255]);
+        assert!(source.project(&field, 100., &|| true).is_none());
+    }
+
+    #[test]
+    fn globe_heat_centres_on_a_date_line_view_and_leaves_sky_clear() {
+        let mut camera = meridian_map::Camera::new([179., 0.], 2., 0, 15);
+        camera.w = 34;
+        camera.h = 34;
+        let surface = Surface::new(camera);
+        let source = HeatTarget {
+            transform: surface.transform(),
+            surface: Some(surface),
+            size: [34., 34.],
+            scale_factor: 1.,
+        };
+        let view = AggView {
+            transform: source.transform,
+            size: source.size,
+            copies: vec![(0., BBox { min: [0.; 2], max: [1.; 2] })],
+        };
+        let grid = HeatIndex::new(&set(&[[0.002, 0.5]]), None);
+        let field =
+            screen_density(&grid, &view, source, &LayerStyle::default().heatmap, 1., false, &never).unwrap();
+        let pixels = source.project(&field, 2_000., &never).unwrap();
+        let at = |x: usize, y: usize| pixels.bgra[(y * 34 + x) * 4 + 3];
+        assert_eq!(at(0, 0), 0);
+        assert!(at(17, 17) > 0 && at(18, 17) > 0);
+    }
+
+    #[test]
+    fn live_globe_patch_keeps_points_across_the_date_line() {
+        let mut camera = meridian_map::Camera::new([179.9, 0.], 5.8, 0, 15);
+        camera.w = 300;
+        camera.h = 200;
+        let surface = Surface::new(camera);
+        let target = HeatTarget {
+            transform: surface.transform(),
+            surface: Some(surface),
+            size: [300., 200.],
+            scale_factor: 1.,
+        };
+        let view = AggView {
+            transform: target.transform,
+            size: target.size,
+            copies: vec![(0., BBox { min: [0.; 2], max: [1.; 2] })],
+        };
+        let index = HeatIndex::new(&set(&[[0.0001, 0.5]]), None);
+        let patch = target.globe_patch(55.).unwrap();
+        assert!(patch.max[0] > 1. && patch.width() < 0.1);
+        let live = target.render(&index, &view, &LayerStyle::default(), true, &never).unwrap();
+        assert!(live.bgra.chunks_exact(4).any(|p| p[3] > 190));
+    }
+
+    #[test]
+    fn pitched_heatmap_keeps_a_round_kernel_in_screen_pixels() {
+        let mut camera = meridian_map::Camera::new([151., -33.], 12., 0, 15);
+        camera.w = 256;
+        camera.h = 256;
+        camera.rotate(65., -100.);
+        let transform = crate::camera::Camera::Geo(camera).transform();
+        let size = [256.; 2];
+        let source = HeatTarget { transform, surface: None, size, scale_factor: 1. };
+        let view = AggView { transform, size, copies: vec![(0., transform.world_rect(size, 0.))] };
+        let grid = HeatIndex::new(&set(&[transform.center]), None);
+        let field =
+            screen_density(&grid, &view, source, &LayerStyle::default().heatmap, 1., false, &never).unwrap();
+        let a = field.sample([148., 128.])[3];
+        let b = field.sample([128., 148.])[3];
+        assert!(a > 0 && a.abs_diff(b) < 15, "{a} vs {b}");
     }
 
     fn never() -> bool {
@@ -763,25 +1112,67 @@ mod tests {
     }
 
     #[test]
-    fn fine_grid_merges_points_in_one_cell_and_sums_weights() {
-        let s = set(&[[0.5, 0.5], [0.5000001, 0.5], [0.9, 0.9]]);
-        let g = fine_grid(&s, Some(&[1.0, 2.0, 5.0]), 10);
-        assert_eq!(g.bins.len(), 2);
-        assert!((g.bins.iter().map(|b| b.w).sum::<f32>() - 8.0).abs() < 1e-6);
-        assert!(g.bins.windows(2).all(|w| (w[0].cx, w[0].cy) < (w[1].cx, w[1].cy)));
-        // Same bins whatever the view: pre-binning depends on the level only.
-        assert_eq!(fine_grid(&s, None, 10).bins.len(), 2);
+    fn live_heat_budget_preserves_weight_and_centre() {
+        let pts = set(&(0..1024).map(|x| [x as f64, 1.]).collect::<Vec<_>>());
+        let mut weights = vec![2.; pts.xy.len()];
+        weights[0] = f32::NAN;
+        weights[1] = -1.;
+        let index = HeatIndex::new(&pts, Some(&weights));
+        let mut samples = Vec::new();
+        let bounds = BBox { min: [0.; 2], max: [1024.; 2] };
+        index.visit(|b| b.intersects(&bounds), 0., 16, &never, |s| samples.push(s)).unwrap();
+        assert!(samples.len() <= 16);
+        let mass = samples.iter().map(|s| s.weight).sum::<f32>();
+        assert_eq!(mass, 2044.);
+        let moment = samples.iter().map(|s| s.xy[0] * f64::from(s.weight)).sum::<f64>();
+        assert!((moment / f64::from(mass) - 512.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_rebuilds_density_at_screen_radius_and_reveals_new_points() {
+        let index = HeatIndex::new(&set(&[[0., 0.], [2.5, 0.]]), None);
+        let style = LayerStyle::default();
+        let render = |scale, live| {
+            let view = view(scale, [0., 0.]);
+            let target =
+                HeatTarget { transform: view.transform, size: view.size, surface: None, scale_factor: 1. };
+            target.render(&index, &view, &style, live, &never).unwrap()
+        };
+        let alpha = |p: &HeatPixels, x: usize| p.bgra[4 * (100 * p.width as usize + x) + 3];
+        let initial = render(160., false);
+        let moving = render(60., true);
+        assert_eq!(alpha(&initial, 350), 0);
+        assert!(alpha(&moving, 350) > 190);
+        assert!(alpha(&moving, 223).abs_diff(alpha(&initial, 223)) <= 2);
+        assert_eq!(moving.bgra, render(60., false).bgra);
+    }
+
+    #[test]
+    fn neighbouring_peaks_merge_smoothly_during_zoom() {
+        let index = HeatIndex::new(&set(&[[-0.25, 0.], [0.25, 0.]]), None);
+        let style = LayerStyle::default();
+        let mut previous = 0;
+        for scale in (75..=184).rev() {
+            let view = view(f64::from(scale), [0., 0.]);
+            let target =
+                HeatTarget { transform: view.transform, size: view.size, surface: None, scale_factor: 1. };
+            let field = screen_density(&index, &view, target, &style.heatmap, 1., true, &never).unwrap();
+            let alpha = field.sample([200., 100.])[3];
+            assert!(alpha >= previous && alpha - previous < 10, "{scale} {previous} {alpha}");
+            previous = alpha;
+        }
+        assert!(previous > 200);
     }
 
     #[test]
     fn kde_peaks_at_the_point_and_is_symmetric() {
         let s = set(&[[0.0, 0.0]]);
         let v = view(100.0, [0.0, 0.0]);
-        let fine = fine_grid(&s, None, v.transform.lod_level());
+        let fine = HeatIndex::new(&s, None);
         let o = HeatmapOptions { radius_px: 20.0, ..LayerStyle::default().heatmap };
         let r = kde(&fine, &v, &o, 1.0, &never).unwrap();
         assert_eq!((r.w, r.h), (200, 100));
-        let alpha = |x: usize, y: usize| r.bgra[(y * r.w + x) * 4 + 3];
+        let alpha = |x: usize, y: usize| r.sample([x as f64 * 2. + 1., y as f64 * 2. + 1.])[3];
         let (cx, cy) = (100, 50);
         assert!(alpha(cx, cy) > 200, "{}", alpha(cx, cy));
         assert!(alpha(cx, cy) >= alpha(cx + 5, cy));
@@ -795,13 +1186,10 @@ mod tests {
     fn kde_weights_scale_relative_density() {
         let s = set(&[[-0.5, 0.0], [0.5, 0.0]]);
         let v = view(100.0, [0.0, 0.0]);
-        let fine = fine_grid(&s, Some(&[1.0, 4.0]), v.transform.lod_level());
+        let fine = HeatIndex::new(&s, Some(&[1.0, 4.0]));
         let o = LayerStyle::default().heatmap;
         let r = kde(&fine, &v, &o, 1.0, &never).unwrap();
-        let a = |x: usize| {
-            let i = (50 * r.w + x) * 4;
-            [r.bgra[i], r.bgra[i + 1], r.bgra[i + 2], r.bgra[i + 3]]
-        };
+        let a = |x: usize| r.sample([x as f64 * 2. + 1., 101.]);
         // 100 px/unit, centred at x = 200 px, half resolution: the points are at raster x = 75 and 125.
         // Both are hot enough to be opaque; the denser one sits higher on the colour ramp.
         assert_ne!(a(125), a(75));
@@ -809,24 +1197,39 @@ mod tests {
     }
 
     #[test]
-    fn kde_honours_cancel_and_pan_reuses_the_same_fine_grid() {
+    fn kde_honours_cancel_and_pan_reuses_the_same_index() {
         let s = set(&(0..1000).map(|i| [i as f64 * 0.001, 0.0]).collect::<Vec<_>>());
         let v = view(100.0, [0.5, 0.0]);
-        let fine = fine_grid(&s, None, v.transform.lod_level());
+        let fine = HeatIndex::new(&s, None);
         assert!(kde(&fine, &v, &LayerStyle::default().heatmap, 1.0, &|| true).is_none());
-        // A pan changes the view but not the fine grid.
+        // A pan reuses the index.
         let panned = view(100.0, [0.6, 0.0]);
         assert_eq!(panned.transform.lod_level(), v.transform.lod_level());
         assert!(kde(&fine, &panned, &LayerStyle::default().heatmap, 1.0, &never).is_some());
     }
 
     #[test]
-    fn heat_colour_is_transparent_below_the_threshold_and_premultiplied() {
+    fn heat_colour_preserves_hue_as_opacity_falls() {
         let o = LayerStyle::default().heatmap;
         assert_eq!(heat_color(0.01, &o, 1.0), [0; 4]);
         let c = heat_color(1.0, &o, 1.0);
         assert!(c[3] > 200);
-        assert!(c[0] <= c[3] && c[1] <= c[3] && c[2] <= c[3]);
+        let faded = heat_color(1., &o, 0.35);
+        assert_eq!(c[..3], faded[..3]);
+        assert!(faded[3] < c[3] && faded[3] > 0);
+        assert!(c[2] > c[0]);
+        let cool = heat_color(0.15, &o, 1.);
+        assert!(cool[0] > cool[2] && cool[3] < c[3]);
+    }
+
+    #[test]
+    fn heat_extends_across_the_viewport_edge_and_lone_points_stay_cool() {
+        let v = view(100., [0., 0.]);
+        let grid = HeatIndex::new(&set(&[[-2.05, 0.], [0., 0.]]), None);
+        let r = kde(&grid, &v, &LayerStyle::default().heatmap, 1., &never).unwrap();
+        let mid = r.sample([200., 100.]);
+        assert!(r.sample([0., 100.])[3] > 0);
+        assert!(mid[0] > mid[2]);
     }
 
     #[test]
@@ -856,11 +1259,14 @@ mod tests {
             let r = bin(&s, None, &v, hex, &o, &never).unwrap();
             assert_eq!(r.cells.iter().map(|c| c.count).sum::<u32>(), 100, "hex={hex}");
             assert!(r.cells.len() > 1);
-            let sum = bin(&s, Some(&w), &v, hex, &BinOptions { value: BinValue::Sum, ..o.clone() }, &never).unwrap();
+            let sum = bin(&s, Some(&w), &v, hex, &BinOptions { value: BinValue::Sum, ..o.clone() }, &never)
+                .unwrap();
             assert!((sum.cells.iter().map(|c| c.value).sum::<f64>() - 4950.0).abs() < 1e-6);
-            let max = bin(&s, Some(&w), &v, hex, &BinOptions { value: BinValue::Max, ..o.clone() }, &never).unwrap();
+            let max = bin(&s, Some(&w), &v, hex, &BinOptions { value: BinValue::Max, ..o.clone() }, &never)
+                .unwrap();
             assert_eq!(max.cells.iter().map(|c| c.value).fold(0.0, f64::max), 99.0);
-            let mean = bin(&s, Some(&w), &v, hex, &BinOptions { value: BinValue::Mean, ..o.clone() }, &never).unwrap();
+            let mean = bin(&s, Some(&w), &v, hex, &BinOptions { value: BinValue::Mean, ..o.clone() }, &never)
+                .unwrap();
             assert!(mean.cells.iter().all(|c| c.value >= c.min && c.value <= c.max));
             // Every cell is found again through the lookup, and classes index the colour list.
             for (i, c) in sum.cells.iter().enumerate() {
@@ -920,7 +1326,7 @@ mod tests {
         let ps = set(&pts);
         let v = view(512.0, [0.5, 0.5]);
         let t = std::time::Instant::now();
-        let fine = fine_grid(&ps, None, v.transform.lod_level());
+        let fine = HeatIndex::new(&ps, None);
         let r = kde(&fine, &v, &LayerStyle::default().heatmap, 1.0, &never).unwrap();
         assert!(r.max_density > 0.0);
         assert!(t.elapsed().as_secs_f64() < 20.0);

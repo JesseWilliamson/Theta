@@ -35,6 +35,17 @@ pub fn lon_lat_to_world(c: Coord) -> Coord {
     [(c[0] + 180.0) / 360.0, lat_to_frac(c[1])]
 }
 
+/// Data coordinates retain polar latitudes; the raster tile domain is still 0..1.
+/// Clamping the data to the tile domain would move a polar feature when switching
+/// projections. The finite endpoint represents a pole to sub-metre precision.
+pub(crate) fn geographic_world(c: Coord) -> Coord {
+    let lat = c[1].clamp(-89.999999, 89.999999).to_radians();
+    [
+        (c[0] + 180.0) / 360.0,
+        0.5 - (std::f64::consts::FRAC_PI_4 + lat * 0.5).tan().ln() / std::f64::consts::TAU,
+    ]
+}
+
 /// World fractions to lon/lat degrees (longitude not wrapped).
 pub fn world_to_lon_lat(w: Coord) -> Coord {
     [w[0] * 360.0 - 180.0, frac_to_lat(w[1])]
@@ -164,7 +175,7 @@ pub fn prepare(input: &[MapFeature]) -> Prepared {
             }
             (Mode::Geographic, crs) => f.feature.geometry.map_coords(&|c| {
                 // `to_lon_lat` is `Some` for every non-planar CRS.
-                lon_lat_to_world(to_lon_lat(c, crs).unwrap_or(c))
+                geographic_world(to_lon_lat(c, crs).unwrap_or(c))
             }),
         };
         let Some(bbox) = geom.bbox() else { continue };
@@ -200,7 +211,14 @@ mod tests {
     use theta_geo::{Feature, MapView};
 
     fn mf(g: Geometry, srid: Option<i32>) -> MapFeature {
-        MapFeature { feature: Feature::new(g, srid), row: 0, label: None, properties: vec![], values: vec![], layer: 0 }
+        MapFeature {
+            feature: Feature::new(g, srid),
+            row: 0,
+            label: None,
+            properties: vec![],
+            values: vec![],
+            layer: 0,
+        }
     }
 
     #[test]

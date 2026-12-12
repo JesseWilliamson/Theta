@@ -37,6 +37,10 @@ encoding_rs = "0.8"
 theta-chart = { path = "crates/theta-chart" }
 theta-diagram = { path = "crates/theta-diagram" }
 
+
+
+meridian-map = { path = "crates/meridian-map", default-features = false }
+
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"

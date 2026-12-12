@@ -236,16 +236,19 @@ Per-product behaviour (what is disabled and why) is in the [user guide](docs/USE
   the insight carries a `CREATE INDEX` statement and an **Open in Console** button.
 
 **Map**
-- Draws the geometry columns of a result on an OpenStreetMap basemap, or on a plain planar grid when the
-  coordinate system is unknown. Decodes WKB, EWKB, WKT and GeoJSON; understands WGS 84, Web-Mercator and
-  UTM SRIDs.
-- Layers, feature picking that shows the row's other columns, a measure tool (distance and area), copy
-  coordinates / WKT, GeoJSON export.
-- Selection is shared with the grid: clicking a feature selects its row, and *Show on Map* in the grid
-  selects the feature.
-- *Fit* and zooming out show all of the data, also world-wide points in a short, wide panel: the map zooms
-  out until the world is 80% as tall as the panel, the basemap repeats sideways with the repeats dimmed, and each
-  feature is drawn exactly once (hover, click and measure use that one copy).
+- Choose **Show Map** on the welcome screen or in the command palette to explore without a connection or
+  query. The *Map* tab uses the native Meridian vector renderer. It follows the editor theme by default.
+  Pick a fixed style in the toolbar or **Settings › Map**.
+- Drag to pan with inertia. Ctrl-drag to rotate and tilt. Shift-drag to zoom to a box.
+  Press `g` to switch between globe and flat projections at the same zoom. Press `t` to tilt or reset the camera.
+- The map reads WKB, EWKB, WKT and GeoJSON from query results. It recognises WGS 84, Web Mercator and
+  UTM coordinates. Data in an unknown coordinate system appears on a local Cartesian grid.
+- Open **Data layers** with `shift-l` to style each geometry column as points, lines, a heatmap,
+  hexagons, a grid or arcs. Add labels to any layer or group nearby markers into clusters.
+  Ctrl-click features to select several, or use *Show on Map*
+  in the results grid. Press `0` to fit the data.
+- Measure distance and area, copy coordinates and WKT, or export the visible layers to GeoJSON or deck.gl HTML.
+  See [the map guide](docs/USER_GUIDE.md#the-map) for a walkthrough.
 
 **Look and feel**
 - 38 bundled themes (Theta Dark, Theta Light and 36 from 21 gpui-kit theme files), follow-the-system
@@ -280,7 +283,8 @@ several minutes and a few GB of disk.
 # Linux (Debian/Ubuntu package names, as used by CI)
 sudo apt-get install clang mold libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
   libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libfontconfig-dev \
-  libasound2-dev libssl-dev libzstd-dev libvulkan1 mesa-vulkan-drivers
+  libasound2-dev libssl-dev libzstd-dev libvulkan1 mesa-vulkan-drivers \
+  libcurl4-openssl-dev libegl1 libegl-mesa0 libgl1-mesa-dri
 
 # macOS: full Xcode (GPUI's build script compiles Metal shaders with `xcrun metal`), plus its command line tools
 xcode-select --install
@@ -290,6 +294,10 @@ xcode-select --install
 
 cargo run --release -p theta -- --demo
 ```
+
+The native map uses libcurl for HTTPS ranges and loads EGL 1.5 dynamically to create an OpenGL 3.3
+core context. The renderer has been tested on Linux. It needs an EGL implementation with desktop
+OpenGL support on any platform.
 
 `mold` is optional; CI uses it through `-C link-arg=-fuse-ld=mold` to link faster (the release workflow
 does not). The libraries (`theta-core`, `theta-sql`, `theta-geo`, `theta-editor`, `theta-drivers`, `theta-import`) build
@@ -353,7 +361,7 @@ Theta keeps its files in one directory (override it with `THETA_CONFIG_DIR`):
 
 | File | Contents |
 | --- | --- |
-| `settings.json` | theme, key map (Helix, Vim or Standard) and `vim.clipboard_unnamed`, fonts, row limit, map tile URL, formatter options (hand-editable; a bad key is ignored with a warning) |
+| `settings.json` | theme, key map (Helix, Vim or Standard) and `vim.clipboard_unnamed`, fonts, row limit, map theme, layer defaults, formatter options (hand-editable; a bad key is ignored with a warning) |
 | `connections.json` | saved connections, without passwords |
 | `ssh_configs.json` | saved SSH configurations, without passwords or passphrases |
 | `themes/*.json` | imported or hand-written themes |
@@ -362,8 +370,8 @@ Theta keeps its files in one directory (override it with `THETA_CONFIG_DIR`):
 | `workspace.json` | panel sizes and visibility, written when you change them |
 | `demo.sqlite` | the `--demo` database |
 
-Map tiles are cached under the platform cache directory (`~/.cache/theta/tiles` on Linux;
-`THETA_CACHE_DIR` overrides it). The full settings reference is in the
+Meridian caches archive ranges under the system cache directory (`~/.cache/theta/meridian` on Linux).
+Setting `THETA_CACHE_DIR` moves that cache to `$THETA_CACHE_DIR/meridian`. See the
 [user guide](docs/USER_GUIDE.md#settings).
 
 ## Key bindings
@@ -513,8 +521,8 @@ Grouped by area. Read the table under [Supported databases](#supported-databases
 - The grid cannot reorder or hide columns.
 - Curved geometry types (`CIRCULARSTRING`, `COMPOUNDCURVE`, `CURVEPOLYGON`) are not decoded and are not
   drawn. Z and M ordinates are read but dropped.
-- The basemap needs network access to the tile server. Tiles that were fetched before are cached on disk;
-  without network the geometry is still drawn, on a grey background.
+- New map areas require HTTPS access to the vector archive. Cached regions can be incomplete offline.
+  Exported deck.gl pages render the visible query layers on a plain background.
 
 **Tools** (table editor, import and export, compare, copy)
 - The table editor changes tables, not views, routines or sequences. It cannot reorder the columns of an existing
@@ -562,7 +570,8 @@ crates/
   theta-editor-view  GPUI widget that paints theta-editor
   theta-grid         results grid with editing, filtering, export requests
   theta-plan-view    EXPLAIN tree, flame graph, raw view, insights
-  theta-map-view     slippy map with tile loader and cache
+  meridian-map       native vector map and globe, camera, PMTiles I/O, tile meshes, labels and atmosphere
+  theta-map-view     GPUI map controls, data layers, picking, measurement and exports
   theta              the application: workspace, explorer, connections, dialogs, command palette
 ```
 
@@ -597,13 +606,10 @@ Theta's own code is released under the [MIT licence](LICENSE).
   (Copyright Longbridge, Apache-2.0) and are the work of their original authors, listed in
   [`crates/theta-ui/NOTICE`](crates/theta-ui/NOTICE) (Ayu, Catppuccin, Gruvbox, Solarized, Tokyo Night
   and others). The two Theta themes are original.
-- **Map data**: the default basemap is © [OpenStreetMap](https://www.openstreetmap.org/copyright)
-  contributors, fetched from `tile.openstreetmap.org` and cached on disk. The public tile servers are
-  governed by the [Tile Usage Policy](https://operations.osmfoundation.org/policies/tiles/): light,
-  interactive use with a proper User-Agent (Theta sends `Theta/<version>`), no bulk downloads. For
-  heavy use point Theta at your own or a commercial tile server by changing `map_tile_url` in
-  `settings.json`; the template uses `{z}`, `{x}` and `{y}`. The attribution text on the map follows
-  the tile host, so keep the provider's required credit if you change it.
+- **Map data** comes from [Protomaps](https://protomaps.com/) with © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+  contributors under the [ODbL](https://opendatacommons.org/licenses/odbl/1-0/) and [Natural Earth](https://www.naturalearthdata.com/).
+  The bundled map fonts include [DejaVu Sans](crates/meridian-map/assets/font-license),
+  [Noto Sans](crates/meridian-map/assets/fonts/LICENSE-Noto) and [Noto Sans CJK](crates/meridian-map/assets/fonts/LICENSE-CJK).
 - **Dependencies**: see [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) (generated by
   `script/third-party.py`).
 - The Theta app icon is original artwork (`packaging/icons/`).

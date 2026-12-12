@@ -1,21 +1,22 @@
-//! Painting of the Arcs and Labels kinds, and the endpoint extraction behind arcs.
+//! Painting of arcs and the shared layer-label overlay.
 //!
 //! Both honour the layer's tiling budget (`arc::budget`): more arcs or labels than the budget
 //! in view are thinned evenly, unless "Keep every feature" is on.
 
+use crate::agg::{AggOutput, cluster_radius};
 use crate::arc::{self, ArcItem};
 use crate::core::Core;
 use crate::labels::{self, Candidate};
-use crate::scene::{Cx, MARGIN, SlotInfo, circle, paint_text, stroke_path};
+use crate::scene::{Cx, MARGIN, SlotInfo, circle, line_pieces, paint_text, stroke_path};
 use crate::style::LayerKind;
 use crate::world::Mode;
 use gpui_kit::{App, BorderStyle, Bounds, Corners, Window, hsla, px, quad, size};
-use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Endpoints of the arcs of `layer` (see `arc::endpoints`).
 pub fn build_arcs(core: &Core, layer: usize) -> Vec<ArcItem> {
-    let dest = core.style(layer).arcs.dest.as_ref().and_then(|n| core.layers.iter().position(|l| &l.name == n));
+    let dest =
+        core.style(layer).arcs.dest.as_ref().and_then(|n| core.layers.iter().position(|l| &l.name == n));
     arc::endpoints(&core.prepared, layer, dest, core.prepared.mode == Mode::Geographic)
 }
 
@@ -32,27 +33,38 @@ fn arcs_of(core: &mut Core, layer: usize) -> Arc<Vec<ArcItem>> {
     a
 }
 
+/// Use the same subset of arcs for the paths and their text.
+fn visible_arcs(
+    core: &Core,
+    layer: usize,
+    items: &[ArcItem],
+    cx: &Cx,
+    sz: [f64; 2],
+) -> (Vec<(f64, usize)>, usize) {
+    let tiling = &core.style(layer).tiling;
+    let limit = arc::budget(tiling.point_budget, tiling.keep_every_feature);
+    let mut seen = Vec::new();
+    for (k, rect) in core.copy_queries(&cx.t, sz, MARGIN) {
+        for (i, a) in items.iter().enumerate() {
+            if a.bbox.intersects(&rect) {
+                seen.push((k, i));
+            }
+        }
+    }
+    (arc::thin(&seen, limit), seen.len())
+}
+
 /// Draw the Arcs layers.
 pub fn paint_arcs(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
+    core.ls.thinned.clear();
     let geographic = core.prepared.mode == Mode::Geographic;
     for layer in 0..core.layers.len() {
         if !core.layers[layer].visible || core.kind(layer) != LayerKind::Arcs {
             continue;
         }
-        let items = arcs_of(core, layer);
         let st = core.style(layer).clone();
-        let queries = core.copy_queries(&cx.t, sz, MARGIN);
-        let mut seen: Vec<(f64, usize)> = Vec::new();
-        for (k, rect) in &queries {
-            for (i, a) in items.iter().enumerate() {
-                if a.bbox.intersects(rect) {
-                    seen.push((*k, i));
-                }
-            }
-        }
-        let wanted = seen.len();
-        let limit = arc::budget(st.tiling.point_budget, st.tiling.keep_every_feature);
-        let shown = arc::thin(&seen, limit);
+        let items = arcs_of(core, layer);
+        let (shown, wanted) = visible_arcs(core, layer, &items, cx, sz);
         core.ls.thinned.insert(layer, (shown.len(), wanted));
         let info = SlotInfo::new(core);
         let rim = hsla(0.0, 0.0, 1.0, 0.9);
@@ -62,23 +74,105 @@ pub fn paint_arcs(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
             let slot = core.slot(id);
             let color = info.color(slot).opacity(0.85 * st.opacity);
             let width = core.ls.width_of.get(id).copied().unwrap_or(1.5);
-            let pts: Vec<[f64; 2]> =
-                arc::world_path(geographic, a.o, a.d, None).iter().map(|c| cx.t.apply([c[0] + k, c[1]])).collect();
-            stroke_path(cx, &pts, false, width, color, window);
-            if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
-                circle(cx, *first, 2.5 + width / 2.0, color, 1.0, rim, window);
-                circle(cx, *last, 2.5 + width / 2.0, color, 1.0, rim, window);
+            let path = arc::world_path(geographic, a.o, a.d, None);
+            for pts in line_pieces(cx, k, &path, &mut Vec::new()) {
+                stroke_path(cx, &pts, false, width, color, window);
+            }
+            for c in path.first().into_iter().chain(path.last()) {
+                if let Some(p) = cx.project([c[0] + k, c[1]]) {
+                    circle(cx, p, 2.5 + width / 2.0, color, 1.0, rim, window);
+                }
             }
         }
     }
 }
 
-/// Draw the Labels layers: greedy collision-avoided placement, biggest features first.
+#[derive(Clone, Copy)]
+struct Anchor {
+    area: f64,
+    id: usize,
+    screen: [f64; 2],
+    marker: bool,
+}
+
+/// Place text on rendered arc midpoints, on single markers after clustering, or
+/// on source features for density layers where many rows share one cell.
+fn anchors(
+    core: &mut Core,
+    layer: usize,
+    cx: &Cx,
+    sz: [f64; 2],
+    reserved: &mut Vec<Candidate>,
+) -> Vec<Anchor> {
+    let kind = core.kind(layer);
+    let mut out = Vec::new();
+    let visible = |p: &[f64; 2]| p[0] >= 0. && p[0] < sz[0] && p[1] >= 0. && p[1] < sz[1];
+    if kind == LayerKind::Arcs {
+        let geographic = core.prepared.mode == Mode::Geographic;
+        let items = arcs_of(core, layer);
+        for (k, i) in visible_arcs(core, layer, &items, cx, sz).0 {
+            let a = &items[i];
+            let path = arc::world_path(geographic, a.o, a.d, Some(2));
+            let c = path[path.len() / 2];
+            if let Some(screen) = cx.project([c[0] + k, c[1]]).filter(visible) {
+                out.push(Anchor { area: 0., id: a.id as usize, screen, marker: false });
+            }
+        }
+    } else if kind == LayerKind::Clusters {
+        let Some(state) = core.ls.agg.get(&layer) else { return out };
+        let AggOutput::Clusters(clusters) = &state.out else { return out };
+        for (k, rect) in &state.view.copies {
+            for c in clusters.iter() {
+                if c.xy[0] < rect.min[0] - 0.01 || c.xy[0] > rect.max[0] + 0.01 {
+                    continue;
+                }
+                let Some(screen) = cx.project([c.xy[0] + k, c.xy[1]]).filter(visible) else { continue };
+                if c.count == 1 {
+                    out.push(Anchor { area: 0., id: c.feature as usize, screen, marker: true });
+                } else {
+                    let r = f64::from(cluster_radius(c.count));
+                    reserved.push(Candidate {
+                        id: 0,
+                        x: screen[0] - r,
+                        y: screen[1] - r,
+                        w: r * 2.,
+                        h: r * 2.,
+                    });
+                }
+            }
+        }
+    } else {
+        let mut ids = Vec::new();
+        for (k, rect) in core.copy_queries(&cx.t, sz, MARGIN) {
+            core.index.query_into(&rect, &mut ids);
+            for &i in &ids {
+                let id = i as usize;
+                let f = &core.prepared.features[id];
+                if f.layer != layer || (kind == LayerKind::Lines && !f.kinds.lines) {
+                    continue;
+                }
+                let c = f.bbox.center();
+                if let Some(screen) = cx.project([c[0] + k, c[1]]).filter(visible) {
+                    let area = f.bbox.width() * f.bbox.height();
+                    let marker = kind == LayerKind::Points
+                        || (kind == LayerKind::Auto && f.kinds.points && !f.kinds.polygons);
+                    out.push(Anchor { area, id, screen, marker });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Place labels across all visible layers in one collision pass.
 pub fn paint_labels(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window, app: &mut App) {
     core.ls.labels_waiting.clear();
     let level = core.camera.level();
-    for layer in 0..core.layers.len() {
-        if !core.layers[layer].visible || core.kind(layer) != LayerKind::Labels {
+    let mut boxes = Vec::new();
+    let mut texts = Vec::new();
+    let mut reserved = Vec::new();
+    for layer in (0..core.layers.len()).rev() {
+        if !core.layers[layer].visible || !core.style(layer).has_labels() {
             continue;
         }
         let st = core.style(layer).clone();
@@ -86,56 +180,48 @@ pub fn paint_labels(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window,
             core.ls.labels_waiting.push((layer, st.labels.min_zoom));
             continue;
         }
-        let col = st.labels.column.as_ref().and_then(|c| core.layers[layer].columns.iter().position(|n| n == c));
-        let queries = core.copy_queries(&cx.t, sz, MARGIN);
-        let mut ids: Vec<u32> = Vec::new();
-        let mut cands: Vec<(f64, usize, [f64; 2], bool)> = Vec::new();
-        let mut taken: HashSet<(u64, usize)> = HashSet::new();
-        for (k, rect) in &queries {
-            core.index.query_into(rect, &mut ids);
-            for &i in &ids {
-                let id = i as usize;
-                let f = &core.prepared.features[id];
-                if f.layer != layer || !taken.insert((k.to_bits(), id)) {
-                    continue;
-                }
-                let area = f.bbox.width() * f.bbox.height() * cx.t.scale[0].abs() * cx.t.scale[1].abs();
-                let c = f.bbox.center();
-                cands.push((area, id, cx.t.apply([c[0] + k, c[1]]), f.kinds.points && !f.kinds.polygons));
-            }
-        }
-        let wanted = cands.len();
-        // Biggest features first, then by id, so the same labels win after a pan.
-        cands.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let col =
+            st.labels.column.as_ref().and_then(|c| core.layers[layer].columns.iter().position(|n| n == c));
+        let mut cands = anchors(core, layer, cx, sz, &mut reserved);
         let limit = arc::budget(st.tiling.point_budget, st.tiling.keep_every_feature);
-        cands.truncate(limit);
+        // Stable priority within each layer keeps the same labels visible while panning.
+        let cmp = |a: &Anchor, b: &Anchor| b.area.total_cmp(&a.area).then(a.id.cmp(&b.id));
+        if cands.len() > limit {
+            core.ls.thinned.insert(layer, (limit, cands.len()));
+            cands.select_nth_unstable_by(limit, cmp);
+            cands.truncate(limit);
+        }
+        cands.sort_unstable_by(cmp);
         let size_px = st.labels.size_px;
         let h = f64::from(size_px) + 4.0;
-        let mut texts: Vec<(usize, String, [f64; 2])> = Vec::new();
-        let mut boxes: Vec<Candidate> = Vec::new();
-        for (_, id, s, is_point) in cands {
+        for Anchor { id, screen, marker, .. } in cands {
+            if !core.kept_in_tiles(id) {
+                continue;
+            }
             let f = &core.prepared.features[id];
-            let src = &core.source[f.src];
-            let text = match col {
-                Some(c) => src.values.get(c).and_then(|v| v.text()),
-                None => src.label.clone(),
-            };
-            let Some(text) = text.filter(|t| !t.trim().is_empty()) else { continue };
+            let Some(text) = labels::text(&core.source[f.src], col) else { continue };
             let w = labels::text_width(&text, size_px);
-            // A point's label sits beside the point; an area's label is centred on it.
-            let (x, y) = if is_point { (s[0] + 8.0, s[1] - h / 2.0) } else { (s[0] - w / 2.0, s[1] - h / 2.0) };
+            let offset =
+                if marker { labels::marker_offset(core.ls.radius_of[id], st.points.pins) } else { [0., 0.] };
+            let [x, y] = labels::position(screen, offset, [w, h], sz);
             boxes.push(Candidate { id: texts.len(), x, y, w, h });
-            texts.push((id, text, [x, y]));
+            texts.push((text, size_px, st.opacity));
         }
-        core.ls.thinned.insert(layer, (texts.len().min(limit), wanted));
-        let placed = labels::place(&boxes, sz, 3.0, 1_500);
-        let pill = cx.colors.bg.opacity(0.78);
-        for p in placed {
-            let b = &boxes[p];
-            let (_, text, at) = &texts[p];
-            let r = Bounds { origin: cx.pt([at[0], at[1]]), size: size(px(b.w as f32), px(b.h as f32)) };
-            window.paint_quad(quad(r, Corners::all(px(3.0)), pill, px(0.0), pill, BorderStyle::default()));
-            paint_text(window, app, text, cx.pt([at[0] + 2.0, at[1] + 1.5]), size_px, cx.colors.fg.opacity(st.opacity.max(0.4)), false);
-        }
+    }
+    let pill = cx.colors.bg.opacity(0.78);
+    for p in labels::place(&boxes, &reserved, sz, 3.0, 1_500) {
+        let b = &boxes[p];
+        let (text, size_px, opacity) = &texts[p];
+        let r = Bounds { origin: cx.pt([b.x, b.y]), size: size(px(b.w as f32), px(b.h as f32)) };
+        window.paint_quad(quad(r, Corners::all(px(3.0)), pill, px(0.0), pill, BorderStyle::default()));
+        paint_text(
+            window,
+            app,
+            text,
+            cx.pt([b.x + 2., b.y + 1.5]),
+            *size_px,
+            cx.colors.fg.opacity(opacity.max(0.4)),
+            false,
+        );
     }
 }

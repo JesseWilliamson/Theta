@@ -59,7 +59,8 @@ crates/
   theta-editor-view  GPUI widget that paints theta-editor and runs the completion popup
   theta-grid         results grid: selection, sorting, filtering, staged edits, inspector, export requests
   theta-plan-view    EXPLAIN tree, flame graph, raw view, insights panel
-  theta-map-view     slippy and planar map, basemap tiles, layer model, vector tiler, heatmap / hexagon / cluster aggregation, measure tool
+  meridian-map       embedded vector renderer, globe, camera, tile streaming and cache
+  theta-map-view     map interaction, query geometry, layer controls, aggregation, picking and measurement
   theta              the application: workspace, explorer, connections, dialogs, command palette
 ```
 
@@ -76,7 +77,7 @@ Dependencies, as declared in the `Cargo.toml` files. The first block is pure Rus
    theta-editor-view  ─► theta-editor, theta-sql, theta-core, theta-ui
    theta-grid         ─► theta-core, theta-geo, theta-ui
    theta-plan-view    ─► theta-core, theta-sql, theta-ui   (theta-drivers in tests and its demo)
-   theta-map-view     ─► theta-geo, theta-ui
+   theta-map-view     ─► meridian-map, theta-geo, theta-ui
    theta              ─► every crate above
 ```
 
@@ -288,6 +289,35 @@ demoed with generated rows and the plan view be tested with captured server outp
 
 ### The map pipeline: layers, tiles and aggregation
 
+**Meridian owns the geographic camera and basemap.** The workspace embeds the source in
+[`crates/meridian-map`](../crates/meridian-map/README.md). It builds independently of GPUI and the standalone
+viewer. `theta-map-view` enables atmosphere, icons and labels by default through three Cargo features,
+`map-atmosphere`, `map-icons` and `map-labels`. Buildings use flat polygons. The port omits model assets
+and extrusion passes.
+
+Opening **Show Map** works on the welcome screen as well as in a console. The map can display an empty
+set of data layers. Light and dark share the same Protomaps tiles. The default follows the editor theme.
+The two coordinate systems have separate paths.
+
+- For geographic results, `meridian-map/src/camera.rs` controls location, zoom, pitch and rotation.
+  Flat uses Web Mercator at every zoom. Globe eases into the plane at zoom 6. `momentum.rs` estimates velocity from drag events and continues
+  panning or rotating after release. The GPUI host sends the latest view to `engine.rs` over a bounded
+  queue. A map thread owns the OpenGL 3.3 core context, created through dynamically loaded EGL 1.5.
+- `archive.rs` reads PMTiles locally or uses libcurl for HTTPS byte ranges. A strong ETag identifies
+  the version of each cached archive. Tile workers fetch, decode and tessellate geometry, then the GL thread
+  uploads the completed meshes. `transition.rs` handles missing tiles, keeps useful previous levels in
+  memory and plans neighbouring tiles for a zoom out. The renderer prioritises the current view over
+  speculative work. Theme changes reuse decoded geometry. When possible the renderer keeps one
+  complete Mercator level until its replacement is ready. Only missing regions need fallback tiles.
+  On HiDPI screens it renders at logical resolution during motion and requests a full-resolution
+  frame after 100 ms of stillness, reusing the same framebuffer.
+- Each frame carries its logical camera and device-scale BGRA pixels back to GPUI. `theta-map-view/src/camera.rs`
+  and `projection.rs` project data against this view, including globe curvature and perspective.
+  `scene.rs` composites the result with the query layers, selection, measurements and legends.
+- Unknown coordinate systems use a Cartesian view in the data’s own units. They skip the geographic renderer.
+
+**Query data has a separate lifetime and cache.**
+
 `theta-map-view` draws every geometry column of a result as a *layer* with a style (`style.rs`,
 `LayerStyle`: plain serde data). The app hands over typed rows; the panel does the rest. In order:
 
@@ -311,20 +341,25 @@ demoed with generated rows and the plan view be tested with captured server outp
    use the Web-Mercator quadtree, planar layers a square quadtree over their own bounding box; features that
    reach past the antimeridian simply land in tiles outside `0..2^z` and the existing world-copy logic
    (`Core::copy_queries`) places each copy. Tiles are cached by bytes (`TileCache`, 256 MB, LRU). The painter
-   (`scene_layers.rs`) draws the visible tiles each under a content mask of its own bounds (so buffers never
-   double a translucent fill) and, while a tile is still being built, the nearest cached ancestor. Hit testing
-   still runs on the real features but only accepts ids that the drawn tiles kept (`Core::kept_in_tiles`).
+   (`scene_layers.rs`) draws cached ancestors while finer tiles load. An upright flat view uses rectangular
+   masks, whereas a pitched, rotated or globe view clips geometry in world space before projection.
+   Hit testing checks the original features and filters them against the IDs retained for drawing.
 5. **Aggregations (Heatmap, Hexagons, Grid, Clusters).** `agg.rs` runs on one worker (`AggWorker`): a request is
    debounced by 60 ms, a newer request for the layer cancels a running one at its next check, and results come
-   back as `AggDone`. Heatmaps bin the points once per integer zoom into about 1 px cells (`FineGrid`, O(n)),
-   splat the bins into a half-resolution raster, blur with a separable Gaussian, normalise and colour it into a
-   `RenderImage`; a pan reuses the bins, and the painter maps the last image onto the current camera until the next
-   arrives. Hexagons and squares use a lattice anchored at the world origin (stable under pan); clusters are a
-   greedy grid-based merge per half-octave of zoom. Lines and polygons take part as their box centre.
+   back as `AggDone`. Heatmaps reuse a weighted point index across zoom levels. While the camera moves,
+   nearby samples are grouped into weighted centroids and projected into the current view for a live
+   preview. The worker refines the density at device resolution. Hexagons and squares use a lattice
+   anchored at the world origin.
+   Clusters merge nearby points at half-octave zoom intervals. Lines and polygons contribute their box centre.
 
-The Layers panel (`layers_ui.rs`) edits the styles through `Core::update_style`; legends (`layers.rs`, drawn by
-`panel.rs`) come from the same classification. `perf_tests.rs` has the ignored timing tests quoted in the
-changelog (`cargo test -p theta-map-view --lib perf_ -- --ignored --nocapture`).
+The Data layers panel (`layers_ui.rs`, `layer_rows.rs`) edits the styles through `Core::update_style`.
+A layer’s classification also drives its legend. The GeoJSON export reprojects known coordinate systems
+to WGS 84. Standalone deck.gl pages embed the visible layers, camera centre, zoom, pitch and bearing
+without any tile service. Both Meridian and the web export use 512 pixels per world at zoom zero.
+
+Set `THETA_MAP_STATS=1` to log GPUI paint timings, data tile counts, aggregation time and the memory
+held by basemap meshes. For data-layer benchmarks run
+`cargo test -p theta-map-view --lib perf_ -- --ignored --nocapture`.
 
 ### Consoles, files and layout
 
@@ -891,7 +926,7 @@ compare. What it cannot do, it says: in-memory SQLite and DuckDB cannot be opene
 0.1.0-alpha.11 is the eleventh pre-release (0.1.0-alpha.1 to -alpha.10 came before it; the product was called Quarry until -alpha.4). The application is complete in the sense
 that every crate in the workspace is wired into it and used:
 
-- All fourteen crates exist and are used (the three added since alpha.5 are `theta-import`, `theta-chart` and `theta-diagram`); the application runs against PostgreSQL, MySQL/MariaDB and SQLite, and (since alpha.7) CockroachDB, Redshift, TimescaleDB, YugabyteDB, TiDB, DuckDB, SQL Server and ClickHouse. DuckDB runs locally; ClickHouse, CockroachDB, TimescaleDB, TiDB and SQL Server pass live tests in CI; Redshift and YugabyteDB are unverified. See the README's table.
+- All fifteen crates exist and are used. The application runs against PostgreSQL, MySQL/MariaDB and SQLite, and (since alpha.7) CockroachDB, Redshift, TimescaleDB, YugabyteDB, TiDB, DuckDB, SQL Server and ClickHouse. DuckDB runs locally; ClickHouse, CockroachDB, TimescaleDB, TiDB and SQL Server pass live tests in CI; Redshift and YugabyteDB are unverified. See the README's table.
 - Editor (Helix, Vim and Standard keymaps), completion, formatting, the SQL parser with diagnostics, quick fixes and rename, explorer,
   consoles, results grid with editing, the cell viewer, export and CSV import, the table editor, charts, ER diagrams, schema and data
   compare, table copy, search across tables, server administration, local history, running on several connections, query plans

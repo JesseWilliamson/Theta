@@ -173,11 +173,14 @@ pub struct ArcOptions {
     pub width_by: Option<WidthBy>,
 }
 
-/// Options of the Labels kind.
+/// Text overlay shared by all layer kinds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LabelOptions {
     /// The column whose text is shown.
     pub column: Option<String>,
+    /// Use each feature's display name when a column is not bound.
+    #[serde(default)]
+    pub feature_name: bool,
     /// Labels appear from this map zoom level.
     pub min_zoom: f32,
     /// Text size in px.
@@ -186,13 +189,16 @@ pub struct LabelOptions {
 
 impl Default for LabelOptions {
     fn default() -> Self {
-        LabelOptions { column: None, min_zoom: 4.0, size_px: 12.0 }
+        LabelOptions { column: None, feature_name: false, min_zoom: 4.0, size_px: 11.0 }
     }
 }
 
 /// Options of the Points kind (and the marker size of Auto).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointsOptions {
+    /// Draw a teardrop with its tip at the coordinate.
+    #[serde(default)]
+    pub pins: bool,
     /// Radius in px.
     pub radius_px: f32,
     /// Optional radius-by-column.
@@ -233,7 +239,8 @@ pub enum BinValue {
 
 impl BinValue {
     /// Every value, in menu order.
-    pub const ALL: [BinValue; 5] = [BinValue::Count, BinValue::Sum, BinValue::Mean, BinValue::Min, BinValue::Max];
+    pub const ALL: [BinValue; 5] =
+        [BinValue::Count, BinValue::Sum, BinValue::Mean, BinValue::Min, BinValue::Max];
 
     /// Menu label.
     pub fn label(self) -> &'static str {
@@ -401,7 +408,12 @@ pub struct MapDefaults {
 
 impl Default for MapDefaults {
     fn default() -> Self {
-        MapDefaults { heatmap_threshold: HEATMAP_AUTO_THRESHOLD, palette: None, detail_px: 0.6, point_budget: 20_000 }
+        MapDefaults {
+            heatmap_threshold: HEATMAP_AUTO_THRESHOLD,
+            palette: None,
+            detail_px: 0.6,
+            point_budget: 20_000,
+        }
     }
 }
 
@@ -427,13 +439,13 @@ impl Default for LayerStyle {
             opacity: 1.0,
             stroke_width: 1.5,
             fill: true,
-            points: PointsOptions { radius_px: 5.0, radius_by: None },
+            points: PointsOptions { pins: false, radius_px: 5.0, radius_by: None },
             heatmap: HeatmapOptions {
-                radius_px: 20.0,
+                radius_px: 36.0,
                 intensity: 1.0,
-                threshold: 0.03,
+                threshold: 0.01,
                 weight: None,
-                palette: PaletteId::Magma,
+                palette: PaletteId::Thermal,
                 reversed: false,
             },
             bins: BinOptions {
@@ -441,7 +453,7 @@ impl Default for LayerStyle {
                 value: BinValue::Count,
                 column: None,
                 method: Method::Quantile,
-                classes: 7,
+                classes: 5,
                 palette: PaletteId::Viridis,
                 reversed: false,
             },
@@ -455,6 +467,11 @@ impl Default for LayerStyle {
 }
 
 impl LayerStyle {
+    /// Legacy label-only layers implicitly use feature names without a binding.
+    pub fn has_labels(&self) -> bool {
+        self.labels.column.is_some() || self.labels.feature_name || self.kind == LayerKind::Labels
+    }
+
     /// The style a layer starts with: a heatmap for a large layer made only of points,
     /// otherwise Auto.
     #[cfg(test)]
@@ -465,7 +482,8 @@ impl LayerStyle {
     /// [`LayerStyle::automatic`] with the settings' defaults: the heatmap threshold, the palette
     /// and the tiling detail and budget.
     pub fn automatic_with(features: usize, only_points: bool, d: &MapDefaults) -> LayerStyle {
-        let kind = if only_points && features > d.heatmap_threshold { LayerKind::Heatmap } else { LayerKind::Auto };
+        let kind =
+            if only_points && features > d.heatmap_threshold { LayerKind::Heatmap } else { LayerKind::Auto };
         let mut s = LayerStyle { kind, ..LayerStyle::default() };
         s.tiling.detail_px = d.detail_px;
         s.tiling.point_budget = d.point_budget;
@@ -499,8 +517,13 @@ impl LayerStyle {
         if self.labels.column.as_ref().is_some_and(|c| !known(c)) {
             self.labels.column = None;
         }
-        self.labels.min_zoom = if self.labels.min_zoom.is_finite() { self.labels.min_zoom.clamp(0.0, 20.0) } else { 4.0 };
-        self.labels.size_px = if self.labels.size_px.is_finite() { self.labels.size_px.clamp(8.0, 24.0) } else { 12.0 };
+        self.labels.min_zoom =
+            if self.labels.min_zoom.is_finite() { self.labels.min_zoom.clamp(0.0, 20.0) } else { 4.0 };
+        self.labels.size_px = if self.labels.size_px.is_finite() {
+            self.labels.size_px.clamp(8.0, 24.0)
+        } else {
+            LabelOptions::default().size_px
+        };
         if self.points.radius_by.as_ref().is_some_and(|r| !known(&r.column)) {
             self.points.radius_by = None;
         }
@@ -572,7 +595,26 @@ mod tests {
         assert_eq!(s.tiling.point_budget, 20_000);
         assert!(s.tiling.drop_tiny_polygons && !s.tiling.keep_every_feature);
         assert_eq!(s.tiling.simplify, Simplify::DouglasPeucker);
-        assert!((5..=9).contains(&s.bins.classes));
+        assert_eq!(s.bins.classes, 5);
+        assert_eq!(s.labels.size_px, 11.0);
+    }
+
+    #[test]
+    fn labels_are_optional_on_every_layer_and_old_styles_still_load() {
+        for kind in LayerKind::ALL {
+            let mut style = LayerStyle { kind, ..Default::default() };
+            assert_eq!(style.has_labels(), kind == LayerKind::Labels);
+            style.labels.feature_name = true;
+            assert!(style.has_labels());
+            let mut json = serde_json::to_value(&style).unwrap();
+            json["labels"].as_object_mut().unwrap().remove("feature_name");
+            let mut old: LayerStyle = serde_json::from_value(json).unwrap();
+            assert_eq!(old.has_labels(), kind == LayerKind::Labels);
+            old.labels.column = Some("region".into());
+            assert!(old.has_labels());
+            old.sanitize(&[]);
+            assert_eq!(old.has_labels(), kind == LayerKind::Labels);
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ How Theta is put together, how to change it, and how it is tested, built and rel
    ├─► theta-editor-view ─► theta-editor, theta-sql, theta-core, theta-ui
    ├─► theta-grid        ─► theta-core, theta-geo, theta-ui
    ├─► theta-plan-view   ─► theta-core, theta-sql, theta-ui
-   ├─► theta-map-view    ─► theta-geo, theta-ui
+   ├─► theta-map-view    ─► meridian-map, theta-geo, theta-ui
    ├─► theta-drivers     ─► theta-core
    └─► theta-sql, theta-geo, theta-editor, theta-ui, theta-core
 ```
@@ -23,7 +23,7 @@ Layers, from the bottom:
 1. **Pure libraries**, no window system and mostly no I/O: `theta-core` (data model and the
    `Driver`/`Connection` traits), `theta-sql`, `theta-geo`, `theta-editor`. Their tests run in seconds
    with plain `cargo test`.
-2. **`theta-drivers`**: the only crate that talks to servers (Tokio; `tokio-postgres`, `mysql_async`,
+2. **`theta-drivers`**: the only crate that talks to database servers (Tokio; `tokio-postgres`, `mysql_async`,
    `rusqlite`, `russh`). Integration tests need real databases.
 3. **`theta-ui`**: settings, themes, bundled fonts and icons, fuzzy matching, a picker, small shared widgets. It
    needs GPUI but depends on nothing else in the workspace.
@@ -43,6 +43,7 @@ the answer comes back through `cx.spawn`.
 ```sh
 cargo test -p theta-core -p theta-sql -p theta-geo -p theta-editor      # seconds
 cargo test -p theta-drivers                                                # needs PostgreSQL + MariaDB
+cargo test -p meridian-map
 cargo test -p theta-grid -p theta-editor-view -p theta-plan-view -p theta-map-view -p theta-ui
 cargo test -p theta                                                        # the application: runs, edits, persistence
 cargo clippy --workspace --all-targets -- -D warnings
@@ -137,13 +138,13 @@ Tips for steps that drive the editor:
 | Variable | Effect |
 | --- | --- |
 | `THETA_CONFIG_DIR` | where settings, connections, themes, history, consoles and the layout live |
-| `THETA_CACHE_DIR` | base of the map tile cache (`<dir>/theta/tiles`) |
+| `THETA_CACHE_DIR` | base for the vector archive cache (`<dir>/meridian`) and deck.gl exports (`<dir>/theta/deck`) |
 | `THETA_DEMO=1` | same as `--demo` |
 | `THETA_WINDOW_SIZE=WxH` | initial window size (used by `script/shot` and the demos) |
-| `THETA_TILE_URL_OVERRIDE` | tile URL template that wins over the `map_tile_url` setting (a test hook) |
+| `THETA_TILE_URL_OVERRIDE` | local file path or HTTPS URL ending in `.pmtiles` for a Protomaps vector archive |
 | `THETA_GRID_TIMING=1` | print grid frame timings |
 | `THETA_EDITOR_PERF=1` | print editor frame costs (`editor_demo`, the app) |
-| `THETA_MAP_STATS` | `map_demo` prints map statistics |
+| `THETA_MAP_STATS` | logs map paint times, data tile counts, aggregation times and basemap mesh memory to stderr |
 | `THETA_TZ_OFFSET_MIN` | fixed time-zone offset, in minutes, for the timestamps in the Messages tab (default UTC) |
 | `THETA_TEST_SSH`, `THETA_TEST_SSH_DIR`, `THETA_TEST_SSH_PORT` | SSH integration tests |
 | `THETA_FUZZ_SEED`, `THETA_FUZZ_ITERS` | editor fuzz test |

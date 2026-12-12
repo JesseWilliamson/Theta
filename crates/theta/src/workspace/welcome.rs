@@ -69,6 +69,8 @@ impl Workspace {
             )
             .child(
                 h_flex()
+                    .flex_wrap()
+                    .justify_center()
                     .gap_3()
                     .child(
                         Button::new("welcome-add")
@@ -82,6 +84,12 @@ impl Workspace {
                             .icon(Icon::new(IconName::Database))
                             .label("Try the Demo Database")
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(WelcomeDemo), cx)),
+                    )
+                    .child(
+                        Button::new("welcome-map")
+                            .icon(Icon::new(IconName::Map))
+                            .label("Show Map")
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(ShowMap), cx)),
                     ),
             )
             .child(

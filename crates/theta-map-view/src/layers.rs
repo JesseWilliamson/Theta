@@ -2,8 +2,8 @@
 //! the legends, computed from a `LayerStyle` and the typed values of the features.
 
 use crate::agg::BinResult;
-use crate::classify::{self, MAX_CLASSES, short_number};
-use crate::model::{MapFeature, MapLayer};
+use crate::classify::{self, MAX_CLASSES, range_labels};
+use crate::model::{MapFeature, MapLayer, MapValue};
 use crate::palette::layer_color;
 use crate::ramp::{OTHER_GREY, PaletteId};
 use crate::style::{BinValue, ColorScheme, ColorSpec, HeatmapOptions, LayerStyle};
@@ -18,30 +18,110 @@ pub struct ColStat {
     pub numeric: bool,
     /// Non-NULL values.
     pub non_null: usize,
+    /// A varying measure or a repeated set of categories suitable for a preset.
+    pub recommended: bool,
+    /// A descriptive field suitable for labels.
+    pub label: bool,
 }
 
-/// Column statistics of layer `layer` (one pass over its features).
-pub fn column_stats(layer: &MapLayer, layer_idx: usize, prep: &Prepared, src: &[MapFeature]) -> Vec<ColStat> {
-    let n = layer.columns.len();
-    let (mut non_null, mut nums) = (vec![0usize; n], vec![0usize; n]);
-    for f in prep.features.iter().filter(|f| f.layer == layer_idx) {
-        for (i, v) in src[f.src].values.iter().enumerate().take(n) {
-            match v {
-                crate::model::MapValue::Null => {}
-                crate::model::MapValue::Num(_) => {
-                    non_null[i] += 1;
-                    nums[i] += 1;
-                }
-                crate::model::MapValue::Text(_) => non_null[i] += 1,
+#[derive(Default)]
+struct Profile<'a> {
+    non_null: usize,
+    numbers: usize,
+    first: Option<f64>,
+    varies: bool,
+    categories: Vec<&'a str>,
+}
+
+impl<'a> Profile<'a> {
+    fn record(&mut self, v: &'a MapValue) {
+        match v {
+            MapValue::Num(x) if x.is_finite() => {
+                self.numbers += 1;
+                self.varies |= *self.first.get_or_insert(*x) != *x;
             }
+            MapValue::Text(t) => {
+                // Stop tracking distinct values once a legend cannot hold them.
+                if self.categories.len() <= MAX_CLASSES && !self.categories.contains(&t.as_ref()) {
+                    self.categories.push(t);
+                }
+            }
+            _ => return,
+        }
+        self.non_null += 1;
+    }
+
+    fn stat(&self, name: &str, geometry_height: bool) -> ColStat {
+        let numeric = self.numbers > 0 && self.numbers * 10 >= self.non_null * 9;
+        // Recognise SQL aliases such as store_id, storeId, and route.name without
+        // treating legitimate measures ending in the same letters (e.g. paid) as IDs.
+        let field = name.trim().trim_end_matches(|c: char| !c.is_alphanumeric());
+        let suffix =
+            field.rsplit(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_ascii_lowercase();
+        let metadata = geometry_height
+            || matches!(
+                suffix.as_str(),
+                "id" | "gid"
+                    | "fid"
+                    | "uid"
+                    | "uuid"
+                    | "guid"
+                    | "rowid"
+                    | "objectid"
+                    | "key"
+                    | "pk"
+                    | "code"
+                    | "zip"
+                    | "postcode"
+                    | "lat"
+                    | "latitude"
+                    | "lon"
+                    | "lng"
+                    | "longitude"
+                    | "x"
+                    | "y"
+                    | "srid"
+                    | "geom"
+                    | "geometry"
+                    | "wkt"
+                    | "wkb"
+                    | "geojson"
+            )
+            || ["Id", "ID", "Latitude", "Longitude", "Lat", "Lon", "Lng"].iter().any(|s| {
+                field.strip_suffix(s).is_some_and(|prefix| prefix.ends_with(|c: char| c.is_ascii_lowercase()))
+            });
+        let label = !numeric
+            && self.non_null > 0
+            && (matches!(suffix.as_str(), "name" | "title" | "label") || field.ends_with("Name"));
+        let count = self.categories.len();
+        let recommended = !metadata
+            && !label
+            && if numeric {
+                self.varies
+            } else {
+                self.numbers == 0 && (2..=MAX_CLASSES).contains(&count) && count < self.non_null
+            };
+        ColStat { name: name.to_owned(), numeric, non_null: self.non_null, recommended, label }
+    }
+}
+
+/// Rank preset candidates by usefulness and coverage. Only the menu order changes,
+/// so saved and manual bindings still reference the original columns by name.
+pub fn column_stats(layer: &MapLayer, layer_idx: usize, prep: &Prepared, src: &[MapFeature]) -> Vec<ColStat> {
+    let mut profiles: Vec<_> = layer.columns.iter().map(|_| Profile::default()).collect();
+    for f in prep.features.iter().filter(|f| f.layer == layer_idx) {
+        for (p, v) in profiles.iter_mut().zip(&src[f.src].values) {
+            p.record(v);
         }
     }
-    layer
-        .columns
+    let mut stats: Vec<_> = profiles
         .iter()
+        .zip(&layer.columns)
         .enumerate()
-        .map(|(i, name)| ColStat { name: name.clone(), numeric: non_null[i] > 0 && nums[i] * 10 >= non_null[i] * 9, non_null: non_null[i] })
-        .collect()
+        .map(|(i, (p, name))| p.stat(name, layer.geometry_height(i).is_some()))
+        .collect();
+    stats.sort_by_key(|c| std::cmp::Reverse((c.recommended, c.numeric, c.label, c.non_null)));
+    stats
 }
 
 /// A legend for the overlay.
@@ -81,8 +161,16 @@ pub struct Coloring {
 
 /// Assign every feature of `layer_idx` a class in `class_of` (indexed like
 /// `prep.features`) according to the style's colour spec.
-pub fn color_layer(style: &LayerStyle, layer_idx: usize, columns: &[String], prep: &Prepared, src: &[MapFeature], class_of: &mut [u8]) -> Coloring {
-    let own: Vec<usize> = prep.features.iter().enumerate().filter(|(_, f)| f.layer == layer_idx).map(|(i, _)| i).collect();
+pub fn color_layer(
+    style: &LayerStyle,
+    layer_idx: usize,
+    columns: &[String],
+    prep: &Prepared,
+    src: &[MapFeature],
+    class_of: &mut [u8],
+) -> Coloring {
+    let own: Vec<usize> =
+        prep.features.iter().enumerate().filter(|(_, f)| f.layer == layer_idx).map(|(i, _)| i).collect();
     let ColorSpec::ByColumn(by) = &style.color else {
         for &i in &own {
             class_of[i] = 0;
@@ -118,20 +206,20 @@ pub fn color_layer(style: &LayerStyle, layer_idx: usize, columns: &[String], pre
                 };
             }
             let mut colors = by.palette.classes(n, by.reversed);
-            let mut entries: Vec<([u8; 3], String)> = colors
-                .iter()
-                .enumerate()
-                .map(|(k, c)| (*c, format!("{} \u{2013} {}", short_number(edges[k]), short_number(edges[k + 1]))))
-                .collect();
+            let mut entries: Vec<_> = colors.iter().copied().zip(range_labels(&edges)).collect();
             colors.push(OTHER_GREY);
             if missing {
                 entries.push((OTHER_GREY, "No value".into()));
             }
-            Coloring { colors, legend: Some(Legend { title: by.column.clone(), body: LegendBody::Classes(entries) }) }
+            Coloring {
+                colors,
+                legend: Some(Legend { title: by.column.clone(), body: LegendBody::Classes(entries) }),
+            }
         }
         ColorScheme::Categorical { top_n } => {
             let texts: Vec<Option<String>> = own.iter().map(|&i| value(i).and_then(|v| v.text())).collect();
-            let (top, other) = classify::top_values(texts.iter().flatten().map(String::as_str), top_n.min(MAX_CLASSES + 1));
+            let (top, other) =
+                classify::top_values(texts.iter().flatten().map(String::as_str), top_n.min(MAX_CLASSES + 1));
             let n = top.len();
             let mut missing = false;
             for (k, &i) in own.iter().enumerate() {
@@ -144,21 +232,36 @@ pub fn color_layer(style: &LayerStyle, layer_idx: usize, columns: &[String], pre
                 };
             }
             let mut colors = by.palette.classes(n, by.reversed);
-            let mut entries: Vec<([u8; 3], String)> = top.iter().zip(&colors).map(|((v, _), c)| (*c, v.clone())).collect();
+            let mut entries: Vec<([u8; 3], String)> =
+                top.iter().zip(&colors).map(|((v, _), c)| (*c, v.clone())).collect();
             colors.push(OTHER_GREY);
             if other > 0 || missing {
                 entries.push((OTHER_GREY, if other > 0 { "Other".into() } else { "No value".into() }));
             }
-            Coloring { colors, legend: Some(Legend { title: by.column.clone(), body: LegendBody::Classes(entries) }) }
+            Coloring {
+                colors,
+                legend: Some(Legend { title: by.column.clone(), body: LegendBody::Classes(entries) }),
+            }
         }
     }
 }
 
-/// Per-feature radius in px for the Points kind: constant, or scaled linearly between the
-/// column's smallest and largest value.
-pub fn radii(style: &LayerStyle, layer_idx: usize, columns: &[String], prep: &Prepared, src: &[MapFeature], out: &mut [f32]) {
+/// Interpolate symbol area, so doubling the mapped amount does not quadruple
+/// its visual weight. The user still sets the two endpoint radii in pixels.
+pub fn radii(
+    style: &LayerStyle,
+    layer_idx: usize,
+    columns: &[String],
+    prep: &Prepared,
+    src: &[MapFeature],
+    out: &mut [f32],
+) {
     let base = style.points.radius_px;
-    let by = style.points.radius_by.as_ref().and_then(|r| columns.iter().position(|c| *c == r.column).map(|c| (c, r)));
+    let by = style
+        .points
+        .radius_by
+        .as_ref()
+        .and_then(|r| columns.iter().position(|c| *c == r.column).map(|c| (c, r)));
     let own = prep.features.iter().enumerate().filter(|(_, f)| f.layer == layer_idx).map(|(i, _)| i);
     let Some((col, r)) = by else {
         own.for_each(|i| out[i] = base);
@@ -166,10 +269,13 @@ pub fn radii(style: &LayerStyle, layer_idx: usize, columns: &[String], prep: &Pr
     };
     let val = |i: usize| src[prep.features[i].src].values.get(col).and_then(|v| v.num());
     let own: Vec<usize> = own.collect();
-    let (lo, hi) = own.iter().filter_map(|&i| val(i)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    let (lo, hi) = own
+        .iter()
+        .filter_map(|&i| val(i))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
     for &i in &own {
         out[i] = match val(i) {
-            Some(x) if hi > lo => r.min_px + (r.max_px - r.min_px) * ((x - lo) / (hi - lo)) as f32,
+            Some(x) if hi > lo => scaled(Some(x), lo, hi, r.min_px.powi(2), r.max_px.powi(2)).sqrt(),
             Some(_) => (r.min_px + r.max_px) / 2.0,
             None => r.min_px,
         };
@@ -179,15 +285,27 @@ pub fn radii(style: &LayerStyle, layer_idx: usize, columns: &[String], prep: &Pr
 /// Per-feature stroke width in px for Lines and Arcs: `base`, or scaled linearly between the
 /// column's smallest and largest value when `by` names a known numeric column.
 #[allow(clippy::too_many_arguments)]
-pub fn widths(by: Option<&crate::style::WidthBy>, base: f32, layer_idx: usize, columns: &[String], prep: &Prepared, src: &[MapFeature], out: &mut [f32]) {
+pub fn widths(
+    by: Option<&crate::style::WidthBy>,
+    base: f32,
+    layer_idx: usize,
+    columns: &[String],
+    prep: &Prepared,
+    src: &[MapFeature],
+    out: &mut [f32],
+) {
     let by = by.and_then(|w| columns.iter().position(|c| *c == w.column).map(|c| (c, w)));
-    let own: Vec<usize> = prep.features.iter().enumerate().filter(|(_, f)| f.layer == layer_idx).map(|(i, _)| i).collect();
+    let own: Vec<usize> =
+        prep.features.iter().enumerate().filter(|(_, f)| f.layer == layer_idx).map(|(i, _)| i).collect();
     let Some((col, w)) = by else {
         own.iter().for_each(|&i| out[i] = base);
         return;
     };
     let val = |i: usize| src[prep.features[i].src].values.get(col).and_then(|v| v.num());
-    let (lo, hi) = own.iter().filter_map(|&i| val(i)).fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
+    let (lo, hi) = own
+        .iter()
+        .filter_map(|&i| val(i))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(x), b.max(x)));
     for &i in &own {
         out[i] = scaled(val(i), lo, hi, w.min_px, w.max_px);
     }
@@ -209,13 +327,7 @@ pub fn bins_legend(r: &BinResult, column: Option<&str>) -> Legend {
         (BinValue::Count, _) | (_, None) => "Count".to_string(),
         (w, Some(c)) => format!("{} of {c}", w.label()),
     };
-    let entries = r
-        .colors
-        .iter()
-        .enumerate()
-        .filter(|(k, _)| k + 1 < r.edges.len())
-        .map(|(k, c)| (*c, format!("{} \u{2013} {}", short_number(r.edges[k]), short_number(r.edges[k + 1]))))
-        .collect();
+    let entries = r.colors.iter().copied().zip(range_labels(&r.edges)).collect();
     Legend { title, body: LegendBody::Classes(entries) }
 }
 
@@ -256,7 +368,6 @@ pub fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use crate::model::MapValue;
     use crate::style::{ColorBy, RadiusBy};
     use crate::world::prepare;
     use theta_geo::{Feature, Geometry};
@@ -296,8 +407,43 @@ mod tests {
     }
 
     #[test]
+    fn route_defaults_prefer_distance_and_keep_identifiers_available() {
+        let (_, mut features, prep) = feats(&[(num(1.), text("North")), (num(2.), text("South"))]);
+        let layer = MapLayer::new(
+            "route",
+            ["id", "name", "storeId", "latitude", "distance_km", "constant"].map(str::to_owned).to_vec(),
+        );
+        for (i, f) in features.iter_mut().enumerate() {
+            let n = i as f64;
+            f.values.extend([num(n), num(-35. + n), num(7. + n), num(1.)]);
+        }
+        let stats = column_stats(&layer, 0, &prep, &features);
+        assert_eq!(stats[0].name, "distance_km");
+        assert!(stats[0].recommended);
+        assert!(stats[1..].iter().all(|s| !s.recommended));
+        assert!(stats.iter().any(|s| s.name == "name" && s.label));
+        assert!(stats.iter().any(|s| s.name == "id" && s.numeric));
+        assert_eq!(layer.columns[0], "id");
+    }
+
+    #[test]
+    fn repeated_categories_rank_above_unique_text_and_keys() {
+        let (mut layer, mut features, prep) =
+            feats(&[(num(1.), text("A")), (num(2.), text("B")), (num(3.), text("A"))]);
+        layer.columns = vec!["store_id".into(), "region".into(), "description".into()];
+        for (i, f) in features.iter_mut().enumerate() {
+            f.values.push(text(&format!("Shop {i}")));
+        }
+        let stats = column_stats(&layer, 0, &prep, &features);
+        assert_eq!(stats[0].name, "region");
+        assert!(stats[0].recommended);
+        assert!(stats[1..].iter().all(|s| !s.recommended));
+    }
+
+    #[test]
     fn numeric_colouring_assigns_classes_and_a_legend() {
-        let vals: Vec<(MapValue, MapValue)> = (0..100).map(|i| (num(f64::from(i)), text("x"))).chain([(MapValue::Null, text("x"))]).collect();
+        let vals: Vec<(MapValue, MapValue)> =
+            (0..100).map(|i| (num(f64::from(i)), text("x"))).chain([(MapValue::Null, text("x"))]).collect();
         let (l, f, p) = feats(&vals);
         let mut style = LayerStyle::default();
         style.color = ColorSpec::ByColumn(ColorBy {
@@ -351,13 +497,18 @@ mod tests {
     }
 
     #[test]
-    fn radius_scales_between_min_and_max() {
-        let (l, f, p) = feats(&[(num(0.0), text("a")), (num(5.0), text("a")), (num(10.0), text("a")), (MapValue::Null, text("a"))]);
+    fn point_area_scales_between_min_and_max() {
+        let (l, f, p) = feats(&[
+            (num(0.0), text("a")),
+            (num(5.0), text("a")),
+            (num(10.0), text("a")),
+            (MapValue::Null, text("a")),
+        ]);
         let mut st = LayerStyle::default();
         st.points.radius_by = Some(RadiusBy { column: "n".into(), min_px: 2.0, max_px: 12.0 });
         let mut r = vec![0f32; 4];
         radii(&st, 0, &l.columns, &p, &f, &mut r);
-        assert_eq!(r, vec![2.0, 7.0, 12.0, 2.0]);
+        assert_eq!(r, vec![2.0, 74.0f32.sqrt(), 12.0, 2.0]);
         radii(&LayerStyle::default(), 0, &l.columns, &p, &f, &mut r);
         assert!(r.iter().all(|x| *x == 5.0));
     }

@@ -80,6 +80,7 @@ fn commands() -> Vec<Command> {
         cmd!("Focus Results", "View", IconName::Table, FocusResults),
         cmd!("Local History…", "Console", IconName::Clock, ShowLocalHistory),
         cmd!("Show Chart", "View", IconName::ChartColumn, ShowChart),
+        cmd!("Show Map", "View", IconName::Map, ShowMap),
         cmd!("Show History", "View", IconName::Clock, ShowHistory),
         cmd!("Next Result Set", "View", IconName::ChevronRight, NextResult),
         cmd!("Previous Result Set", "View", IconName::ChevronLeft, PreviousResult),

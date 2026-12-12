@@ -66,6 +66,7 @@ pub fn groups() -> Vec<Group> {
                 item!("Focus Results", FocusResults),
                 Sep,
                 item!("Show Chart", ShowChart),
+                item!("Show Map", ShowMap),
                 item!("Show History", ShowHistory),
                 item!("Toggle Cell Viewer", ToggleCellViewer),
             ],

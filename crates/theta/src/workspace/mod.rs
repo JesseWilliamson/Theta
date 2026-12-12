@@ -1189,9 +1189,10 @@ impl Render for Workspace {
         let on_table = self.active_tab.is_some_and(|id| {
             self.is_table_tab(id) || self.admin_tab(id).is_some() || self.tool_tab(id).is_some()
         });
-        // Nothing to show in the results panel before the first connection: the welcome view takes the room.
+        // The map can be explored before the first connection or query.
         let welcome = self.active_console().is_none() && self.store.read(cx).configs().is_empty();
-        let bottom = (bottom_open && !on_table && !welcome).then(|| self.render_bottom_panel(window, cx));
+        let bottom = (bottom_open && (self.state.bottom_tab == BottomTab::Map || (!on_table && !welcome)))
+            .then(|| self.render_bottom_panel(window, cx));
         let status = self.render_status_bar(window, cx);
 
         div()
@@ -1320,6 +1321,7 @@ impl Render for Workspace {
                 this.pick_table_for(palette::TablePurpose::Copy, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ShowChart, window, cx| this.show_chart(window, cx)))
+            .on_action(cx.listener(|this, _: &ShowMap, window, cx| this.show_map(window, cx)))
             .on_action(cx.listener(|this, _: &ShowHistory, window, cx| this.show_history(window, cx)))
             .on_action(cx.listener(|this, _: &NextResult, _, cx| this.results.update(cx, |r, cx| r.step(1, cx))))
             .on_action(cx.listener(|this, _: &PreviousResult, _, cx| this.results.update(cx, |r, cx| r.step(-1, cx))))

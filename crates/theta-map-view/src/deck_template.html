@@ -58,7 +58,7 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:
   // Layer builders: Theta's layer model mapped onto deck.gl layers.
   function build(L) {
     var P = L.props, D = L.data, op = P.opacity;
-    var base = { id: L.id, pickable: true, opacity: op, visible: enabled[L.id] && (L.minZoom == null || zoom >= L.minZoom) };
+    var base = { id: L.id, pickable: !L.parent, opacity: op, visible: enabled[L.parent || L.id] && (L.minZoom == null || zoom >= L.minZoom) };
     var cls = function (i) { return L.palette[D.cls ? D.cls[i] : 0]; };
     switch (L.cls) {
       case "GeoJsonLayer": {
@@ -123,13 +123,15 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:
         }));
       case "TextLayer": {
         var props = Object.assign(base, {
-          data: idx(D.n), getPosition: function (i) { return [D.lon[i], D.lat[i]]; },
-          getText: function (i) { return D.text[i]; },
+          data: D.rows || idx(D.n),
+          getPosition: D.rows ? function (row) { return [row[0], row[1]]; } : function (i) { return [D.lon[i], D.lat[i]]; },
+          getText: D.rows ? function (row) { return row[2]; } : function (i) { return D.text[i]; },
           getSize: P.size, sizeUnits: "pixels",
           getColor: dark ? [235, 238, 242, 255] : [24, 28, 33, 255],
           background: true, getBackgroundColor: dark ? [20, 22, 26, 200] : [255, 255, 255, 200],
-          backgroundPadding: [3, 1], getTextAnchor: P.anchor, getAlignmentBaseline: "center",
-          getPixelOffset: P.anchor === "start" ? [8, 0] : [0, 0],
+          backgroundPadding: [3, 1], getAlignmentBaseline: "center",
+          getTextAnchor: D.rows ? function (row) { return row.length > 3 ? "start" : "middle"; } : P.anchor,
+          getPixelOffset: D.rows ? function (row) { return row.length > 3 ? [row[3] + 5, 0] : [0, 0]; } : [0, 0],
           fontFamily: "system-ui, sans-serif", characterSet: "auto"
         });
         if (deck.CollisionFilterExtension) {
@@ -145,20 +147,29 @@ html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:
   }
 
   var map = new maplibregl.Map({
-    container: "map", style: SPEC.style, center: [SPEC.view.lon, SPEC.view.lat], zoom: SPEC.view.zoom - 1,
-    attributionControl: { compact: false, customAttribution: SPEC.attribution || undefined },
-    maxPitch: 0, dragRotate: false
+    container: "map", style: SPEC.style, center: [SPEC.view.lon, SPEC.view.lat], zoom: SPEC.view.zoom,
+    bearing: SPEC.view.bearing, pitch: SPEC.view.pitch, maxPitch: 77
   });
-  map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-right");
+  map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "bottom-right");
   var overlay = new deck.MapboxOverlay({ interleaved: false, layers: [], getTooltip: tooltip });
   map.addControl(overlay);
 
-  function layers() { return SPEC.layers.map(build).filter(Boolean); }
+  function layers() {
+    var result = SPEC.layers.map(build).filter(Boolean);
+    SPEC.layers.forEach(function (L) {
+      if (L.labels) result.push(build({
+        id: L.id + "-labels", parent: L.id, cls: "TextLayer", minZoom: L.labels.minZoom,
+        data: L.labels, props: { opacity: L.props.opacity, size: L.labels.size }
+      }));
+    });
+    return result;
+  }
   function refresh() { overlay.setProps({ layers: layers() }); }
   map.on("load", refresh);
   map.on("zoom", function () {
-    var z = map.getZoom() + 1, was = zoom; zoom = z;
-    if (SPEC.layers.some(function (L) { return L.minZoom != null && (was >= L.minZoom) !== (z >= L.minZoom); })) refresh();
+    var z = map.getZoom(), was = zoom; zoom = z;
+    function crossed(level) { return level != null && (was >= level) !== (z >= level); }
+    if (SPEC.layers.some(function (L) { return crossed(L.minZoom) || (L.labels && crossed(L.labels.minZoom)); })) refresh();
   });
 
   // Tooltip: the row's properties.

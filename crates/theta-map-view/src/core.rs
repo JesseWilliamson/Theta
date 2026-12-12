@@ -4,24 +4,20 @@
 use crate::camera::{Camera, FIT_PADDING, Transform};
 use crate::grid::{degree_step, nice_step, tick_label, ticks};
 use crate::index::GridIndex;
-use crate::loader::{TileImage, TileLoader, TileResult};
 use crate::lod::LodCache;
 use crate::measure_tool::{Measurement, Metric};
 use crate::model::{MapFeature, MapLayer};
-use crate::tiles::{Lru, MEMORY_TILES, TileKey, cache_root, plan_requests, template_hash};
 use crate::world::{Mode, Prepared, WorldFeature, lon_lat_to_world, prepare, world_to_lon_lat};
-use std::collections::HashSet;
+use meridian_map::{
+    engine::{Engine, View},
+    momentum::Momentum,
+};
 use std::sync::Arc;
 use std::time::Instant;
-use theta_geo::{BBox, Coord, TileId, hit_test};
+use theta_geo::{BBox, Coord, hit_test};
 
 /// Seconds for an animation to cover ~63% of the remaining distance.
 const SMOOTHING_S: f64 = 0.085;
-/// Consecutive failed tile fetches before the "offline?" chip appears.
-const OFFLINE_AFTER: u32 = 3;
-/// How long new tile requests stay paused once the network looks down.
-const PAUSE_AFTER_OFFLINE: std::time::Duration = std::time::Duration::from_secs(20);
-
 /// Animation targets; each frame moves the camera a fraction of the way there.
 #[derive(Default)]
 pub struct Anim {
@@ -29,25 +25,32 @@ pub struct Anim {
     pub zoom: Option<(f64, [f64; 2])>,
     /// Fly the viewport centre (world coords) and level.
     pub fly: Option<(Coord, f64)>,
+    pub momentum: Momentum,
+    pub anchor: Coord,
     last_tick: Option<Instant>,
 }
 
 impl Anim {
     /// Whether something is still moving.
     pub fn active(&self) -> bool {
-        self.zoom.is_some() || self.fly.is_some()
+        self.zoom.is_some() || self.fly.is_some() || self.momentum.active()
     }
 
     /// Stop all animation (the user grabbed the map).
     pub fn cancel(&mut self) {
         self.zoom = None;
         self.fly = None;
+        self.momentum.stop();
         self.last_tick = None;
     }
 }
 
 /// An in-progress mouse drag.
 pub struct Drag {
+    pub button: gpui_kit::MouseButton,
+    pub rotate: bool,
+    pub additive: bool,
+    pub box_start: Option<Coord>,
     /// Last pointer position (viewport px).
     pub last: [f64; 2],
     /// Total pointer travel, to tell a click from a drag.
@@ -59,163 +62,8 @@ pub struct Drag {
 pub struct Pinned {
     /// Feature index.
     pub feature: usize,
-    /// Where the card is anchored (viewport px).
-    pub at: [f64; 2],
-}
-
-/// Decoded tiles plus the bookkeeping of what is being fetched.
-pub struct TileStore {
-    /// Decoded tiles, most recently used last.
-    pub lru: Lru<TileKey, TileImage>,
-    /// The worker pool.
-    pub loader: TileLoader,
-    /// The URL template in use.
-    pub template: String,
-    /// Deepest zoom level the basemap serves; the map overzooms past it.
-    pub max_zoom: u8,
-    hash: u64,
-    transient: bool,
-    transient_visible: HashSet<TileId>,
-    /// Tiles whose fetch failed; not retried until the user presses Retry.
-    pub failed: HashSet<TileId>,
-    /// Failures since the last success.
-    pub consecutive_failures: u32,
-    pub(crate) last_error: Option<String>,
-    last_wanted: Vec<TileId>,
-    pub(crate) last_plan: Vec<TileId>,
-    /// While set and in the future, no new requests are started (the network looks down).
-    paused_until: Option<Instant>,
-}
-
-impl TileStore {
-    /// A store caching under the standard cache directory.
-    pub fn new(template: String) -> Self {
-        TileStore {
-            lru: Lru::new(MEMORY_TILES),
-            loader: TileLoader::new(cache_root()),
-            hash: template_hash(&template),
-            transient: crate::providers::Provider::parse(&template).is_some(),
-            transient_visible: HashSet::new(),
-            template,
-            max_zoom: 19,
-            failed: HashSet::new(),
-            consecutive_failures: 0,
-            last_error: None,
-            last_wanted: Vec::new(),
-            last_plan: Vec::new(),
-            paused_until: None,
-        }
-    }
-
-    /// The URL template changed (settings edit).
-    pub fn set_template(&mut self, template: String) {
-        if template != self.template {
-            if self.transient {
-                let old = self.hash;
-                self.lru.retain(|k| k.template_hash != old);
-            }
-            self.hash = template_hash(&template);
-            self.transient = crate::providers::Provider::parse(&template).is_some();
-            self.transient_visible.clear();
-            self.template = template;
-            self.failed.clear();
-            self.consecutive_failures = 0;
-            self.last_error = None;
-            self.paused_until = None;
-            self.last_wanted.clear();
-            self.last_plan.clear();
-            self.loader.set_wanted(&self.template, Vec::new());
-        }
-    }
-
-    /// Key for `tile` under the current template.
-    pub fn key(&self, tile: TileId) -> TileKey {
-        TileKey { template_hash: self.hash, tile }
-    }
-
-    /// The decoded image for `tile`, if loaded.
-    pub fn image(&self, tile: TileId) -> Option<&TileImage> {
-        self.lru.peek(&self.key(tile))
-    }
-
-    /// Tell the workers which tiles the viewport needs now (nearest first).
-    pub fn want(&mut self, visible: &[TileId]) {
-        // Tiles on screen are the most recently used, so eviction takes the ones that
-        // scrolled away first.
-        for t in visible {
-            let key = TileKey { template_hash: self.hash, tile: *t };
-            let _ = self.lru.get(&key);
-        }
-        if visible == self.last_wanted.as_slice() {
-            return;
-        }
-        self.last_wanted = visible.to_vec();
-        let hash = self.hash;
-        if self.transient {
-            // Keep paid tiles only while displayed; moving out of view evicts them
-            // rather than reusing stale images or maintaining a separate HTTP cache.
-            self.transient_visible = visible.iter().copied().collect();
-            self.lru.retain(|k| k.template_hash != hash || self.transient_visible.contains(&k.tile));
-        }
-        let paused = self.paused_until.is_some_and(|t| Instant::now() < t);
-        let plan = if paused {
-            Vec::new()
-        } else {
-            plan_requests(
-                visible,
-                |t| self.lru.contains(&TileKey { template_hash: hash, tile: t }),
-                &HashSet::new(),
-                &self.failed,
-                usize::MAX,
-            )
-        };
-        if plan != self.last_plan {
-            self.loader.set_wanted(&self.template, plan.clone());
-            self.last_plan = plan;
-        }
-    }
-
-    /// Absorb one worker result; true when the view should repaint.
-    pub fn accept(&mut self, r: TileResult) -> bool {
-        if r.key.template_hash != self.hash || (self.transient && !self.transient_visible.contains(&r.key.tile)) {
-            return false;
-        }
-        match r.image {
-            Ok(img) => {
-                self.consecutive_failures = 0;
-                self.last_error = None;
-                self.failed.remove(&r.key.tile);
-                self.lru.insert(r.key, img);
-                true
-            }
-            Err(error) => {
-                self.last_error = Some(error);
-                self.failed.insert(r.key.tile);
-                self.consecutive_failures += 1;
-                if self.consecutive_failures >= OFFLINE_AFTER {
-                    // Stop hammering a dead network; Retry (or a template change) lifts this.
-                    self.paused_until = Some(Instant::now() + PAUSE_AFTER_OFFLINE);
-                }
-                self.last_wanted.clear();
-                self.consecutive_failures == OFFLINE_AFTER || (self.transient && self.consecutive_failures == 1)
-            }
-        }
-    }
-
-    /// Forget failures and fetch again.
-    pub fn retry(&mut self) {
-        self.failed.clear();
-        self.consecutive_failures = 0;
-        self.last_error = None;
-        self.paused_until = None;
-        self.last_plan.clear();
-        self.last_wanted.clear();
-    }
-
-    /// Whether the "Basemap unavailable" chip should show.
-    pub fn offline(&self) -> bool {
-        self.consecutive_failures >= OFFLINE_AFTER || (self.transient && self.consecutive_failures > 0)
-    }
+    /// Map-space anchor, independent of the camera or viewport.
+    pub world: Coord,
 }
 
 /// A data set projected, indexed and summarised, ready to install. Building it is the
@@ -228,7 +76,6 @@ pub struct Built {
     layer_counts: Vec<usize>,
     pub(crate) source: Arc<Vec<MapFeature>>,
     stats: Vec<Vec<crate::layers::ColStat>>,
-    globe: Arc<crate::globe::GlobeData>,
 }
 
 /// Project `features` and index them.
@@ -242,9 +89,12 @@ pub fn build(layers: Vec<MapLayer>, features: Arc<Vec<MapFeature>>) -> Built {
             *c += 1;
         }
     }
-    let stats = layers.iter().enumerate().map(|(i, l)| crate::layers::column_stats(l, i, &prepared, &features)).collect();
-    let globe = Arc::new(crate::globe::GlobeData::new(&prepared, &features));
-    Built { prepared: Arc::new(prepared), index, layers, layer_counts, source: features, stats, globe }
+    let stats = layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| crate::layers::column_stats(l, i, &prepared, &features))
+        .collect();
+    Built { prepared: Arc::new(prepared), index, layers, layer_counts, source: features, stats }
 }
 
 /// Everything the panel and its paint code share.
@@ -259,21 +109,32 @@ pub struct Core {
     pub layers: Vec<MapLayer>,
     /// Features per layer.
     pub layer_counts: Vec<usize>,
-    pub(crate) globe: crate::globe_scene::Globe,
-    /// The flat camera.
+    pub engine: Option<Engine>,
+    pub background: [f32; 3],
+    pub pixel_ratio: f32,
+    pub image: Option<(meridian_map::Camera, Arc<gpui_kit::RenderImage>)>,
+    pub error: Option<String>,
+    pub native_cache: (usize, usize),
+    pub path: String,
+    pub clock: Instant,
+    pub flat: bool,
     pub camera: Camera,
     /// Whether paint has reported a real viewport size yet.
     pub size_known: bool,
     /// Fit the data on the next paint.
     pub pending_fit: bool,
+    fitted_view: Option<Transform>,
+    sidebar_open: bool,
     /// Simplification cache.
     pub lod: LodCache,
     /// Animation targets.
     pub anim: Anim,
     /// Hovered feature (index into `prepared.features`).
     pub hover: Option<usize>,
-    /// Selected result row.
-    pub selected_row: Option<usize>,
+    /// Back-to-front order of the individual markers in the displayed frame.
+    pub drawn_markers: Vec<(usize, Coord)>,
+    /// Feature indices, including all geometries when selected from a grid row.
+    pub selected: std::collections::BTreeSet<usize>,
     /// Pinned card.
     pub pinned: Option<Pinned>,
     /// Pointer position in viewport px while over the map.
@@ -284,16 +145,10 @@ pub struct Core {
     pub measuring: bool,
     /// Measure tool state.
     pub measure: Measurement,
-    /// Basemap tiles on (the selected basemap has tiles).
-    pub basemap: bool,
-    /// The selected basemap: attribution, dark/light, deepest zoom.
     pub basemap_info: crate::basemap::Basemap,
-    /// Dim tiles in dark themes.
-    pub dim: bool,
-    /// Tile cache and loader.
-    pub tiles: TileStore,
     /// Whether the last paint drew the graticule/grid (so labels are shown).
     pub grid_shown: bool,
+    pub(crate) basemap_draws: usize,
     /// Paint timing since the last `take_paint_stats`: frames, total ms, max ms.
     pub paint_stats: (u32, f64, f64),
     /// Layer model runtime: colours, tiles, aggregation results (see `layerstate.rs`).
@@ -301,17 +156,31 @@ pub struct Core {
 }
 
 impl Core {
-    /// Switch to `b` (a settings change or first paint); a no-op when nothing differs.
-    pub fn apply_basemap(&mut self, b: &crate::basemap::Basemap) {
-        if self.basemap_info == *b {
-            return;
-        }
-        self.basemap = b.template.is_some() && b.configuration_hint().is_none();
-        self.tiles.set_template(if self.basemap { b.template.clone().unwrap_or_default() } else { String::new() });
-        self.tiles.max_zoom = b.max_zoom;
-        self.basemap_info = b.clone();
+    pub fn view(&self) -> Option<View> {
+        let Camera::Geo(camera) = self.camera else { return None };
+        let destination = self.anim.zoom.map(|(z, [x, y])| {
+            let mut c = camera;
+            c.zoom(z - c.z, x, y);
+            c
+        });
+        Some(View {
+            camera,
+            destination,
+            theme: self.basemap_info.meridian_theme(),
+            pixel_ratio: self.pixel_ratio,
+            background: self.background,
+        })
     }
-
+    pub fn displayed(&self) -> Camera {
+        if let Camera::Geo(v) = self.camera
+            && let Some((c, _)) = &self.image
+        {
+            // Until the next frame arrives, centre the old image and its
+            // features together in the resized viewport.
+            return Camera::Geo(meridian_map::Camera { w: v.w, h: v.h, ..*c });
+        }
+        self.camera
+    }
     /// An empty core.
     pub fn new(template: String) -> Self {
         Core {
@@ -321,23 +190,32 @@ impl Core {
             layers: Vec::new(),
             layer_counts: Vec::new(),
             camera: Camera::fit(Mode::Geographic, None, [800.0, 400.0]),
-            globe: crate::globe_scene::Globe::default(),
+            clock: Instant::now(),
+            engine: None,
+            background: [0.; 3],
+            image: None,
+            error: None,
+            path: template,
+            native_cache: (0, 0),
+            pixel_ratio: 1.,
+            flat: false,
             size_known: false,
             pending_fit: false,
+            fitted_view: None,
+            sidebar_open: false,
             lod: LodCache::default(),
             anim: Anim::default(),
             hover: None,
-            selected_row: None,
+            drawn_markers: Vec::new(),
+            selected: Default::default(),
             pinned: None,
             pointer: None,
             drag: None,
             measuring: false,
             measure: Measurement::new(Metric::Geodesic),
-            basemap: true,
             basemap_info: crate::basemap::builtins().remove(0),
-            dim: true,
-            tiles: TileStore::new(template),
             grid_shown: false,
+            basemap_draws: 0,
             paint_stats: (0, 0.0, 0.0),
             ls: crate::layerstate::LayerState::default(),
         }
@@ -363,17 +241,31 @@ impl Core {
         self.anim.cancel();
         self.hover = None;
         self.pinned = None;
-        self.selected_row = None;
+        self.selected.clear();
+        self.drawn_markers.clear();
+        self.drag = None;
         self.measure = Measurement::new(self.metric());
         self.measuring = false;
         let size = self.camera.size();
-        self.camera = self.fit_camera(false, size);
-        self.pending_fit = true;
-        self.globe.install(b.globe, self.prepared.mode == Mode::Geographic, &self.layers, &self.source);
-        let center = self.camera.transform().invert([size[0] * 0.5, size[1] * 0.5]);
-        if self.prepared.mode == Mode::Geographic {
-            self.globe.camera.reposition(crate::world::world_to_lon_lat(center), 1.0);
+        // A query without geometry must not take the user back to the home view.
+        self.fitted_view = None;
+        self.pending_fit = !self.is_empty();
+        if self.pending_fit || self.camera.mode() != self.prepared.mode {
+            self.camera = self.fit_camera(false, size);
         }
+    }
+
+    pub fn resize_map(&mut self, size: Coord, sidebar_open: bool) {
+        let toggled = self.sidebar_open != sidebar_open;
+        self.sidebar_open = sidebar_open;
+        let refit = toggled && self.fitted_view == Some(self.camera.transform()) && !self.anim.active();
+        self.camera.set_size(size);
+        if self.pending_fit || refit {
+            self.pending_fit = false;
+            self.camera = self.fit_camera(false, size);
+            self.fitted_view = Some(self.camera.transform());
+        }
+        self.size_known = true;
     }
 
     /// Drop all content.
@@ -400,40 +292,256 @@ impl Core {
         self.layers.get(f.layer).is_none_or(|l| l.visible)
     }
 
+    pub(crate) fn surface(&self) -> Option<crate::projection::Surface> {
+        match self.camera {
+            Camera::Geo(c) if c.globe => Some(crate::projection::Surface::new(c)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn view_transform(&self) -> Transform {
+        self.surface().map_or_else(|| self.camera.transform(), |s| s.transform())
+    }
+
+    pub(crate) fn project_world(&self, w: Coord) -> Option<Coord> {
+        self.surface().map_or_else(|| Some(self.camera.transform().apply(w)), |s| s.project(w))
+    }
+
+    pub(crate) fn pointer_world(&self, p: Coord) -> Option<Coord> {
+        self.surface().map_or_else(
+            || Some(self.camera.transform().invert(p)),
+            |s| {
+                s.unproject(p).map(|mut w| {
+                    w[0] += (s.transform().center[0] - w[0]).round();
+                    w
+                })
+            },
+        )
+    }
+
+    pub(crate) fn toggle_projection(&mut self) {
+        let Camera::Geo(c) = &mut self.camera else { return };
+        self.anim.cancel();
+        self.flat = !self.flat;
+        c.flat = self.flat;
+        c.update_projection();
+        self.hover = None;
+    }
+
+    pub(crate) fn on_marker(&self, id: usize, at: Coord, p: Coord) -> bool {
+        let r = f64::from(self.ls.radius_of[id]);
+        let dx = p[0] - at[0];
+        let dy = p[1] - at[1];
+        if self.style(self.prepared.features[id].layer).points.pins {
+            let r = r + 1.5;
+            dx.hypot(dy + r * 1.65) <= r + 2. || (dy <= 3. && dy >= -1.65 * r && dx.abs() <= 3. - dy * 0.6)
+        } else {
+            dx.hypot(dy) <= r.max(7.)
+        }
+    }
+
+    fn pick_margin(&self) -> f64 {
+        self.layers
+            .iter()
+            .filter_map(|l| l.style.as_ref())
+            .filter(|s| s.kind.can_tile())
+            .map(|s| {
+                let r = f64::from(s.points.radius_by.as_ref().map_or(s.points.radius_px, |by| by.max_px));
+                if s.points.pins { (r + 1.5) * 2.65 + 2. } else { r }
+            })
+            .fold(10., f64::max)
+    }
+
+    fn card_projection(camera: Camera, mut at: Coord) -> Option<Coord> {
+        if let Camera::Geo(c) = camera {
+            if c.globe {
+                return crate::projection::Surface::new(c).project(at);
+            }
+            at[0] += (c.x - at[0]).round();
+        }
+        Some(camera.transform().apply(at))
+    }
+
+    pub fn card_anchor(&self, feature: usize, p: Coord) -> Option<Pinned> {
+        let f = self.prepared.features.get(feature)?;
+        let camera = self.displayed();
+        let world = if f.kinds.points && !f.kinds.lines && !f.kinds.polygons {
+            // A MultiPoint can have members on opposite hemispheres.
+            let mut closest = None;
+            let mut distance = f64::INFINITY;
+            crate::world::for_each_part(&f.geom, &mut |part| {
+                if let crate::world::Part::Point(c) = part
+                    && let Some(screen) = Self::card_projection(camera, c)
+                {
+                    let d = (screen[0] - p[0]).hypot(screen[1] - p[1]);
+                    if d < distance {
+                        distance = d;
+                        closest = Some(c);
+                    }
+                }
+            });
+            closest?
+        } else if self.kind(f.layer) == crate::LayerKind::Points {
+            f.bbox.center()
+        } else if let Camera::Geo(c) = camera
+            && c.globe
+        {
+            crate::projection::Surface::new(c).unproject(p)?
+        } else {
+            camera.transform().invert(p)
+        };
+        Some(Pinned { feature, world })
+    }
+
+    pub fn card_screen(&self, pinned: Pinned) -> Option<Coord> {
+        let f = self.prepared.features.get(pinned.feature)?;
+        if !self.layer_visible(f) {
+            return None;
+        }
+        let camera = self.displayed();
+        let mut p = Self::card_projection(camera, pinned.world)?;
+        let [w, h] = camera.size();
+        if !(0.0..w).contains(&p[0]) || !(0.0..h).contains(&p[1]) {
+            return None;
+        }
+        if self.style(f.layer).points.pins
+            && f.kinds.points
+            && (self.kind(f.layer).can_tile() || self.kind(f.layer) == crate::LayerKind::Clusters)
+        {
+            p[1] -= 1.65 * (f64::from(self.ls.radius_of[pinned.feature]) + 1.5);
+        }
+        Some(p)
+    }
+
+    fn surface_hit_at(&self, p: Coord) -> Option<usize> {
+        if let Some((_, c)) = self.cluster_under(p) {
+            return (c.count == 1).then_some(c.feature as usize);
+        }
+        let surface = self.surface()?;
+        let margin = self.pick_margin().max(32.);
+        let at = surface.unproject(p).or_else(|| surface.unproject([p[0], p[1] + margin]))?;
+        let mut query = BBox { min: at, max: at };
+        for i in 0..16 {
+            let a = i as f64 * std::f64::consts::TAU / 16.0;
+            let Some(mut w) = surface.unproject([p[0] + margin * a.cos(), p[1] + margin * a.sin()]) else {
+                query = surface.bounds();
+                break;
+            };
+            w[0] += (at[0] - w[0]).round();
+            query = query.union(BBox { min: w, max: w });
+        }
+        let mut ids = Vec::new();
+        let mut candidates = Vec::new();
+        for k in -1..=1 {
+            let k = f64::from(k);
+            self.index.query_into(
+                &BBox { min: [query.min[0] + k, query.min[1]], max: [query.max[0] + k, query.max[1]] },
+                &mut ids,
+            );
+            candidates.extend_from_slice(&ids);
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        let mut best = None;
+        // Use the same clipped paths as painting: hidden vertices must never bridge
+        // across the front hemisphere in the hit test.
+        for id in candidates {
+            let id = id as usize;
+            let f = &self.prepared.features[id];
+            if !self.layer_visible(f)
+                || self.kind(f.layer).is_aggregate()
+                || self.kind(f.layer).is_overlay()
+                || !self.kept_in_tiles(id)
+            {
+                continue;
+            }
+            let mut hit = false;
+            let tolerance = f64::from(self.ls.radius_of.get(id).copied().unwrap_or(5.0)).max(5.0);
+            if self.kind(f.layer) == crate::LayerKind::Points && !f.kinds.points {
+                hit = surface
+                    .project(f.bbox.center())
+                    .is_some_and(|q| (q[0] - p[0]).hypot(q[1] - p[1]) <= tolerance);
+            } else {
+                crate::world::for_each_part(&f.geom, &mut |part| match part {
+                    crate::world::Part::Point(c) => {
+                        hit |= surface.project(c).is_some_and(|q| self.on_marker(id, q, p));
+                    }
+                    crate::world::Part::Line(line) => {
+                        for line in surface.line(line) {
+                            hit |= hit_test(&theta_geo::Geometry::LineString(line), &|c| c, p, 5.0);
+                        }
+                    }
+                    crate::world::Part::Polygon(rings) => {
+                        let rings: Vec<_> = rings.iter().map(|r| surface.ring(r)).collect();
+                        if rings.first().is_some_and(|r| r.len() >= 3) {
+                            hit |= hit_test(&theta_geo::Geometry::Polygon(rings), &|c| c, p, 3.0);
+                        }
+                    }
+                });
+            }
+            if hit {
+                let rank = if f.kinds.points {
+                    2
+                } else if f.kinds.lines {
+                    1
+                } else {
+                    0
+                };
+                if best.is_none_or(|b| (rank, id) > b) {
+                    best = Some((rank, id));
+                }
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
     /// A camera framing the data (the visible layers when `visible_only`, falling back to
     /// everything), along the shortest longitude arc so antimeridian data is not spread
     /// across the world.
     pub fn fit_camera(&self, visible_only: bool, size: [f64; 2]) -> Camera {
         let feats = &self.prepared.features;
         let shown = feats.iter().filter(|f| !visible_only || self.layer_visible(f)).map(|f| f.bbox);
-        if visible_only && feats.iter().all(|f| !self.layer_visible(f)) {
-            return Camera::fit_boxes(self.prepared.mode, feats.iter().map(|f| f.bbox), size, FIT_PADDING);
+        let mut camera = if visible_only && feats.iter().all(|f| !self.layer_visible(f)) {
+            Camera::fit_boxes(self.prepared.mode, feats.iter().map(|f| f.bbox), size, FIT_PADDING)
+        } else {
+            Camera::fit_boxes(self.prepared.mode, shown, size, FIT_PADDING)
+        };
+        if let Camera::Geo(c) = &mut camera {
+            c.flat = self.flat;
+            c.update_projection();
         }
-        Camera::fit_boxes(self.prepared.mode, shown, size, FIT_PADDING)
+        camera
+    }
+
+    pub fn box_zoom(&mut self, a: Coord, b: Coord) {
+        let width = (a[0] - b[0]).abs();
+        let height = (a[1] - b[1]).abs();
+        if width.min(height) < 4. {
+            return;
+        }
+        let mut target = self.displayed();
+        match &mut target {
+            Camera::Geo(c) => c.box_zoom(a, b),
+            Camera::Planar(_) => {
+                let [w, h] = target.size();
+                let center = target.unproject([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]);
+                target.zoom_around([w * 0.5, h * 0.5], (w / width).min(h / height).log2());
+                target.center_on(center);
+            }
+        }
+        if target.level() > self.displayed().level() {
+            self.fly_to(&target);
+        }
     }
 
     /// Fit everything, animated.
     pub fn fit_all(&mut self) {
         let target = self.fit_camera(true, self.camera.size());
-        if self.globe.active {
-            let size = self.camera.size();
-            let c = target.unproject([size[0] * 0.5, size[1] * 0.5]);
-            // Match the flat fit around a local region, without endlessly zooming on
-            // a one-point data set or treating global data as a Mercator rectangle.
-            let lat_scale = c[1].to_radians().cos().abs().max(0.12);
-            let flat_radius = target.transform().scale[0].abs() / (std::f64::consts::TAU * lat_scale);
-            let base = f64::from(self.globe.camera.overview().radius(size));
-            let zoom = (flat_radius / base).clamp(1.0, 32.0) as f32;
-            self.globe.camera.reposition(c, zoom);
-            self.pinned = None;
-        } else {
-            self.fly_to(&target);
-        }
+        self.fly_to(&target);
     }
 
-    /// Fly to a camera state (the viewport size of `target` is ignored).
     pub fn fly_to(&mut self, target: &Camera) {
-        self.anim.zoom = None;
+        self.anim.cancel();
         // A target below the minimum zoom (the window was resized since) could never be
         // reached and would keep the animation running forever.
         let (lo, hi) = self.camera.level_limits();
@@ -443,12 +551,7 @@ impl Core {
     /// Zoom by `delta` levels around `anchor` (viewport px), smoothly. Repeated calls
     /// accumulate on the pending target so fast wheel spins feel continuous.
     pub fn zoom_by(&mut self, delta: f64, anchor: [f64; 2]) {
-        if self.globe.active {
-            self.globe.camera.zoom_by(delta, anchor, self.camera.size());
-            self.hover = None;
-            self.pinned = None;
-            return;
-        }
+        self.anim.momentum.stop();
         let (lo, hi) = self.camera.level_limits();
         self.anim.fly = None;
         let base = self.anim.zoom.map_or(self.camera.level(), |(t, _)| t);
@@ -457,34 +560,30 @@ impl Core {
 
     /// Pan the viewport by a screen delta in the direction the *viewport* moves.
     pub fn nudge(&mut self, dx: f64, dy: f64) {
-        if self.globe.active {
-            self.pan_by(-dx, -dy);
-            return;
-        }
-        self.anim.zoom = None;
-        let t = self.camera.transform();
-        let (cw, level) = self.anim.fly.unwrap_or((t.center, self.camera.level()));
-        // Viewport moving right means world centre moving right.
-        let w = [cw[0] + dx / t.scale[0], cw[1] + dy / t.scale[1]];
-        self.anim.fly = Some((w, level));
+        let mut target = self.camera;
+        target.pan_by(-dx, -dy);
+        self.fly_to(&target);
     }
 
-    pub fn pan_by(&mut self, dx: f64, dy: f64) {
-        if self.globe.active {
-            self.globe.camera.rotate(dx, dy, self.camera.size());
-            self.pinned = None;
-        } else {
-            self.camera.pan_by(dx, dy);
+    pub fn pointer_coord(&self, p: Coord) -> Option<Coord> {
+        let camera = self.displayed();
+        if let Camera::Geo(c) = camera
+            && c.globe
+        {
+            return crate::projection::Surface::new(c).unproject(p).map(world_to_lon_lat);
         }
+        let result = camera.unproject(p);
+        result.iter().all(|v| v.is_finite()).then_some(result)
     }
 
-    /// A pointer in the map's own coordinate space. Globe sky is not a coordinate.
-    pub fn pointer_coord(&self, p: [f64; 2]) -> Option<Coord> {
-        if self.globe.active {
-            self.globe.camera.pick_surface(p, self.camera.size())
-        } else {
-            Some(self.camera.unproject(p))
+    pub fn motion(&mut self, p: Coord, delta: Coord, rotate: bool) {
+        let [dx, dy] = delta;
+        match &mut self.camera {
+            Camera::Geo(c) if rotate => c.rotate(dx, dy),
+            Camera::Geo(c) => c.drag(p[0], p[1], dx, dy),
+            Camera::Planar(_) => self.camera.pan_by(dx, dy),
         }
+        self.hover = None;
     }
 
     /// Advance animations; true while more frames are needed.
@@ -496,6 +595,14 @@ impl Core {
         let dt =
             self.anim.last_tick.map_or(0.016, |t| now.duration_since(t).as_secs_f64()).clamp(0.001, 0.05);
         self.anim.last_tick = Some(now);
+        if self.anim.momentum.active() {
+            let [dx, dy] = self.anim.momentum.advance(dt);
+            match &mut self.camera {
+                Camera::Geo(c) if self.anim.momentum.rotating => c.rotate(dx, dy),
+                Camera::Geo(c) => c.glide(self.anim.anchor, dx, dy),
+                Camera::Planar(_) => self.camera.pan_by(dx, dy),
+            }
+        }
         let k = 1.0 - (-dt / SMOOTHING_S).exp();
         let size = self.camera.size();
         if let Some((target, anchor)) = self.anim.zoom {
@@ -509,6 +616,10 @@ impl Core {
         }
         if let Some((center, level)) = self.anim.fly {
             let d = level - self.camera.level();
+            let mut center = center;
+            if let Camera::Geo(c) = self.camera {
+                center[0] += (c.x - center[0]).round();
+            }
             let mid = [size[0] / 2.0, size[1] / 2.0];
             let t = self.camera.transform();
             let px = ((center[0] - t.center[0]) * t.scale[0]).hypot((center[1] - t.center[1]) * t.scale[1]);
@@ -544,8 +655,8 @@ impl Core {
             let r = t.world_rect(size, margin_px);
             return vec![(0.0, r)];
         }
-        let r = t.world_rect(size, margin_px);
-        let w = copy_window(t);
+        let r = self.surface().map_or_else(|| t.world_rect(size, margin_px), |s| s.bounds());
+        let w = self.surface().map_or_else(|| copy_window(t), |s| copy_window(&s.transform()));
         let (x0, x1) = (r.min[0].max(w[0]), r.max[0].min(w[1]));
         if x0 > x1 {
             return Vec::new();
@@ -562,9 +673,25 @@ impl Core {
     }
 
     /// The top-most feature under `p` (viewport px), if any.
-    pub fn hit_at(&mut self, p: [f64; 2]) -> Option<usize> {
-        if self.globe.active {
-            return self.globe.hit_at(p);
+    pub fn hit_at(&mut self, p: Coord) -> Option<usize> {
+        let next = self.camera;
+        self.camera = self.displayed();
+        let hit = self.hit_displayed(p);
+        self.camera = next;
+        hit
+    }
+    fn hit_displayed(&mut self, p: Coord) -> Option<usize> {
+        // Query the same projected tips that were painted, including MultiPoints,
+        // cluster singles and pins crossing tile boundaries.
+        if let Some(&(id, _)) = self.drawn_markers.iter().rev().find(|&&(id, tip)| {
+            (tip[0] - p[0]).abs() <= 44.
+                && self.layer_visible(&self.prepared.features[id])
+                && self.on_marker(id, tip, p)
+        }) {
+            return Some(id);
+        }
+        if self.surface().is_some() {
+            return self.surface_hit_at(p);
         }
         if let Some((_, c)) = self.cluster_under(p) {
             return (c.count == 1).then_some(c.feature as usize);
@@ -572,7 +699,18 @@ impl Core {
         let t = self.camera.transform();
         let level = t.lod_level();
         let w = t.invert(p);
-        let reach = 8.0 / t.scale[0].abs();
+        let margin = self.pick_margin();
+        let reach = if t.axis_aligned() {
+            margin / t.scale[0].abs()
+        } else {
+            [-margin, margin]
+                .into_iter()
+                .map(|dy| {
+                    let q = t.invert([p[0] + margin, p[1] + dy]);
+                    (q[0] - w[0]).hypot(q[1] - w[1])
+                })
+                .fold(0., f64::max)
+        };
         let window = copy_window(&t);
         let ks: Vec<f64> = match self.prepared.mode {
             Mode::Planar => vec![0.0],
@@ -612,12 +750,28 @@ impl Core {
                 if best.is_some_and(|b| (rank, id) <= b) {
                     continue;
                 }
+                let project = |c: Coord| t.apply([c[0] + k, c[1]]);
+                if f.kinds.points && !f.kinds.lines && !f.kinds.polygons {
+                    crate::world::for_each_part(&f.geom, &mut |part| {
+                        if let crate::world::Part::Point(c) = part
+                            && self.on_marker(id, project(c), p)
+                        {
+                            best = Some((rank, id));
+                        }
+                    });
+                    continue;
+                }
+                if self.kind(f.layer) == crate::LayerKind::Points {
+                    if self.on_marker(id, project(f.bbox.center()), p) {
+                        best = Some((rank, id));
+                    }
+                    continue;
+                }
                 let tiny = {
                     let (bw, bh) = (f.bbox.width() * t.scale[0].abs(), f.bbox.height() * t.scale[1].abs());
                     bw < 1.0 && bh < 1.0
                 };
                 let geom = self.lod.pick(level, id, &f.geom, f.vertices);
-                let project = |c: Coord| t.apply([c[0] + k, c[1]]);
                 let tol = if tiny { tol.max(5.0) } else { tol };
                 if hit_test(&geom, &project, p, tol) {
                     best = Some((rank, id));
@@ -632,15 +786,29 @@ impl Core {
         self.prepared.features.iter().enumerate().filter(|(_, f)| f.row == row).map(|(i, _)| i).collect()
     }
 
+    pub fn select_feature(&mut self, id: usize, additive: bool, point: Coord) -> bool {
+        if !additive {
+            self.selected.clear();
+        }
+        if !self.selected.insert(id) {
+            self.selected.remove(&id);
+            self.pinned = None;
+            return false;
+        }
+        self.pinned = self.card_anchor(id, point);
+        true
+    }
+
     /// Highlight a row, optionally flying to it.
     pub fn select_row(&mut self, row: Option<usize>, zoom_to: bool) {
-        self.selected_row = row;
+        self.selected.clear();
         self.pinned = None;
         let Some(row) = row else { return };
+        let ids = self.features_of_row(row);
+        self.selected.extend(ids.iter().copied());
         if !zoom_to {
             return;
         }
-        let ids = self.features_of_row(row);
         let Some(bbox) = ids.iter().map(|i| self.prepared.features[*i].bbox).reduce(BBox::union) else {
             return;
         };
@@ -656,23 +824,21 @@ impl Core {
             let ctr = bbox.min;
             target.center_on(ctr);
         }
-        if self.globe.active {
-            let s = self.camera.size();
-            let coord = target.unproject([s[0] * 0.5, s[1] * 0.5]);
-            self.globe.camera.reposition(coord, self.globe.camera.zoom);
-        } else {
-            self.fly_to(&target);
-        }
+        self.fly_to(&target);
     }
 
     /// Screen position of a coordinate in the data's own space as the measure tool stores it.
-    pub fn measure_screen(&self, c: Coord) -> [f64; 2] {
-        self.camera.project(c)
+    pub fn measure_screen(&self, c: Coord) -> Option<[f64; 2]> {
+        if self.surface().is_some() {
+            self.project_world(crate::world::geographic_world(c))
+        } else {
+            Some(self.camera.project(c))
+        }
     }
 
     /// The pointer position as the measure tool stores coordinates.
-    pub fn measure_coord_at(&self, p: [f64; 2]) -> Coord {
-        self.camera.unproject(p)
+    pub fn measure_coord_at(&self, p: [f64; 2]) -> Option<Coord> {
+        self.pointer_coord(p)
     }
 }
 
@@ -790,11 +956,33 @@ mod tests {
     }
 
     fn core_with_size(features: Vec<MapFeature>, size: [f64; 2]) -> Core {
-        let mut c = Core::new("http://127.0.0.1:9/{z}/{x}/{y}.png".into());
+        let mut c = Core::new("test.pmtiles".into());
         c.set_features(vec![MapLayer::new("geom", vec![])], features);
         c.camera.set_size(size);
         c.camera = Camera::fit(c.prepared.mode, c.prepared.bbox, size);
         c
+    }
+
+    #[test]
+    fn docking_refits_the_initial_bounds_and_preserves_manual_views() {
+        let mut c = core_with(vec![pt(10., 50., 0), pt(10.5, 50., 1)]);
+        let wide = [1200., 600.];
+        let narrow = [810., 600.];
+        c.resize_map(wide, false);
+        let initial = c.camera.transform();
+        c.resize_map(narrow, true);
+        assert!(c.camera.transform().scale[0] < initial.scale[0]);
+        for lon in [10., 10.5] {
+            let x = c.camera.project([lon, 50.])[0];
+            assert!((39.9..=narrow[0] - 39.9).contains(&x));
+        }
+        c.resize_map(wide, false);
+        assert_eq!(c.camera.transform(), initial);
+        c.nudge(100., 60.);
+        let manual = c.camera.transform();
+        c.resize_map(narrow, true);
+        assert_eq!(c.camera.transform().center, manual.center);
+        assert_eq!(c.camera.transform().scale, manual.scale);
     }
 
     #[test]
@@ -803,6 +991,49 @@ mod tests {
         let s = c.camera.project([10.5, 50.2]);
         assert_eq!(c.hit_at(s).map(|i| c.prepared.features[i].row), Some(1));
         assert_eq!(c.hit_at([s[0] + 40.0, s[1] + 40.0]), None);
+    }
+
+    #[test]
+    fn overlapping_pins_pick_the_front_tip_even_with_reversed_input_order() {
+        let mut c = core_with(vec![pt(0., -1., 0), pt(0., 1., 1)]);
+        c.update_style(0, |s| {
+            s.points.pins = true;
+            s.points.radius_px = 9.;
+        });
+        c.drawn_markers = vec![(0, [400., 308.]), (1, [400., 300.])];
+        crate::scene::sort_markers(&mut c.drawn_markers);
+        assert_eq!(c.hit_at([400., 286.]), Some(0));
+        c.drawn_markers.reverse();
+        assert_eq!(c.hit_at([400., 286.]), Some(1));
+    }
+
+    #[test]
+    fn pin_head_is_pickable_and_popup_follows_the_displayed_globe() {
+        let mut c = core_with(vec![pt(0., 0., 0)]);
+        c.update_style(0, |s| {
+            s.points.pins = true;
+            s.points.radius_px = 10.;
+        });
+        for zoom in [10., 2.] {
+            c.camera = Camera::geo([0., 0.], zoom, [800., 600.]);
+            let head = [400., 281.];
+            assert_eq!(c.hit_at(head), Some(0));
+            assert_eq!(c.hit_at([400., 318.]), None);
+            c.pinned = c.card_anchor(0, head);
+            let before = c.card_screen(c.pinned.unwrap()).unwrap();
+            c.motion([430., 300.], [30., 0.], false);
+            let after = c.card_screen(c.pinned.unwrap()).unwrap();
+            assert!((after[0] - before[0]).abs() > 10.);
+            assert!((after[0] - c.camera.project([0., 0.])[0]).abs() < 0.01);
+        }
+        c.camera = Camera::geo([180., 0.], 2., [800., 600.]);
+        assert!(c.card_screen(c.pinned.unwrap()).is_none());
+        c.camera = Camera::geo([0., 0.], 2., [800., 600.]);
+        assert!(c.card_screen(c.pinned.unwrap()).is_some());
+        c.toggle_projection();
+        assert!(c.card_screen(c.pinned.unwrap()).is_some());
+        c.layers[0].visible = false;
+        assert!(c.card_screen(c.pinned.unwrap()).is_none());
     }
 
     #[test]
@@ -906,34 +1137,7 @@ mod tests {
         }
         let s = c.camera.project([100.0, -30.0]);
         assert!((s[0] - 400.0).abs() < 1.0 && (s[1] - 300.0).abs() < 1.0, "{s:?}");
-        assert_eq!(c.selected_row, Some(1));
-    }
-
-    #[test]
-    fn offline_chip_after_three_failures_and_retry_clears() {
-        let mut c = core_with(vec![pt(0.0, 0.0, 0)]);
-        for i in 0..3 {
-            let key = c.tiles.key(TileId { z: 1, x: i, y: 0 });
-            c.tiles.accept(TileResult { key, image: Err("boom".into()) });
-        }
-        assert!(c.tiles.offline());
-        assert_eq!(c.tiles.failed.len(), 3);
-        c.tiles.retry();
-        assert!(!c.tiles.offline() && c.tiles.failed.is_empty());
-    }
-
-    #[test]
-    fn requests_pause_while_offline_until_retry() {
-        let mut c = core_with(vec![pt(0.0, 0.0, 0)]);
-        for i in 0..3 {
-            let key = c.tiles.key(TileId { z: 1, x: i, y: 0 });
-            c.tiles.accept(TileResult { key, image: Err("boom".into()) });
-        }
-        c.tiles.want(&[TileId { z: 2, x: 0, y: 0 }]);
-        assert!(c.tiles.last_plan.is_empty(), "paused: nothing is requested");
-        c.tiles.retry();
-        c.tiles.want(&[TileId { z: 2, x: 1, y: 1 }]);
-        assert_eq!(c.tiles.last_plan, vec![TileId { z: 2, x: 1, y: 1 }]);
+        assert!(c.selected.contains(&1));
     }
 
     /// How many times a feature is painted: the copies from `copy_queries` that find it.
@@ -951,95 +1155,47 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_is_painted_once_however_many_worlds_fit_the_viewport() {
-        let pts: Vec<_> = [(-170.0, 10.0), (-90.0, 40.0), (0.0, 0.0), (100.0, -30.0), (175.0, 60.0)]
-            .iter()
-            .enumerate()
-            .map(|(i, p)| pt(p.0, p.1, i))
-            .collect();
-        for size in [[1320.0, 240.0], [900.0, 420.0], [500.0, 800.0]] {
-            let mut c = core_with(pts.clone());
-            // zoomed out to the floor, centred anywhere
-            for center_lon in [0.0, 40.0, -150.0, 179.0] {
-                c.camera = Camera::Geo(theta_geo::MapView { center: [center_lon, 20.0], zoom: -5.0, size });
-                if let Camera::Geo(v) = &mut c.camera {
-                    v.clamp_zoom();
-                }
-                for id in 0..pts.len() {
-                    let at = painted_copies(&c, id, size);
-                    // every point whose copy lies in the viewport is painted exactly once
-                    let t = c.camera.transform();
-                    let x = c.prepared.features[id].bbox.min[0];
-                    let visible_copy = at.iter().filter(|k| {
-                        let s = t.apply([x + **k, 0.0])[0];
-                        (-24.0..=size[0] + 24.0).contains(&s)
-                    });
-                    assert!(
-                        visible_copy.count() <= 1,
-                        "{size:?} centre {center_lon}: point {id} copies {at:?}"
-                    );
-                    assert!(at.len() <= 1, "{size:?} centre {center_lon}: point {id} copies {at:?}");
-                }
-            }
+    fn across_the_dateline_each_point_is_drawn_once() {
+        let mut c = core_with(vec![pt(179.99, 0., 0), pt(-179.99, 0., 1)]);
+        c.camera = Camera::geo([180., 0.], 11., [800., 600.]);
+        for id in 0..2 {
+            assert_eq!(painted_copies(&c, id, c.camera.size()).len(), 1);
+            let p = c.camera.project(if id == 0 { [179.99, 0.] } else { [-179.99, 0.] });
+            assert_eq!(c.hit_at(p), Some(id));
         }
+    }
+    #[test]
+    fn empty_map_keeps_navigation_and_measurement() {
+        let mut c = core_with(vec![]);
+        assert!(c.surface().is_some());
+        c.toggle_projection();
+        c.motion([400., 300.], [50., -80.], true);
+        c.motion([200., 400.], [50., 8.], false);
+        let view = c.view().unwrap();
+        assert!(view.camera.pitch > 0.);
+        let pos = c.pointer_coord([200., 400.]).unwrap();
+        let s = c.measure_screen(pos).unwrap();
+        assert!((s[0] - 200.).hypot(s[1] - 400.) < 1e-6);
+        c.clear();
+        assert_eq!(c.view(), Some(view));
     }
 
     #[test]
-    fn every_world_point_is_visible_when_the_world_is_narrower_than_the_panel() {
-        // 25 points all around the globe, a 1320x240 panel fitted to them: all inside, none twice.
-        let pts: Vec<_> = (0..25)
-            .map(|i| {
-                let f = f64::from(i);
-                pt(-170.0 + f * 14.0, -35.0 + (f * 37.0) % 90.0, i as usize)
-            })
-            .collect();
-        let size = [1320.0, 240.0];
-        let c = core_with_size(pts.clone(), size);
-        let t = c.camera.transform();
-        assert!(t.scale[0] < size[0], "more than one world fits the panel");
-        for id in 0..pts.len() {
-            let at = painted_copies(&c, id, size);
-            assert_eq!(at.len(), 1, "point {id} is painted once: {at:?}");
-            let b = c.prepared.features[id].bbox;
-            let s = t.apply([b.min[0] + at[0], b.min[1]]);
-            assert!(s[0] >= 0.0 && s[0] <= size[0] && s[1] >= 0.0 && s[1] <= size[1], "point {id} at {s:?}");
-        }
+    fn dragging_continues_after_release() {
+        let mut c = core_with(vec![pt(151., -33., 0)]);
+        c.anim.anchor = [400., 300.];
+        c.anim.momentum.begin(0);
+        c.anim.momentum.record(20, 40., 0.);
+        c.anim.momentum.release_pan(22, 0., 0., meridian_map::momentum::DEFAULT_INERTIA);
+        let before = c.camera.center_world();
+        assert!(c.step_anim(Instant::now()));
+        assert!(c.camera.center_world()[0] < before[0]);
+        c.anim.cancel();
+        assert!(!c.step_anim(Instant::now()));
     }
-
-    #[test]
-    fn hit_testing_uses_the_painted_copy_only() {
-        let mut c = core_with(vec![pt(0.0, 0.0, 0), pt(100.0, 30.0, 1)]);
-        let size = [1320.0, 240.0];
-        c.camera = Camera::Geo(theta_geo::MapView { center: [0.0, 15.0], zoom: -5.0, size });
-        if let Camera::Geo(v) = &mut c.camera {
-            v.clamp_zoom();
-        }
-        let t = c.camera.transform();
-        let w = t.scale[0]; // pixels per world
-        // On the painted copy (the one centred on the camera) the point is found ...
-        let s = c.camera.project([100.0, 30.0]);
-        assert_eq!(c.hit_at(s).map(|i| c.prepared.features[i].row), Some(1));
-        // ... and one world to the right or left, where only the dimmed basemap repeats, it is not.
-        for dir in [-1.0, 1.0] {
-            let other = [s[0] + dir * w, s[1]];
-            if (0.0..size[0]).contains(&other[0]) {
-                assert_eq!(c.hit_at(other), None, "no feature on a repeated copy of the basemap");
-            }
-        }
-        // The measure tool sees the same copy: a click on a repeated copy reads as the real lon/lat.
-        let click = [s[0] + w, s[1]];
-        let ll = c.measure_coord_at(click);
-        assert!((ll[0] - 100.0).abs() < 1e-6 || (ll[0] + 260.0).abs() < 1e-6, "{ll:?}");
-        let back = c.measure_screen(ll);
-        assert!(
-            (back[0] - s[0]).abs() < 1e-6,
-            "stored coordinates are drawn on the central copy: {back:?} {s:?}"
-        );
-    }
-
     #[test]
     fn a_feature_on_the_window_edge_is_in_one_copy_not_two() {
-        let window = copy_window(&Transform { half: [0.0, 0.0], center: [0.5, 0.5], scale: [1.0, 1.0] });
+        let window = copy_window(&Transform::linear([0.5, 0.5], [0., 0.], [1., 1.]));
         let at = |x: f64| BBox { min: [x, 0.0], max: [x, 0.0] };
         for x in [0.0, 1.0] {
             let n = (-3..=3).filter(|k| drawn_at(&at(x), f64::from(*k), window)).count();
@@ -1054,7 +1210,7 @@ mod tests {
 
     #[test]
     fn planar_data_is_never_repeated() {
-        let mut c = Core::new("http://127.0.0.1:9/{z}/{x}/{y}.png".into());
+        let mut c = Core::new("test.pmtiles".into());
         c.set_features(
             vec![MapLayer::new("geom", vec![])],
             vec![MapFeature {
@@ -1072,55 +1228,129 @@ mod tests {
     }
 
     #[test]
-    fn globe_interaction_leaves_flat_camera_unchanged_and_keeps_the_selected_row() {
-        let mut c = core_with(vec![pt(0.0, 18.0, 0), pt(175.0, -5.0, 1)]);
-        c.camera.set_size([900.0, 600.0]);
-        c.camera.pan_by(84.0, -35.0);
-        let flat = c.camera.transform();
-        let globe = c.globe.camera;
-        c.globe.active = true;
-        c.pan_by(120.0, 30.0);
-        c.zoom_by(1.0, [450.0, 300.0]);
-        assert_ne!(c.globe.camera, globe);
-        assert_eq!(c.globe.camera.zoom, 2.0);
-        assert_eq!(c.pointer_coord([450.0, 300.0]), Some(c.globe.camera.center()));
-        c.select_row(Some(1), true);
-        assert!((c.globe.camera.center()[0] - 175.0).abs() < 0.001);
-        c.globe.active = false;
-        assert_eq!(c.camera.transform(), flat);
-        assert_eq!(c.selected_row, Some(1));
-    }
-
-    #[test]
-    fn globe_does_not_show_flat_heatmap_density_legend() {
+    fn heatmap_legend_is_the_same_in_both_projections() {
         let mut c = core_with(vec![pt(10.0, 35.0, 0)]);
         let mut layer = MapLayer::new("geom", vec![]);
         layer.style = Some(crate::LayerStyle { kind: crate::LayerKind::Heatmap, ..Default::default() });
         c.set_features(vec![layer], vec![pt(10.0, 35.0, 0)]);
         assert_eq!(c.legends().len(), 1);
-        c.globe.active = true;
-        assert!(c.legends().is_empty());
+        c.camera = Camera::geo([0., 0.], 2., c.camera.size());
+        assert_eq!(c.legends().len(), 1);
+    }
+
+    #[test]
+    fn box_zoom_animates_and_flat_survives_refit() {
+        let mut c = core_with(vec![]);
+        c.toggle_projection();
+        c.camera = c.fit_camera(false, [800., 600.]);
+        let before = c.camera.level();
+        assert!(!c.view().unwrap().camera.globe);
+        c.box_zoom([600., 450.], [200., 150.]);
+        assert_eq!(c.camera.level(), before);
+        let mut now = Instant::now();
+        assert!(c.step_anim(now));
+        for _ in 0..300 {
+            now += std::time::Duration::from_millis(16);
+            if !c.step_anim(now) {
+                break;
+            }
+        }
+        assert!((c.camera.level() - before - 1.).abs() < 0.001);
+        assert!(c.surface().is_none());
+        c.toggle_projection();
+        assert!(c.surface().is_some());
+    }
+
+    #[test]
+    fn control_toggles_individual_features_even_in_one_row() {
+        let mut c = core_with(vec![pt(0., 0., 0), pt(1., 0., 0)]);
+        assert!(c.select_feature(0, false, [0.; 2]));
+        assert!(c.select_feature(1, true, [0.; 2]));
+        assert_eq!(c.selected.len(), 2);
+        assert!(!c.select_feature(1, true, [0.; 2]));
+        assert!(c.selected.contains(&0));
+        c.select_feature(1, false, [0.; 2]);
+        assert!(!c.selected.contains(&0));
+        c.clear();
+        assert!(c.selected.is_empty());
+    }
+
+    #[test]
+    fn switching_projection_preserves_tools_styles_selection_and_location() {
+        let mut c = core_with(vec![pt(151.2, -33.8, 0)]);
+        c.camera = Camera::geo([151.2, -33.8], 12., [900., 600.]);
+        c.measuring = true;
+        c.measure.push([151.2, -33.8]);
+        c.measure.push([151.3, -33.9]);
+        let distance = c.measure.total();
+        c.selected.insert(0);
+
+        let style = c.style(0).clone();
+        c.toggle_projection();
+        assert!(c.view().unwrap().camera.flat);
+        assert_eq!(c.camera.level(), 12.);
+        assert!(c.measuring);
+        assert_eq!(c.measure.total(), distance);
+        assert_eq!(c.style(0), &style);
+        assert!(c.selected.contains(&0));
+        assert!((c.pointer_coord([450., 300.]).unwrap()[0] - 151.2).abs() < 1e-6);
+        c.toggle_projection();
+        assert!((c.camera.level() - 12.0).abs() < 1e-6);
+        assert_eq!(c.measure.points.len(), 2);
+    }
+
+    #[test]
+    fn globe_measurement_rejects_sky_and_keeps_hidden_endpoints_out_of_labels() {
+        let mut c = core_with(vec![pt(0.0, 0.0, 0)]);
+        c.camera.set_size([800.0, 600.0]);
+        c.camera = Camera::geo([0., 0.], 2., c.camera.size());
+
+        assert_eq!(c.measure_coord_at([0.0, 0.0]), None);
+        assert_eq!(c.measure_coord_at([400.0, 300.0]), Some([0.0, 0.0]));
+        assert_eq!(c.measure_screen([180.0, 0.0]), None);
+        assert_eq!(c.measure_screen([0.0, 0.0]), Some([400.0, 300.0]));
+    }
+
+    #[test]
+    fn globe_picks_visible_geometry_and_respects_layer_visibility_and_kind() {
+        let mut c = core_with(vec![pt(0.0, 0.0, 0), pt(180.0, 0.0, 1)]);
+        c.camera.set_size([800.0, 600.0]);
+        c.camera = Camera::geo([0., 0.], 2., c.camera.size());
+
+        assert_eq!(c.hit_at([400.0, 300.0]), Some(0));
+        assert_eq!(c.hit_at([0.0, 0.0]), None);
+        c.layers[0].visible = false;
+        assert_eq!(c.hit_at([400.0, 300.0]), None);
+        c.layers[0].visible = true;
+        c.update_style(0, |s| s.kind = crate::LayerKind::Heatmap);
+        assert_eq!(c.hit_at([400.0, 300.0]), None);
+    }
+
+    #[test]
+    fn polar_data_is_not_moved_to_the_edge_of_the_tile_domain() {
+        let mut c = core_with(vec![pt(20.0, 89.7, 0)]);
+        c.camera.set_size([800.0, 600.0]);
+        c.camera = Camera::geo([0., 0.], 2., c.camera.size());
+        c.camera = Camera::geo([20., 85.], 2., c.camera.size());
+        assert!(c.prepared.features[0].bbox.min[1] < 0.0);
+        let p = c.measure_screen([20.0, 89.7]).unwrap();
+        assert_eq!(c.hit_at(p), Some(0));
+        assert!(
+            c.copy_queries(&c.view_transform(), c.camera.size(), 0.0)
+                .iter()
+                .any(|(_, b)| b.intersects(&c.prepared.features[0].bbox))
+        );
     }
 
     #[test]
     fn installing_unknown_coordinates_exits_globe_without_fake_lon_lat() {
         let mut c = core_with(vec![pt(10.0, 35.0, 0)]);
-        c.globe.active = true;
+        c.camera = Camera::geo([0., 0.], 2., c.camera.size());
         let mut xy = pt(5100.0, 6480.0, 0);
         xy.feature.srid = None;
         c.set_features(vec![MapLayer::new("geom", vec![])], vec![xy]);
         assert_eq!(c.prepared.mode, Mode::Planar);
-        assert!(!c.globe.active);
-        assert!(c.globe.data.geometry.is_empty());
-    }
-
-    #[test]
-    fn stale_template_results_are_ignored() {
-        let mut c = core_with(vec![pt(0.0, 0.0, 0)]);
-        let old = c.tiles.key(TileId { z: 1, x: 0, y: 0 });
-        c.tiles.set_template("http://other/{z}/{x}/{y}.png".into());
-        c.tiles.accept(TileResult { key: old, image: Err("x".into()) });
-        assert_eq!(c.tiles.consecutive_failures, 0);
+        assert!(!c.surface().is_some());
     }
 
     #[test]

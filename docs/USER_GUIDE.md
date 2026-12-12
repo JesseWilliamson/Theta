@@ -1217,62 +1217,69 @@ o.customer_id = c.id group by c.id`, then `mod-e`.
 
 ## The map
 
-Result columns that hold geometry draw on the map: PostGIS and MySQL geometry, WKB/EWKB bytes, and
-WKT/EWKT or GeoJSON text (the demo database stores WKT in `location_wkt`, `area_wkt` and `path_wkt`). The
-*Map* tab shows a count badge when the last result has geometry. Open it, or use **Show on Map** in the
-grid.
+Choose **Show Map** on the welcome screen, in the View menu or in the command palette. You can
+explore the map before connecting to a database or running a query. The toolbar shows the current
+theme. Choose a style there or in **Settings › Map › Map theme**. The default, **Follow editor**,
+switches between **Meridian Light** and **Meridian Dark** with the editor. Choose either
+style directly to keep it fixed.
 
-- Pan by dragging or with the arrow keys (`h j k l` in the Helix and Vim key maps), zoom with the wheel or `+` / `-`, `0` fits
-  everything, double-click zooms in.
-- **Zooming out and *Fit*** show the whole data extent, also world-wide data in a short, wide panel: you can
-  zoom out until the world is 80% as tall as the map (or, in a tall narrow panel, as wide as it). When the world
-  is then narrower than the panel the basemap repeats sideways, the repeats are dimmed, and every feature is
-  drawn exactly once, on the copy of the world centred on the map. Hover, click, selection and the measure
-  tool all use that copy.
-- Coordinates in WGS 84, Web-Mercator and UTM SRIDs are placed on a basemap (OpenStreetMap by default).
-  Data with an unknown coordinate system is drawn on a plain planar grid, without tiles.
-- Click a feature to see the other columns of its row; this also selects the row in the grid. In the grid,
-  *Show on Map* selects the feature and zooms to it. Each geometry column is a layer (the **Layers**
-  button, see *Layers, colours and big data* below).
-- The toolbar has *Fit to data*, *Zoom in*, *Zoom out*, the **Basemap** menu, *Dim tiles in dark themes*
-  (not offered for dark basemaps), *Measure distance and area*, *Layers*, *Open in deck.gl* and **Export** (*GeoJSON…* and *deck.gl HTML…*).
-- `m` starts the **measure tool**: click points for a distance, double-click to close a polygon and get the
-  area. `esc` leaves it.
+- Drag to pan. Release while moving to coast, or use the arrow keys (`h j k l` in Helix and Vim).
+- Zoom with the wheel or `+` / `-`. Double-click to zoom in. Press `0` to fit the data or return to
+  the world overview when there are no features. Shift-drag to zoom into a rectangle.
+- Ctrl-drag, right-drag or middle-drag to rotate and tilt. Press `t` to tilt or reset the camera.
+  The globe levels out as you zoom out and restores your tilt as you zoom in.
+- Press `g` to change projection while keeping your centre and zoom. Flat uses Web Mercator at
+  every zoom. Globe curves the Earth below zoom 6. At street level both views look the same.
+- Press `m` to measure. Click points to trace a distance, double-click to close a polygon and see
+  its area, then press `Esc` to leave the tool.
 - Right-click for *Copy coordinates*, *Copy as WKT point* and *Copy feature WKT*.
-- **Basemaps** (toolbar menu or Settings › Map): OpenStreetMap Standard (default), OpenStreetMap
-  Monochrome, OpenTopoMap and the keyless graticule. Dim light public basemaps in dark themes
-  with the toolbar toggle. Public XYZ and custom tiles use the local disk cache.
-- **Optional commercial basemaps.** Set `THETA_GOOGLE_MAPS_API_KEY` to your Google Maps Platform
-  key restricted to the [Map Tiles API](https://developers.google.com/maps/documentation/tile/get-api-key)
-  for Google Maps Roadmap and Satellite. Set `THETA_MAPBOX_ACCESS_TOKEN` to a dedicated Mapbox
-  public token (`pk.…`, no secret scopes) for Streets, Satellite, Dark, and Light, using the
-  [Static Tiles API](https://docs.mapbox.com/api/maps/static-tiles/). Restart Theta after setting
-  an environment variable. Use provider quotas or budget alerts as appropriate; these services
-  can bill usage. Theta requests them only when selected. The provider receives visible tile
-  coordinates, not query text or result rows. Provider tiles do not enter the persistent cache,
-  and deck.gl HTML uses a plain background instead of exporting the provider key or tiles.
-  Retry in the map if the provider was temporarily unavailable.
-- **Custom basemaps** (Settings › Map › *Custom basemaps*, or `map_custom_basemaps` in `settings.json`):
-  a name, an XYZ URL with `{z}` `{x}` `{y}` and optionally `{s}` (subdomain) and `{r}` (retina
-  suffix; always empty), attribution, max zoom and a *dark* flag. An old `map_tile_url` that was
-  changed is migrated into *Custom tiles*. Never put private credentials into a custom URL
-  if you plan to export and share the map.
-- A small **scale bar** (a 1px rule with end ticks) sits above the attribution in the bottom-right corner; it
-  is hidden on planar data.
+
+The globe starts with a bundled Natural Earth overview. More detailed Protomaps vector tiles load
+as you zoom in. Theta requests byte ranges over HTTPS and caches them on disk. The tile requests
+carry no query rows and need no API key.
+
+To plot a result, select a geometry column. For example, try this in the demo database.
+
+```sql
+select name, location_wkt from stores;
+```
+
+Theta recognises PostGIS and MySQL geometry, WKB/EWKB bytes and WKT/EWKT or GeoJSON text. The
+**Map** tab shows a feature count. WGS 84, Web Mercator and UTM coordinates appear on Meridian.
+Data in an unknown coordinate system uses a local grid in the original units.
+
+Click a feature to see its columns and select its row in the results grid. Ctrl-click to add or remove individual features.
+In the grid, *Show on Map*
+selects the feature and zooms to it. Use **Export** to save GeoJSON or a deck.gl HTML page.
 
 ### Layers, colours and big data
 
-Each geometry column is a *layer*. The **Layers** button (or `shift-l`) opens the Layers panel: the layer list on
-top (the square shows or hides a layer, clicking its name selects it for editing) and the selected layer's style
-below, in sections: **Type**, **Colour**, **Size**, **Aggregation**, **Labels** and **Simplification and
-tiling** (a section appears only when the type has options for it). Every change shows on the map at once, so the
-map is the preview. **Reset to defaults** puts the layer back to the automatic style for its data and your
-Settings › Map defaults. The panel scrolls when the window is short.
+Each geometry column becomes a layer. Open the **Data layers** sidebar with the toolbar button or `shift-l`.
+The map stays interactive beside it. Use `shift-l` again or the close button to regain the full width.
+In **Data layers**, use the eye icon to show or hide a layer. Select the layer name, choose a
+drawing under **Show** and adjust the options below it. Changes appear immediately. **Reset layer** restores
+the automatic style for the data and your defaults from **Settings › Map**.
+
+Click a value between **−** and **+** to enter a number. Press Enter to apply it, Tab to apply
+and advance, or Escape to cancel. Use the displayed units. For example, enter `80` for 80% opacity.
+
+**Colour by** uses categories for text and a colour ramp for numbers. Combine it with
+**Size by** for marker area or **Width by** for line width. Turn on **Cluster nearby markers**
+to group points into circles with a count. Click a cluster to zoom in.
+Use **Bins** to summarise values in hexagons or squares.
+
+Choose circles or pins with **Marker** without losing your colour and size fields. Hover to inspect a feature. Click to keep its details attached while
+moving the map. The card hides when the feature leaves view and returns with it. Click empty
+space or press Escape to dismiss it.
+
+**Heatmap** starts with a cool blue to warm red Thermal ramp. Increase **Radius** to blend
+nearby observations, **Intensity** to emphasise sparse areas or **Threshold** to hide them.
+**Weight** lets a numeric field contribute to density. Without a weight each observation counts once.
 
 Styles are remembered for the session, per layer name: run another query with the same geometry column and it comes
 up styled the same way (Reset forgets it).
 
-**Keyboard.** With the panel open the map's own keys are paused and these work, in every key map: `Up` / `Down`
+**Keyboard.** With the sidebar open, these keys control its fields in every key map. `Up` / `Down`
 (also `k` / `j` in Helix and Vim) and `Tab` / `Shift-Tab` move between the layers and the controls, `Left` / `Right`
 (also `h` / `l`) change the value of a stepper or step through a menu's choices, `Enter` or `Space` toggles a
 checkbox, shows or hides a layer, steps a menu forward or presses Reset, `Home` / `End` jump to the first and last
@@ -1280,14 +1287,12 @@ control, `Esc` closes the panel.
 
 | Type | What it draws | Main options |
 | --- | --- | --- |
-| *Auto* | points, lines and polygons as they are | *Colour by*, *Opacity*, *Outline*, *Radius*, *Size by* |
-| *Points* | a scatterplot: every feature a circle (lines and polygons at their centre) | *Radius*, *Size by* a numeric column, *Colour by* |
+| *Markers* / *Areas* | original geometry | *Colour by*, *Opacity*, *Outline*, *Radius*, *Size by* |
+| *Centres* | circles at the centres of lines or polygons | *Radius*, *Size by* a numeric column, *Colour by* |
 | *Lines* | line geometries only | *Colour by*, *Width*, *Width by* a numeric column |
 | *Heatmap* | a smooth density surface | *Palette*, *Radius*, *Weight* column, *Intensity*, *Threshold* |
-| *Hexagons* / *Grid* | bins of N px at the current zoom | *Cell size*, *Value* (Count, Sum, Mean, Min, Max) of a *Column*, *Classes*, *Palette* |
-| *Clusters* | nearby points merged into circles with a count; click one to zoom in | *Radius* |
+| *Bins* | bins of N px at the current zoom | *Cell size*, *Value* (Count, Sum, Mean, Min, Max) of a *Column*, *Classes*, *Palette* |
 | *Arcs* | great-circle arcs from an origin to a destination | *Destination*, *Colour by*, *Width*, *Width by* |
-| *Labels* | text from a column, collision-avoided | *Label column*, *Minimum zoom*, *Text size* |
 
 **Arcs.** The origin is the layer's own geometry. The destination is the geometry of another layer on the same row
 (a result with two geometry columns, say `origin` and `dest`: choose *Arcs* on `origin` and `dest` as the
@@ -1295,7 +1300,7 @@ control, `Esc` closes the panel.
 origin). Arcs follow great circles and cross the antimeridian without a break; on planar data they are bowed
 curves. Arcs can be coloured by a column (with a legend) and sized by one.
 
-**Labels.** *Label column* is a column of the result, or *Feature name* (the column Theta uses as the hover title).
+**Labels.** On any layer, set **Label by** to a result column or **Feature name** (the hover title).
 Labels appear from the *Minimum zoom* (default 4; a chip tells you when they are waiting for it; planar data has no
 zoom floor). Bigger features are labelled first and a label that would overlap one already placed is left out, so the
 text stays readable at every zoom.
@@ -1304,7 +1309,7 @@ text stays readable at every zoom.
 most an eighth of it (2,500 by default) are drawn at once and the rest are thinned evenly, with a chip saying
 "showing N of M". *Keep every feature* lifts the limit.
 
-A point layer of more than 50,000 features starts as a *Heatmap*; everything else starts as *Auto*.
+A point layer of more than 50,000 features starts as a *Heatmap*. Smaller layers start with their original geometry.
 **Colour by** takes any column: a numeric one is cut into 5 to 9 classes (*Quantile*, *Equal interval* or
 *Logarithmic*), anything else shows its most frequent values (*Top values*, default 8) and groups the rest as
 *Other*. Choose a *Palette* (Viridis, Magma, Cividis, Blues, Red-Blue, Tableau 10) and *Reverse* it. A **legend**
@@ -1335,9 +1340,10 @@ deck.gl** (toolbar, or *Open Map in deck.gl* in the command palette) writes a st
 (or *Export Map as deck.gl HTML…*) saves the page where you choose. The page holds the data of the visible layers
 and maps them: *Auto* and *Lines* to a `GeoJsonLayer`, *Points* (and a big *Auto* point layer) to a
 `ScatterplotLayer`, *Heatmap* to a `HeatmapLayer`, *Hexagons* and *Clusters* to a `HexagonLayer`, *Grid* to a
-`ScreenGridLayer`, *Arcs* to an `ArcLayer` (great circle) and *Labels* to a `TextLayer`. Colours, opacity, radii and
-widths are the app's. It has the same basemap (the same raster tiles and attribution) in MapLibre, a legend, a layer
-toggle and a tooltip with the row's columns (layers above 100,000 features show only the row number). Hexagon size is
+`ScreenGridLayer`, *Arcs* to an `ArcLayer` (great circle) and any attached labels to a `TextLayer`. Colours, opacity, radii and
+widths match the app. The page opens at the map’s centre, zoom, pitch and bearing. It uses a plain light or
+dark background to match the theme and makes no basemap requests. It includes a legend, layer toggles and
+a tooltip with the row’s columns (layers above 100,000 features show only the row number). Hexagon size is
 in metres, fixed at the opening zoom, because deck.gl sizes hexagons that way.
 
 Point sets are written as columns of numbers rather than GeoJSON. Before building, Theta estimates the page size: above
@@ -1388,7 +1394,7 @@ immediately and are written to `settings.json`.
 | Appearance | *Theme* (opens the picker), *Follow system appearance*, *Interface font* |
 | Editor | *Keymap* (*Helix*, *Vim* or *Standard*), *Vim: share the clipboard* (shown while Vim is selected), *Editor font*, *Editor font size*, *Editor line height*, *Ask for query parameters*, *Row limit* (100, 500, 1,000, 5,000, 10,000, 50,000, 100,000 or No limit), *Format: indent width*, *Format: uppercase keywords* |
 | Templates | the live templates, built in and yours |
-| Map | *Basemap* and the list of *Custom basemaps* |
+| Map | Map theme, heatmap threshold, palette, tile detail and point budget |
 | Keymap | a searchable list of every action with its key, plus the editor keys for the current key map |
 | About | version (with the commit and date of the build when it was made from a git checkout), the MIT licence and copyright, links to the website, user guide, key reference, changelog, issue tracker and source, the settings and log folders with an *Open* button each, and the third-party notices |
 
@@ -1406,9 +1412,11 @@ with a wrong type is ignored with a warning, so one typo never resets the rest.
 | `buffer_font_family`, `buffer_font_size` | `"Lilex"`, `14` | editor and grid font (size 8 to 40) |
 | `buffer_line_height` | `1.5` | multiplier of the buffer font size (1 to 3) |
 | `row_limit` | `1000` | maximum rows fetched per query (the dialog also offers No limit, stored as `0`) |
-| `map_basemap` | `"osm"` | `"osm"`, `"opentopomap"`, `"none"` or the `id` of a custom basemap |
-| `map_custom_basemaps` | `[]` | list of `{ "id", "name", "url", "attribution", "max_zoom", "dark" }` |
-| `map_tile_url` | `https://tile.openstreetmap.org/{z}/{x}/{y}.png` | legacy; a changed value is migrated into a custom basemap |
+| `map_basemap` | `"meridian"` | `"meridian"` follows the editor. Pick `"meridian-day"` or `"meridian-dark"` for fixed Meridian Light or Dark. |
+| `map_heatmap_threshold` | `50000` | point layers above this many features start as heatmaps |
+| `map_palette` | `"auto"` | `"auto"`, `"viridis"`, `"magma"`, `"cividis"`, `"blues"` or `"rdbu"` |
+| `map_tile_detail` | `0.6` | simplification tolerance in pixels for tiled data |
+| `map_point_budget` | `20000` | point limit per data tile |
 | `format.indent` | `4` | formatter indent width |
 | `format.uppercase_keywords` | `true` | formatter keyword case |
 
@@ -1455,10 +1463,12 @@ from source avoids the quarantine flag altogether.
 **Windows SmartScreen says "Windows protected your PC".** The executable is not code-signed. Choose *More
 info*, then *Run anyway*. Verify the download against `SHA256SUMS` if you want to be careful.
 
-**The map is grey or says "Basemap unavailable".** The tile server could not be reached (offline, proxy,
-firewall) or rejected the request. Theta trusts the operating system's certificate store, so corporate
-proxies with their own CA normally work. Click *Retry*, or choose another basemap or add a custom one for a server you can reach.
-Geometries are still drawn without a basemap.
+**The map is blank or missing detail.** Check the error displayed on the map. The native renderer
+needs EGL 1.5 and OpenGL 3.3 core. To stream detail, libcurl needs HTTPS access to the PMTiles
+archive and the server must support byte ranges (HTTP 206). If your network uses a private
+certificate authority, set `CURL_CA_BUNDLE` to the trusted CA bundle before starting Theta.
+Choose **Retry** after restoring access. To work offline, set `THETA_TILE_URL_OVERRIDE` to the
+path of a local Protomaps archive ending in `.pmtiles` before startup.
 
 **A connection to PostgreSQL or MySQL fails with a TLS error.** Try SSL mode *Prefer* or *Disable* for servers
 without TLS, *Require* for self-signed certificates, and *Verify full* only when the server certificate

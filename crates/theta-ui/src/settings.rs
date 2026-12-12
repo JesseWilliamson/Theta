@@ -97,14 +97,8 @@ pub struct Settings {
     /// Multiplier of the buffer font size.
     pub buffer_line_height: f32,
     pub row_limit: usize,
-    /// XYZ tile URL template for the map view.
-    /// Legacy single tile URL; `sanitized` migrates a changed value into a custom basemap
-    /// and puts the default back.
-    pub map_tile_url: String,
-    /// Id of the selected basemap: a built-in (`osm`, `opentopomap`, `none`) or a custom id.
+    /// Theme of the native Meridian map.
     pub map_basemap: String,
-    /// User-defined basemaps.
-    pub map_custom_basemaps: Vec<CustomBasemap>,
     /// Point layers with more features than this start as a heatmap.
     pub map_heatmap_threshold: usize,
     /// Palette that new colour-by-column, heatmap and hexagon layers start with: `auto`
@@ -121,43 +115,9 @@ pub struct Settings {
 
 pub const DEFAULT_UI_FONT: &str = "IBM Plex Sans";
 pub const DEFAULT_BUFFER_FONT: &str = "Lilex";
-/// A basemap the user defined in settings.json or Settings > Map.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CustomBasemap {
-    pub id: String,
-    pub name: String,
-    /// XYZ template with `{z}`, `{x}`, `{y}` and optionally `{s}` and `{r}`.
-    pub url: String,
-    pub attribution: String,
-    /// Deepest zoom level the tiles exist at; the map scales them beyond it.
-    pub max_zoom: u8,
-    /// A dark basemap is not dimmed in dark themes.
-    pub dark: bool,
-}
 
-impl Default for CustomBasemap {
-    fn default() -> Self {
-        CustomBasemap {
-            id: String::new(),
-            name: String::new(),
-            url: String::new(),
-            attribution: String::new(),
-            max_zoom: 19,
-            dark: false,
-        }
-    }
-}
-
-impl CustomBasemap {
-    /// Whether `url` can be used as an XYZ tile template.
-    pub fn url_is_valid(url: &str) -> bool {
-        (url.starts_with("http://") || url.starts_with("https://"))
-            && ["{z}", "{x}", "{y}"].iter().all(|p| url.contains(p))
-    }
-}
-
-pub const DEFAULT_TILE_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+pub const DEFAULT_BASEMAP: &str = "meridian";
+pub const DARK_BASEMAP: &str = "meridian-dark";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -174,9 +134,7 @@ impl Default for Settings {
             buffer_font_size: 14.0,
             buffer_line_height: 1.5,
             row_limit: 1000,
-            map_tile_url: DEFAULT_TILE_URL.into(),
-            map_basemap: "osm".into(),
-            map_custom_basemaps: Vec::new(),
+            map_basemap: DEFAULT_BASEMAP.into(),
             map_heatmap_threshold: 50_000,
             map_palette: "auto".into(),
             map_tile_detail: 0.6,
@@ -239,36 +197,19 @@ impl Settings {
         self.buffer_line_height = self.buffer_line_height.clamp(1.0, 3.0);
         self.row_limit = self.row_limit.max(1);
         self.map_heatmap_threshold = self.map_heatmap_threshold.clamp(100, 10_000_000);
-        self.map_tile_detail = if self.map_tile_detail.is_finite() { self.map_tile_detail.clamp(0.0, 8.0) } else { 0.6 };
+        self.map_tile_detail =
+            if self.map_tile_detail.is_finite() { self.map_tile_detail.clamp(0.0, 8.0) } else { 0.6 };
         self.map_point_budget = self.map_point_budget.clamp(500, 500_000);
         if !["auto", "viridis", "magma", "cividis", "blues", "rdbu"].contains(&self.map_palette.as_str()) {
             self.map_palette = "auto".into();
         }
-        // The old single-URL setting becomes a custom basemap the first time it is seen changed.
-        if self.map_tile_url != DEFAULT_TILE_URL {
-            if CustomBasemap::url_is_valid(&self.map_tile_url)
-                && !self.map_custom_basemaps.iter().any(|b| b.url == self.map_tile_url)
-            {
-                self.map_custom_basemaps.push(CustomBasemap {
-                    id: "custom-migrated".into(),
-                    name: "Custom tiles".into(),
-                    url: self.map_tile_url.clone(),
-                    ..CustomBasemap::default()
-                });
-                if self.map_basemap == "osm" {
-                    self.map_basemap = "custom-migrated".into();
-                }
-            }
-            self.map_tile_url = DEFAULT_TILE_URL.into();
+        self.map_basemap = match self.map_basemap.as_str() {
+            "meridian-dusk" | "meridian-graphite" | DARK_BASEMAP => DARK_BASEMAP,
+            "meridian-day" | "meridian-light" | "meridian-dawn" | "meridian-faded" | "meridian-mono"
+            | "meridian-streets" | "meridian-outdoors" => "meridian-day",
+            _ => DEFAULT_BASEMAP,
         }
-        let mut seen = std::collections::HashSet::new();
-        self.map_custom_basemaps.retain_mut(|b| {
-            b.max_zoom = b.max_zoom.clamp(1, 22);
-            if b.id.is_empty() {
-                b.id = format!("custom-{}", b.name.to_lowercase().replace(' ', "-"));
-            }
-            !b.name.trim().is_empty() && CustomBasemap::url_is_valid(&b.url) && seen.insert(b.id.clone())
-        });
+        .into();
         self
     }
 
@@ -436,32 +377,39 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_legacy_tile_url_becomes_a_selected_custom_basemap() {
-        let (s, w) =
-            Settings::parse_lenient(r#"{ "map_tile_url": "https://tiles.example/{z}/{x}/{y}.png" }"#);
-        assert!(w.is_empty());
-        assert_eq!(s.map_custom_basemaps.len(), 1);
-        assert_eq!(s.map_custom_basemaps[0].url, "https://tiles.example/{z}/{x}/{y}.png");
-        assert_eq!(s.map_basemap, "custom-migrated");
-        assert_eq!(s.map_tile_url, DEFAULT_TILE_URL, "migrated exactly once");
-        // The default URL migrates nothing, and a re-save does not duplicate the entry.
-        let (d, _) = Settings::parse_lenient("{}");
-        assert!(d.map_custom_basemaps.is_empty() && d.map_basemap == "osm");
-        let (again, _) = Settings::parse_lenient(&s.to_pretty_json());
-        assert_eq!(again.map_custom_basemaps.len(), 1);
+    fn legacy_providers_fall_back_to_meridian_without_resetting_layer_preferences() {
+        let (s, warnings) = Settings::parse_lenient(
+            r#"{
+                "map_basemap":"legacy", "map_tile_url":"https://old.example",
+                "map_custom_basemaps":[{"id":"legacy","url":"https://old.example"}],
+                "map_palette":"magma"
+            }"#,
+        );
+        assert!(warnings.is_empty());
+        assert_eq!(s.map_basemap, DEFAULT_BASEMAP);
+        assert_eq!(s.map_palette, "magma");
+        assert!(!s.to_pretty_json().contains("old.example"));
     }
 
     #[test]
-    fn invalid_custom_basemaps_are_dropped() {
-        let (s, _) = Settings::parse_lenient(
-            r#"{ "map_custom_basemaps": [
-                {"name": "ok", "url": "https://t/{z}/{x}/{y}.png", "max_zoom": 99},
-                {"name": "no placeholders", "url": "https://t/tile.png"},
-                {"name": "", "url": "https://t/{z}/{x}/{y}.png"},
-                {"name": "file", "url": "file:///{z}/{x}/{y}"} ] }"#,
-        );
-        assert_eq!(s.map_custom_basemaps.len(), 1);
-        assert_eq!(s.map_custom_basemaps[0].max_zoom, 22);
+    fn old_map_presets_keep_their_light_or_dark_appearance() {
+        for (id, expected) in [
+            ("meridian-graphite", DARK_BASEMAP),
+            ("meridian-dusk", DARK_BASEMAP),
+            ("meridian-mono", "meridian-day"),
+            ("meridian-outdoors", "meridian-day"),
+        ] {
+            let s = Settings { map_basemap: id.into(), ..Settings::default() };
+            assert_eq!(Settings::parse_lenient(&s.to_pretty_json()).0.map_basemap, expected);
+        }
+    }
+
+    #[test]
+    fn dark_meridian_round_trips() {
+        let s = Settings { map_basemap: DARK_BASEMAP.into(), ..Settings::default() };
+        let (again, warnings) = Settings::parse_lenient(&s.to_pretty_json());
+        assert!(warnings.is_empty());
+        assert_eq!(again, s);
     }
 
     #[test]
@@ -474,7 +422,10 @@ mod tests {
         assert_eq!(s.map_tile_detail, 8.0);
         assert_eq!(s.map_palette, "auto");
         let d = Settings::default();
-        assert_eq!((d.map_heatmap_threshold, d.map_point_budget, d.map_palette.as_str()), (50_000, 20_000, "auto"));
+        assert_eq!(
+            (d.map_heatmap_threshold, d.map_point_budget, d.map_palette.as_str()),
+            (50_000, 20_000, "auto")
+        );
         let (ok, _) = Settings::parse_lenient(r#"{ "map_palette": "cividis" }"#);
         assert_eq!(ok.map_palette, "cividis");
     }

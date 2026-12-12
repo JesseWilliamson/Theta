@@ -89,15 +89,16 @@ impl TileSpace {
         let n = (1u64 << z.min(40)) as f64;
         let to = |v: f64, axis: usize| ((v - self.origin[axis]) / self.size * n).floor() as i64;
         // A rectangle that only touches a tile's edge does not need that tile.
-        let to_hi = |v: f64, axis: usize, lo: i64| (((v - self.origin[axis]) / self.size * n).ceil() as i64 - 1).max(lo);
+        let to_hi = |v: f64, axis: usize, lo: i64| {
+            (((v - self.origin[axis]) / self.size * n).ceil() as i64 - 1).max(lo)
+        };
         let (x0, y0) = (to(rect.min[0], 0), to(rect.min[1], 1));
         let (x1, y1) = (to_hi(rect.max[0], 0, x0), to_hi(rect.max[1], 1, y0));
         if x1 < x0 || y1 < y0 || (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 4096 {
             return Vec::new();
         }
         let (cx, cy) = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
-        let mut v: Vec<TileId> =
-            (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| TileId { z, x, y })).collect();
+        let mut v: Vec<TileId> = (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| TileId { z, x, y })).collect();
         v.sort_by(|a, b| {
             let d = |t: &TileId| (t.x as f64 - cx).hypot(t.y as f64 - cy);
             d(a).total_cmp(&d(b)).then(a.cmp(b))
@@ -238,9 +239,10 @@ pub fn visvalingam(pts: &[Coord], min_area: f64, min_points: usize) -> Vec<Coord
     let mut area = vec![f64::INFINITY; n];
     // Min-heap on area by ordering the bits of the (non-negative) f64.
     let mut heap = std::collections::BinaryHeap::new();
-    let push = |heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>, a: f64, i: usize| {
-        heap.push(std::cmp::Reverse((a.to_bits(), i)));
-    };
+    let push =
+        |heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>, a: f64, i: usize| {
+            heap.push(std::cmp::Reverse((a.to_bits(), i)));
+        };
     for i in 1..n - 1 {
         area[i] = tri_area(pts[i - 1], pts[i], pts[i + 1]);
         push(&mut heap, area[i], i);
@@ -272,7 +274,7 @@ pub fn visvalingam(pts: &[Coord], min_area: f64, min_points: usize) -> Vec<Coord
 
 /// Simplify one vertex list with `algo` at tolerance `tol` (world units), keeping at least
 /// `min_points` vertices.
-fn simplify_path(pts: Vec<Coord>, algo: Simplify, tol: f64, min_points: usize) -> Vec<Coord> {
+pub(crate) fn simplify_path(pts: Vec<Coord>, algo: Simplify, tol: f64, min_points: usize) -> Vec<Coord> {
     if tol <= 0.0 || pts.len() <= min_points {
         return pts;
     }
@@ -647,7 +649,9 @@ impl TilePool {
             self.started = true;
             for i in 0..WORKERS {
                 let shared = self.shared.clone();
-                let _ = std::thread::Builder::new().name(format!("theta-vtiles-{i}")).spawn(move || worker(shared));
+                let _ = std::thread::Builder::new()
+                    .name(format!("theta-vtiles-{i}"))
+                    .spawn(move || worker(shared));
             }
         }
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -710,7 +714,14 @@ mod tests {
     use theta_geo::Feature;
 
     fn mf(g: Geometry) -> MapFeature {
-        MapFeature { feature: Feature::new(g, Some(4326)), row: 0, label: None, properties: vec![], values: vec![], layer: 0 }
+        MapFeature {
+            feature: Feature::new(g, Some(4326)),
+            row: 0,
+            label: None,
+            properties: vec![],
+            values: vec![],
+            layer: 0,
+        }
     }
 
     fn opts() -> TileOpts {
@@ -776,7 +787,10 @@ mod tests {
 
     #[test]
     fn polygon_spanning_many_tiles_appears_in_all_of_them_and_nowhere_else() {
-        let (p, idx) = setup(vec![mf(lonlat_poly(-100.0, -40.0, 100.0, 40.0)), mf(Geometry::Point(Some([170.0, 70.0])))]);
+        let (p, idx) = setup(vec![
+            mf(lonlat_poly(-100.0, -40.0, 100.0, 40.0)),
+            mf(Geometry::Point(Some([170.0, 70.0]))),
+        ]);
         let s = TileSpace::geographic();
         let mut with = 0;
         for y in 0..8 {
@@ -785,12 +799,20 @@ mod tests {
                 let has_poly = t.shapes.iter().any(|(i, _)| *i == 0);
                 let b = s.bounds(t.id);
                 let buf = BUFFER_PX * s.px_world(3);
-                let in_lon = b.max[0] + buf > (-100.0 + 180.0) / 360.0 && b.min[0] - buf < (100.0 + 180.0) / 360.0;
+                let in_lon =
+                    b.max[0] + buf > (-100.0 + 180.0) / 360.0 && b.min[0] - buf < (100.0 + 180.0) / 360.0;
                 let lat = |l: f64| crate::world::lat_to_frac(l);
                 // The tile is clipped with an 8 px buffer, so features just outside it still appear.
                 let buf = BUFFER_PX * s.px_world(3);
                 let in_lat = b.max[1] + buf > lat(40.0) && b.min[1] - buf < lat(-40.0);
-                assert_eq!(has_poly, in_lon && in_lat, "tile {x},{y} {:?} stats {:?} bounds {:?}", t.shapes.len(), t.stats, b);
+                assert_eq!(
+                    has_poly,
+                    in_lon && in_lat,
+                    "tile {x},{y} {:?} stats {:?} bounds {:?}",
+                    t.shapes.len(),
+                    t.stats,
+                    b
+                );
                 with += usize::from(has_poly);
             }
         }
@@ -806,20 +828,27 @@ mod tests {
 
     #[test]
     fn lines_are_clipped_and_simplified_by_detail() {
-        let pts: Vec<Coord> = (0..2000).map(|i| [i as f64 * 0.005 - 5.0, 50.0 + if i % 2 == 0 { 0.0 } else { 1e-7 }]).collect();
+        let pts: Vec<Coord> =
+            (0..2000).map(|i| [i as f64 * 0.005 - 5.0, 50.0 + if i % 2 == 0 { 0.0 } else { 1e-7 }]).collect();
         let (p, idx) = setup(vec![mf(Geometry::LineString(pts))]);
         let s = TileSpace::geographic();
         let id = TileId { z: 5, x: 16, y: 10 };
         let simple = build_tile(&p, &idx, 0, &s, id, &opts());
         let full = build_tile(&p, &idx, 0, &s, id, &TileOpts { simplify: Simplify::Off, ..opts() });
-        assert!(simple.stats.vertices_out < full.stats.vertices_out / 10, "{:?} vs {:?}", simple.stats, full.stats);
+        assert!(
+            simple.stats.vertices_out < full.stats.vertices_out / 10,
+            "{:?} vs {:?}",
+            simple.stats,
+            full.stats
+        );
         let vw = build_tile(&p, &idx, 0, &s, id, &TileOpts { simplify: Simplify::Visvalingam, ..opts() });
         assert!(vw.stats.vertices_out < full.stats.vertices_out / 10);
     }
 
     #[test]
     fn max_zoom_is_full_detail_and_deeper_zooms_are_not_built() {
-        let pts: Vec<Coord> = (0..500).map(|i| [i as f64 * 1e-4, 50.0 + if i % 2 == 0 { 0.0 } else { 1e-8 }]).collect();
+        let pts: Vec<Coord> =
+            (0..500).map(|i| [i as f64 * 1e-4, 50.0 + if i % 2 == 0 { 0.0 } else { 1e-8 }]).collect();
         let (p, idx) = setup(vec![mf(Geometry::LineString(pts))]);
         let s = TileSpace::geographic();
         let o = TileOpts { max_zoom: 6, ..opts() };
@@ -857,7 +886,8 @@ mod tests {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (s >> 33) as f64 / (1u64 << 31) as f64
         };
-        let feats: Vec<MapFeature> = (0..30_000).map(|_| mf(Geometry::Point(Some([rnd() * 20.0, 40.0 + rnd() * 10.0])))).collect();
+        let feats: Vec<MapFeature> =
+            (0..30_000).map(|_| mf(Geometry::Point(Some([rnd() * 20.0, 40.0 + rnd() * 10.0])))).collect();
         let (p, idx) = setup(feats);
         let s = TileSpace::geographic();
         let o = TileOpts { point_budget: 2_000, ..opts() };
@@ -875,7 +905,9 @@ mod tests {
     #[test]
     fn thinning_is_independent_of_how_much_else_is_in_the_view() {
         // The same tile built from a data set with extra far-away points is identical.
-        let base: Vec<MapFeature> = (0..5000).map(|i| mf(Geometry::Point(Some([i as f64 * 0.001, 45.0 + (i % 7) as f64 * 0.01])))).collect();
+        let base: Vec<MapFeature> = (0..5000)
+            .map(|i| mf(Geometry::Point(Some([i as f64 * 0.001, 45.0 + (i % 7) as f64 * 0.01]))))
+            .collect();
         let mut more = base.clone();
         more.push(mf(Geometry::Point(Some([-120.0, -30.0]))));
         let s = TileSpace::geographic();
@@ -925,7 +957,8 @@ mod tests {
     #[test]
     fn thin_points_unit() {
         let area = BBox { min: [0.0, 0.0], max: [1.0, 1.0] };
-        let pts: Vec<(u32, Coord)> = (0..10_000).map(|i| (i as u32, [(i % 100) as f64 / 100.0, (i / 100) as f64 / 100.0])).collect();
+        let pts: Vec<(u32, Coord)> =
+            (0..10_000).map(|i| (i as u32, [(i % 100) as f64 / 100.0, (i / 100) as f64 / 100.0])).collect();
         let k = thin_points(&pts, &area, 900);
         assert!(k.len() <= 900 && k.len() > 300, "{}", k.len());
         assert!(k.windows(2).all(|w| w[0].0 < w[1].0), "input order is kept");
@@ -934,7 +967,16 @@ mod tests {
 
     #[test]
     fn cache_evicts_least_recently_used_by_bytes() {
-        let tile = |bytes| Arc::new(Tile { id: TileId { z: 0, x: 0, y: 0 }, shapes: vec![], points: vec![], ids: vec![], stats: TileStats::default(), bytes });
+        let tile = |bytes| {
+            Arc::new(Tile {
+                id: TileId { z: 0, x: 0, y: 0 },
+                shapes: vec![],
+                points: vec![],
+                ids: vec![],
+                stats: TileStats::default(),
+                bytes,
+            })
+        };
         let key = |x| TileKey { layer: 0, opts: 0, id: TileId { z: 1, x, y: 0 } };
         let mut c = TileCache::new(250);
         c.insert(key(0), tile(100));

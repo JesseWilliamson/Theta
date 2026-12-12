@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use theta_ui::{CHROME_TEXT_SIZE, EmptyState, KeyHint, PANEL_HEADER_HEIGHT, tool_button};
 
-fn empty_state(tab: BottomTab) -> EmptyState {
+fn fallback(tab: BottomTab, map: &gpui_kit::Entity<super::MapPanel>) -> gpui_kit::AnyElement {
     let modk = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
     match tab {
         BottomTab::Results => EmptyState::new(IconName::Table, "Run a query to see results")
@@ -27,14 +27,20 @@ fn empty_state(tab: BottomTab) -> EmptyState {
         BottomTab::Plan => EmptyState::new(IconName::Network, "No query plan")
             .description("Run Explain to see how the database executes a statement.")
             .key_hint(KeyHint::new(&format!("{modk}-e"))),
-        BottomTab::Map => EmptyState::new(IconName::Map, "No geometry to display")
-            .description("Result columns containing geometry are drawn on a map."),
+        BottomTab::Map => return map.clone().into_any_element(),
         BottomTab::History => EmptyState::new(IconName::Clock, "No history yet")
             .description("Statements you run are kept here so you can run them again."),
     }
+    .into_any_element()
 }
 
 impl Workspace {
+    pub(super) fn show_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_bottom_tab(BottomTab::Map, cx);
+        let focus = self.map.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    }
+
     pub(super) fn render_bottom_panel(
         &mut self,
         window: &mut Window,
@@ -54,7 +60,7 @@ impl Workspace {
         let current = self.state.bottom_tab;
         let content = match self.bottom_views.get(&current) {
             Some(view) => view.clone().into_any_element(),
-            None => empty_state(current).into_any_element(),
+            None => fallback(current, &self.map),
         };
         v_flex()
             .size_full()
@@ -125,7 +131,13 @@ impl Workspace {
                                 )
                             })
                             .when(!active, |d| d.hover(|s| s.bg(theme.list_hover)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_bottom_tab(tab, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if tab == BottomTab::Map {
+                                    this.show_map(window, cx);
+                                } else {
+                                    this.set_bottom_tab(tab, cx);
+                                }
+                            }))
                     })))
                     .child(h_flex().h_full().items_center().child(
                         tool_button("bottom-close", IconName::X, "Close Panel").on_click(|_, window, cx| {

@@ -1,0 +1,295 @@
+{
+  "version": 8,
+  "name": "Harbour",
+  "layers": [
+    {
+      "id": "sea",
+      "type": "background",
+      "paint": {
+        "background-color": "#9cdaff"
+      }
+    },
+    {
+      "id": "land",
+      "type": "fill",
+      "source-layer": "earth",
+      "paint": {
+        "fill-color": "#f7f5ef"
+      }
+    },
+    {
+      "id": "ground",
+      "type": "fill",
+      "source-layer": "landcover",
+      "paint": {
+        "fill-color": "#d9eed4"
+      }
+    },
+    {
+      "id": "fields",
+      "type": "fill",
+      "source-layer": "landuse",
+      "paint": {
+        "fill-color": "#f1eeec"
+      }
+    },
+    {
+      "id": "gardens",
+      "type": "fill",
+      "source-layer": "landuse",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "park",
+        "garden",
+        "cemetery",
+        "forest",
+        "wood",
+        "grass",
+        "nature_reserve",
+        "recreation_ground",
+        "pitch",
+        "village_green",
+        "allotments",
+        "meadow",
+        "farmland",
+        "orchard",
+        "vineyard"
+      ],
+      "paint": {
+        "fill-color": "#b6e8b2"
+      }
+    },
+    {
+      "id": "beach",
+      "type": "fill",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "sand",
+        "beach"
+      ],
+      "source-layer": "landuse",
+      "paint": {
+        "fill-color": "#f9ecc9"
+      }
+    },
+    {
+      "id": "campus",
+      "type": "fill",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "school",
+        "university"
+      ],
+      "source-layer": "landuse",
+      "paint": {
+        "fill-color": "#f7e7dc"
+      }
+    },
+    {
+      "id": "hospital",
+      "type": "fill",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "hospital"
+      ],
+      "source-layer": "landuse",
+      "paint": {
+        "fill-color": "#ffe5ea"
+      }
+    },
+    {
+      "id": "meadow",
+      "type": "fill",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "grass",
+        "grassland",
+        "pitch",
+        "playground"
+      ],
+      "source-layer": "landuse",
+      "paint": {
+        "fill-color": "#d6efd1"
+      }
+    },
+    {
+      "id": "natural",
+      "type": "fill",
+      "source-layer": "natural",
+      "paint": {
+        "fill-color": "#b4e3b4"
+      }
+    },
+    {
+      "id": "rivers",
+      "type": "line",
+      "source-layer": "physical_line",
+      "paint": {
+        "line-color": "#9cdaff",
+        "line-width": 2
+      }
+    },
+    {
+      "id": "water",
+      "type": "fill",
+      "source-layer": "water",
+      "paint": {
+        "fill-color": "#9cdaff"
+      }
+    },
+    {
+      "id": "pier",
+      "type": "fill",
+      "source-layer": "landuse",
+      "filter": [
+        "==",
+        "pmap:kind",
+        "pier"
+      ],
+      "paint": {
+        "fill-color": "#f2ece8"
+      }
+    },
+    {
+      "id": "houses",
+      "type": "fill",
+      "source-layer": "buildings",
+      "paint": {
+        "fill-color": "#dfd7d0"
+      }
+    },
+    {
+      "id": "footpaths",
+      "type": "line",
+      "source-layer": "roads",
+      "filter": [
+        "==",
+        "pmap:kind",
+        "path"
+      ],
+      "paint": {
+        "line-color": "#fffaf4",
+        "line-width": 2.1
+      },
+      "meridian-screen-line": "path"
+    },
+    {
+      "id": "railways",
+      "type": "line",
+      "source-layer": "roads",
+      "filter": [
+        "==",
+        "pmap:kind",
+        "rail"
+      ],
+      "paint": {
+        "line-color": "#aaaaac",
+        "line-width": 5.8
+      },
+      "meridian-screen-line": "track"
+    },
+    {
+      "id": "streets",
+      "type": "line",
+      "source-layer": "roads",
+      "paint": {
+        "line-color": "#eae8e6",
+        "line-width": 2.5
+      },
+      "filter": [
+        "in",
+        "pmap:kind",
+        "minor_road",
+        "other",
+        "major_road",
+        "highway"
+      ]
+    },
+    {
+      "id": "casing",
+      "type": "line",
+      "source-layer": "roads",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "major_road",
+        "highway"
+      ],
+      "paint": {
+        "line-color": "#b6bac3",
+        "line-width": 6
+      }
+    },
+    {
+      "id": "main",
+      "type": "line",
+      "source-layer": "roads",
+      "filter": [
+        "in",
+        "pmap:kind",
+        "major_road",
+        "highway"
+      ],
+      "paint": {
+        "line-color": "#d0d4db",
+        "line-width": 4
+      }
+    },
+    {
+      "id": "expressways",
+      "type": "line",
+      "source-layer": "roads",
+      "filter": [
+        "==",
+        "pmap:kind",
+        "highway"
+      ],
+      "paint": {
+        "line-color": "#b2b9c9",
+        "line-width": 5
+      }
+    },
+    {
+      "id": "borders",
+      "type": "line",
+      "source-layer": "boundaries",
+      "maxzoom": 6,
+      "paint": {
+        "line-color": "#b9b4ab",
+        "line-width": 0.9
+      }
+    },
+    {
+      "id": "cities",
+      "type": "symbol",
+      "source-layer": "places",
+      "layout": {
+        "text-field": "{name}"
+      }
+    },
+    {
+      "id": "street-names",
+      "type": "symbol",
+      "source-layer": "roads",
+      "minzoom": 12,
+      "layout": {
+        "symbol-placement": "line",
+        "text-field": "{name}"
+      }
+    },
+    {
+      "id": "poi",
+      "type": "symbol",
+      "source-layer": "pois",
+      "minzoom": 14,
+      "layout": {
+        "text-field": "{name}"
+      }
+    }
+  ]
+}

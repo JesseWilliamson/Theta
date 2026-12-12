@@ -600,6 +600,29 @@ fn run_on_a_connection_that_cannot_connect_shows_the_error_in_messages(cx: &mut 
     assert!(f.ws.read_with(vcx, |ws, cx| ws.results.read(cx).grid.read(cx).result().is_none()));
 }
 
+#[gpui_kit::test]
+fn map_can_be_focused_from_welcome_without_a_connection_or_result(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    cx.update(theta_ui::init);
+    let (store, _) = ConnectionStore::load(None, Arc::new(SecretStore::memory_only()));
+    let store = cx.new(|_| store);
+    let (ws, vcx) = cx.add_window_view(|window, cx| {
+        Workspace::with_data_dir(store.clone(), dir.path().to_path_buf(), window, cx)
+    });
+    ws.update_in(vcx, |ws, window, cx| {
+        assert!(ws.active_console().is_none());
+        ws.state.bottom_open = false;
+        ws.show_map(window, cx);
+        assert!(ws.state.bottom_open);
+        assert_eq!(ws.bottom_tab(), BottomTab::Map);
+        assert!(ws.map_badge.is_none());
+    });
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.context_stack().iter().any(|c| c.contains("ThetaMap")));
+    });
+}
+
 /// Settings warnings (a hand-edited, invalid settings.json) exist before the window's `Root`
 /// does. Showing them while the workspace is being built panicked at start-up.
 #[gpui_kit::test]

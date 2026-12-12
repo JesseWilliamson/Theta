@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Fewest and most classes a numeric colouring uses.
+/// Fewest and most classes a numeric colouring can request.
 pub const MIN_CLASSES: usize = 5;
 /// See [`MIN_CLASSES`].
 pub const MAX_CLASSES: usize = 9;
@@ -45,32 +45,68 @@ pub fn breaks(values: &[f64], method: Method, classes: usize) -> Vec<f64> {
     v.sort_unstable_by(f64::total_cmp);
     let (min, max) = (v[0], v[v.len() - 1]);
     let mut edges = vec![min];
+    if method == Method::Quantile {
+        // Small discrete samples (especially cell counts) get a class per value.
+        // Repeating the maximum as the end of its own class keeps it separate.
+        for group in v.chunk_by(|a, b| a == b).skip(1).take(classes) {
+            edges.push(group[0]);
+        }
+        if edges.len() <= classes {
+            edges.push(max);
+            return edges;
+        }
+        edges.truncate(1);
+    }
     for i in 1..classes {
         let f = i as f64 / classes as f64;
         let e = match method {
-            Method::Quantile => v[((v.len() - 1) as f64 * f).round() as usize],
+            Method::Quantile => v[(v.len() * i + classes / 2) / classes],
             Method::EqualInterval => min + (max - min) * f,
             // ln(v - min + 1) keeps zero and negative values legal.
             Method::Logarithmic => min + (((max - min + 1.0).ln() * f).exp() - 1.0),
         };
-        if e > *edges.last().unwrap_or(&min) && e < max {
+        if e > *edges.last().unwrap_or(&min) && (e < max || method == Method::Quantile) {
             edges.push(e);
         }
     }
-    edges.push(max);
-    edges.dedup();
-    if edges.len() == 1 {
-        edges.push(max);
+    // A very common minimum can occupy every nominal quantile.
+    if method == Method::Quantile && classes > 1 && edges.len() == 1 {
+        edges.push(v[v.partition_point(|x| *x == min)]);
     }
+    edges.push(max);
     edges
 }
 
 /// The class of `x` for `edges` from [`breaks`]: values on an interior edge go up, the
 /// maximum stays in the last class. Out-of-range values clamp.
 pub fn class_of(edges: &[f64], x: f64) -> usize {
-    let n = edges.len().saturating_sub(1).max(1);
-    let i = edges[1..edges.len().saturating_sub(1)].partition_point(|e| *e <= x);
-    i.min(n - 1)
+    if edges.len() <= 2 {
+        return 0;
+    }
+    edges[1..edges.len() - 1].partition_point(|e| *e <= x)
+}
+
+/// Use the same upper-edge rule as class_of. If compact notation merges
+/// neighbours, show the precise values consistently across the legend.
+pub fn range_labels(edges: &[f64]) -> Vec<String> {
+    let mut labels: Vec<_> = edges.iter().copied().map(short_number).collect();
+    if edges.windows(2).zip(labels.windows(2)).any(|(e, l)| e[0] != e[1] && l[0] == l[1]) {
+        labels = edges.iter().map(f64::to_string).collect();
+    }
+    labels
+        .windows(2)
+        .enumerate()
+        .map(|(k, pair)| {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a == b {
+                a.clone()
+            } else if k + 2 < edges.len() {
+                format!("{a} – <{b}")
+            } else {
+                format!("{a} – {b}")
+            }
+        })
+        .collect()
 }
 
 /// The `n` most frequent values (ties broken alphabetically, so the legend is stable) with
@@ -96,6 +132,9 @@ pub fn short_number(x: f64) -> String {
         return "-".into();
     }
     let a = x.abs();
+    if a > 0.0 && a < 0.01 {
+        return format!("{x:.2e}");
+    }
     let (v, suffix) = if a >= 1e9 {
         (x / 1e9, "G")
     } else if a >= 1e6 {
@@ -143,6 +182,28 @@ mod tests {
         for c in counts {
             assert!((190..=210).contains(&c), "{counts:?}");
         }
+    }
+
+    #[test]
+    fn quantiles_keep_rare_high_values_and_ties_together() {
+        let edges = breaks(&[1., 1., 1., 2., 2., 8.], Method::Quantile, 5);
+        assert_eq!(edges, [1., 2., 8., 8.]);
+        assert_eq!(class_of(&edges, 1.), 0);
+        assert_eq!(class_of(&edges, 2.), 1);
+        assert_eq!(class_of(&edges, 8.), 2);
+        let mut sparse = vec![0.; 100];
+        sparse.extend([1., 2., 3., 4., 5.]);
+        let e = breaks(&sparse, Method::Quantile, 5);
+        assert_ne!(class_of(&e, 0.), class_of(&e, 5.));
+    }
+
+    #[test]
+    fn ranges_explain_boundaries_and_preserve_small_differences() {
+        let edges = [1., 4., 8.];
+        assert_eq!(range_labels(&edges), ["1 – <4", "4 – 8"]);
+        assert_eq!(range_labels(&[2., 2.]), ["2"]);
+        assert_eq!(range_labels(&[1.002, 1.003, 2.]), ["1.002 – <1.003", "1.003 – 2"]);
+        assert_ne!(short_number(0.0001), "0");
     }
 
     #[test]

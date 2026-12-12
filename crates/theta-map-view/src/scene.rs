@@ -10,7 +10,7 @@ use crate::clip::{P, Rect, all_inside, all_outside, clip_polyline, clip_ring, ea
 use crate::core::{Core, grid_spec};
 use crate::palette::{Hsl, layer_color};
 use crate::style::LayerKind;
-use crate::tiles::ancestor_region;
+
 use crate::world::{Mode, Part, WorldFeature, for_each_part};
 use gpui_kit::{
     App, Background, BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, PathBuilder, Pixels, Point,
@@ -56,13 +56,29 @@ pub(crate) fn to_hsla(c: Hsl, a: f32) -> Hsla {
 pub(crate) struct Cx<'a> {
     pub(crate) origin: Point<Pixels>,
     pub(crate) t: Transform,
+    pub(crate) surface: Option<crate::projection::Surface>,
     pub(crate) clip: Rect,
     pub(crate) colors: &'a Colors,
 }
 
 impl Cx<'_> {
+    pub(crate) fn project(&self, w: Coord) -> Option<Coord> {
+        self.surface.map_or_else(|| Some(self.t.apply(w)), |s| s.project(w))
+    }
+
     pub(crate) fn pt(&self, p: P) -> Point<Pixels> {
         point(self.origin.x + px(p[0] as f32), self.origin.y + px(p[1] as f32))
+    }
+}
+
+/// Tessellators can emit to the current frame or retain a batch for later frames.
+pub(crate) trait PathSink {
+    fn emit(&mut self, path: Path<Pixels>, color: Hsla);
+}
+
+impl PathSink for Window {
+    fn emit(&mut self, path: Path<Pixels>, color: Hsla) {
+        self.paint_path(path, color);
     }
 }
 
@@ -84,7 +100,15 @@ impl Strokes {
         Strokes { widths, batches: (0..n).map(|_| None).collect() }
     }
 
-    pub(crate) fn add(&mut self, cx: &Cx, layer: usize, pts: &[P], closed: bool, color: Hsla, window: &mut Window) {
+    pub(crate) fn add(
+        &mut self,
+        cx: &Cx,
+        layer: usize,
+        pts: &[P],
+        closed: bool,
+        color: Hsla,
+        window: &mut impl PathSink,
+    ) {
         if pts.len() < 2 {
             return;
         }
@@ -105,15 +129,15 @@ impl Strokes {
         b.n += pts.len();
     }
 
-    fn flush_slot(&mut self, slot: usize, color: Hsla, window: &mut Window) {
+    fn flush_slot(&mut self, slot: usize, color: Hsla, window: &mut impl PathSink) {
         if let Some(b) = self.batches[slot].take()
             && let Ok(path) = b.builder.build()
         {
-            window.paint_path(path, color);
+            window.emit(path, color);
         }
     }
 
-    pub(crate) fn flush(&mut self, colors: impl Fn(usize) -> Hsla, window: &mut Window) {
+    pub(crate) fn flush(&mut self, colors: impl Fn(usize) -> Hsla, window: &mut impl PathSink) {
         for slot in 0..self.batches.len() {
             self.flush_slot(slot, colors(slot), window);
         }
@@ -138,7 +162,11 @@ fn project(cx: &Cx, k: f64, coords: &[Coord], out: &mut Vec<P>) {
 pub(crate) fn polygon_rings(cx: &Cx, k: f64, rings: &[Vec<Coord>], buf: &mut Vec<P>) -> Vec<Vec<P>> {
     let mut out = Vec::with_capacity(rings.len());
     for (i, ring) in rings.iter().enumerate() {
-        project(cx, k, ring, buf);
+        if let Some(surface) = cx.surface {
+            *buf = surface.ring(ring);
+        } else {
+            project(cx, k, ring, buf);
+        }
         if all_outside(buf, &cx.clip) {
             if i == 0 {
                 return vec![]; // exterior entirely off-screen: nothing of the polygon is visible
@@ -178,6 +206,15 @@ pub(crate) fn fill_path(cx: &Cx, rings: &[Vec<P>]) -> Option<Path<Pixels>> {
 }
 
 pub(crate) fn line_pieces(cx: &Cx, k: f64, line: &[Coord], buf: &mut Vec<P>) -> Vec<Vec<P>> {
+    if let Some(surface) = cx.surface {
+        return surface
+            .line(line)
+            .into_iter()
+            .flat_map(|piece| {
+                if all_inside(&piece, &cx.clip) { vec![piece] } else { clip_polyline(&piece, &cx.clip) }
+            })
+            .collect();
+    }
     project(cx, k, line, buf);
     if all_outside(buf, &cx.clip) {
         return vec![];
@@ -203,6 +240,37 @@ struct Style {
     line: f32,
     radius: f32,
     halo: Option<Hsla>,
+    pins: bool,
+}
+
+/// The tip is the data position, even at high pitch. Use the same offset in picking.
+pub(crate) fn pin(win: &mut Window, tip: Point<Pixels>, radius: f32, color: Hsla, rim: Hsla) {
+    let r = radius + 1.5;
+    let pos = |x: f32, y: f32| point(tip.x + px(r * x), tip.y + px(r * y));
+    let mut shape = PathBuilder::fill();
+    shape.move_to(tip);
+    shape.curve_to(pos(-1., -1.65), pos(-1., -1.04));
+    shape.curve_to(pos(0., -2.65), pos(-1., -2.65));
+    shape.curve_to(pos(1., -1.65), pos(1., -2.65));
+    shape.curve_to(tip, pos(1., -1.04));
+    shape.close();
+    if let Ok(path) = shape.build() {
+        win.paint_path(path, color);
+    }
+    let inner = r * 0.37;
+    let centre = pos(0., -1.65);
+    let b = Bounds {
+        origin: point(centre.x - px(inner), centre.y - px(inner)),
+        size: size(px(inner * 2.), px(inner * 2.)),
+    };
+    win.paint_quad(quad(
+        b,
+        Corners::all(px(inner)),
+        rim.opacity(color.a),
+        px(0.),
+        rim,
+        BorderStyle::default(),
+    ));
 }
 
 /// Paint all content of one frame into `bounds`.
@@ -220,113 +288,61 @@ pub fn paint_map(
     }
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         window.paint_quad(fill(bounds, colors.placeholder));
-        let t = core.camera.transform();
-        let cx =
-            Cx { origin: bounds.origin, t, clip: [-MARGIN, -MARGIN, sz[0] + MARGIN, sz[1] + MARGIN], colors };
-        let mut tiles_drawn = 0;
-        if core.prepared.mode == Mode::Geographic && core.basemap {
-            tiles_drawn = paint_tiles(core, &cx, window);
-            let theme_can_tint = core.basemap_info.provider().is_none();
-            if theme_can_tint && colors.dark && core.dim && !core.basemap_info.dark && tiles_drawn > 0 {
-                window.paint_quad(fill(bounds, colors.bg.opacity(0.35)));
-            }
-            if theme_can_tint && tiles_drawn > 0 {
-                dim_repeated_worlds(&cx, sz, window);
-            }
+        // Never combine a completed GL frame with newer query coordinates.
+        let next = core.camera;
+        if let Some(view) = core.view()
+            && let Some(engine) = &mut core.engine
+        {
+            engine.request(view);
         }
-        core.grid_shown = tiles_drawn == 0;
+        core.camera = core.displayed();
+        let t = core.view_transform();
+        let surface = core.surface();
+        let cx = Cx {
+            origin: bounds.origin,
+            t,
+            surface,
+            clip: [-MARGIN, -MARGIN, sz[0] + MARGIN, sz[1] + MARGIN],
+            colors,
+        };
+        core.grid_shown = core.prepared.mode == Mode::Planar;
         if core.grid_shown {
             paint_grid(core, &cx, sz, window);
+        } else if let Some((frame, image)) = &core.image {
+            // Opening a sidebar can change the aspect ratio between GL frames.
+            // Crop the previous map about its centre instead of squashing it.
+            let scale = match core.camera {
+                crate::camera::Camera::Geo(view) if frame.globe => (view.radius() / frame.radius()) as f32,
+                _ => 1.,
+            };
+            let extent = size(px(frame.w as f32 * scale), px(frame.h as f32 * scale));
+            let origin = point(
+                bounds.origin.x + (bounds.size.width - extent.width) * 0.5,
+                bounds.origin.y + (bounds.size.height - extent.height) * 0.5,
+            );
+            let _ = window.paint_image(
+                bounds,
+                Bounds::new(origin, extent),
+                Corners::default(),
+                image.clone(),
+                0,
+                false,
+            );
         }
-        crate::scene_layers::paint_aggregates(core, &cx, sz, window, app);
-        crate::scene_layers::paint_tiled(core, &cx, sz, window, app);
-        paint_features(core, &cx, sz, window);
+        let mut markers = std::mem::take(&mut core.drawn_markers);
+        markers.clear();
+        crate::scene_layers::paint_aggregates(core, &cx, sz, window, app, &mut markers);
+        crate::scene_layers::paint_tiled(core, &cx, sz, window, app, &mut markers);
+        paint_features(core, &cx, sz, window, &mut markers);
+        sort_markers(&mut markers);
+        paint_markers(core, &cx, &markers, window);
+        core.drawn_markers = markers;
         crate::scene_extra::paint_arcs(core, &cx, sz, window);
         crate::scene_extra::paint_labels(core, &cx, sz, window, app);
         crate::scene_layers::paint_boundaries(core, &cx, window, app);
         paint_measure(core, &cx, window);
+        core.camera = next;
     });
-}
-
-/// Zoomed out in a wide panel, the basemap repeats sideways. Features are drawn only on the
-/// world copy centred on the camera (`core::copy_window`); tinting the repeats with the
-/// background makes that copy read as the live area, so nobody looks for data out there.
-fn dim_repeated_worlds(cx: &Cx, sz: [f64; 2], window: &mut Window) {
-    let world_w = cx.t.scale[0].abs();
-    let (left, right) = (cx.t.half[0] - 0.5 * world_w, cx.t.half[0] + 0.5 * world_w);
-    if left <= 0.0 && right >= sz[0] {
-        return;
-    }
-    // Only the world's own height carries tiles; above and below it is plain background.
-    let (top, bottom) = (cx.t.apply([0.0, 0.0])[1].max(0.0), cx.t.apply([0.0, 1.0])[1].min(sz[1]));
-    if bottom <= top {
-        return;
-    }
-    let tint = cx.colors.bg.opacity(REPEAT_DIM);
-    let band = |x0: f64, x1: f64, window: &mut Window| {
-        let (x0, x1) = (x0.max(0.0), x1.min(sz[0]));
-        if x1 > x0 {
-            let b = Bounds {
-                origin: point(cx.origin.x + px(x0 as f32), cx.origin.y + px(top as f32)),
-                size: size(px((x1 - x0) as f32), px((bottom - top) as f32)),
-            };
-            window.paint_quad(fill(b, tint));
-        }
-    };
-    band(0.0, left, window);
-    band(right, sz[0], window);
-}
-
-/// Background tint over the repeated copies of the basemap.
-const REPEAT_DIM: f32 = 0.35;
-
-fn paint_tiles(core: &mut Core, cx: &Cx, window: &mut Window) -> usize {
-    let crate::camera::Camera::Geo(view) = core.camera else { return 0 };
-    let visible = view.visible_tiles_capped(core.tiles.max_zoom);
-    let ids: Vec<_> = visible.iter().map(|(t, _, _)| *t).collect();
-    core.tiles.want(&ids);
-    let mut drawn = 0;
-    let monochrome = core.basemap_info.monochrome();
-    for (tile, pos, drawn_size) in visible {
-        // Snap both edges to whole pixels: adjacent tiles then share an edge exactly, so no
-        // hairline of background shows between them.
-        let (ox, oy) = (f32::from(cx.origin.x), f32::from(cx.origin.y));
-        let x0 = (ox + pos[0] as f32).round();
-        let y0 = (oy + pos[1] as f32).round();
-        let x1 = (ox + (pos[0] + drawn_size) as f32).round();
-        let y1 = (oy + (pos[1] + drawn_size) as f32).round();
-        let r = Bounds { origin: point(px(x0), px(y0)), size: size(px(x1 - x0), px(y1 - y0)) };
-        let drawn_size = f64::from(x1 - x0);
-        if let Some(img) = core.tiles.image(tile) {
-            if window.paint_image(r, r, Corners::default(), img.render.clone(), 0, monochrome).is_ok() {
-                drawn += 1;
-            }
-            continue;
-        }
-        if core.basemap_info.provider().is_some() {
-            continue;
-        }
-        // Not loaded yet: scale up the nearest cached ancestor so panning/zooming never
-        // flashes empty tiles.
-        for up in 1..=4u8 {
-            let Some((parent, uv)) = ancestor_region(tile, up) else { break };
-            if let Some(img) = core.tiles.image(parent) {
-                let full = drawn_size * f64::from(1u32 << up);
-                let image_bounds = Bounds {
-                    origin: point(
-                        r.origin.x - px((f64::from(uv[0]) * full) as f32),
-                        r.origin.y - px((f64::from(uv[1]) * full) as f32),
-                    ),
-                    size: size(px(full as f32), px(full as f32)),
-                };
-                if window.paint_image(r, image_bounds, Corners::default(), img.render.clone(), 0, monochrome).is_ok() {
-                    drawn += 1;
-                }
-                break;
-            }
-        }
-    }
-    drawn
 }
 
 fn paint_grid(core: &Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
@@ -344,8 +360,8 @@ fn paint_grid(core: &Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
     }
 }
 
-fn is_highlight(core: &Core, id: usize, f: &WorldFeature) -> (bool, bool) {
-    (core.hover == Some(id), core.selected_row == Some(f.row))
+fn is_highlight(core: &Core, id: usize) -> (bool, bool) {
+    (core.hover == Some(id), core.selected.contains(&id))
 }
 
 /// Merges many small meshes (fills, point squares) into one `Path` primitive.
@@ -367,7 +383,7 @@ impl Mesh {
     }
 
     /// Append a tessellated path (its vertices are already triangles).
-    pub(crate) fn append(&mut self, p: Path<Pixels>, color: Hsla, window: &mut Window) {
+    pub(crate) fn append(&mut self, p: Path<Pixels>, color: Hsla, window: &mut impl PathSink) {
         let n = p.vertices.len() / 3;
         if n == 0 {
             return;
@@ -385,7 +401,7 @@ impl Mesh {
         self.triangles += n;
     }
 
-    pub(crate) fn square(&mut self, c: Point<Pixels>, half: f32, color: Hsla, window: &mut Window) {
+    pub(crate) fn square(&mut self, c: Point<Pixels>, half: f32, color: Hsla, window: &mut impl PathSink) {
         self.rect(c, half, half, color, window);
     }
 
@@ -396,7 +412,7 @@ impl Mesh {
         b: Point<Pixels>,
         c: Point<Pixels>,
         color: Hsla,
-        window: &mut Window,
+        window: &mut impl PathSink,
     ) {
         if self.triangles + 1 > MESH_TRIANGLES {
             self.flush(color, window);
@@ -407,7 +423,14 @@ impl Mesh {
     }
 
     /// A rectangle of half-extents `hw` x `hh` around `c`.
-    pub(crate) fn rect(&mut self, c: Point<Pixels>, hw: f32, hh: f32, color: Hsla, window: &mut Window) {
+    pub(crate) fn rect(
+        &mut self,
+        c: Point<Pixels>,
+        hw: f32,
+        hh: f32,
+        color: Hsla,
+        window: &mut impl PathSink,
+    ) {
         if self.triangles + 2 > MESH_TRIANGLES {
             self.flush(color, window);
         }
@@ -425,9 +448,9 @@ impl Mesh {
         self.triangles += 2;
     }
 
-    pub(crate) fn flush(&mut self, color: Hsla, window: &mut Window) {
+    pub(crate) fn flush(&mut self, color: Hsla, window: &mut impl PathSink) {
         if let Some(p) = self.path.take() {
-            window.paint_path(p, color);
+            window.emit(p, color);
         }
         self.triangles = 0;
     }
@@ -475,6 +498,12 @@ impl CellGrid {
         CellGrid { w, h, cell, layers: (0..layers.max(1)).map(|_| vec![0u8; w * h]).collect() }
     }
 
+    /// Bound pin tessellation even when an entire dataset fits in the viewport.
+    pub(crate) fn pins(sz: P, layers: usize) -> Self {
+        let cell = (sz[0] * sz[1] / CIRCLE_LIMIT as f64).sqrt().max(12.);
+        Self::with_cell(sz, layers, cell)
+    }
+
     /// Cell side in px.
     pub(crate) fn cell(&self) -> f64 {
         self.cell
@@ -492,7 +521,54 @@ impl CellGrid {
     }
 }
 
-fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
+/// Projected y gives the depth order even when north is rotated away from the top.
+pub(crate) fn sort_markers(markers: &mut [(usize, Coord)]) {
+    markers.sort_unstable_by(|(a, u), (b, v)| u[1].total_cmp(&v[1]).then(a.cmp(b)));
+}
+
+fn paint_markers(core: &Core, cx: &Cx, markers: &[(usize, Coord)], window: &mut Window) {
+    if markers.is_empty() {
+        return;
+    }
+    let info = SlotInfo::new(core);
+    let rim = hsla(0., 0., 1., 0.95);
+    for &(id, p) in markers {
+        let layer = core.prepared.features[id].layer;
+        let st = core.style(layer);
+        let (hover, selected) = is_highlight(core, id);
+        let color = if selected {
+            cx.colors.accent
+        } else if hover {
+            to_hsla(layer_color(layer, cx.colors.dark).brighter(), 1.)
+        } else {
+            info.color(core.slot(id)).opacity(st.opacity)
+        };
+        let r = core.ls.radius_of[id]
+            + if selected {
+                2.
+            } else if hover {
+                1.
+            } else {
+                0.
+            };
+        if st.points.pins {
+            pin(window, cx.pt(p), r, color, rim);
+        } else {
+            if selected {
+                circle(cx, p, r + 5., color.opacity(0.4), 0., rim, window);
+            }
+            circle(cx, p, r, color, 1.5, rim, window);
+        }
+    }
+}
+
+fn paint_features(
+    core: &mut Core,
+    cx: &Cx,
+    sz: [f64; 2],
+    window: &mut Window,
+    markers: &mut Vec<(usize, Coord)>,
+) {
     let dark = cx.colors.dark;
     let layers = core.ls.n_slots.max(1);
     let level = cx.t.lod_level();
@@ -500,8 +576,9 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
     let info = SlotInfo::new(core);
     let slot_col = |s: usize| info.color(s);
     // Layers drawn by the tiler or as aggregates are not painted here.
-    let legacy: Vec<bool> =
-        (0..core.layers.len()).map(|l| !core.is_tiled(l) && !core.kind(l).is_aggregate() && !core.kind(l).is_overlay()).collect();
+    let legacy: Vec<bool> = (0..core.layers.len())
+        .map(|l| !core.is_tiled(l) && !core.kind(l).is_aggregate() && !core.kind(l).is_overlay())
+        .collect();
     let is_legacy = |l: usize| legacy.get(l).copied().unwrap_or(true);
     // Nothing to do (and no 500,000-id index walk to throw away) when every visible layer is
     // drawn by the tiler or as an aggregate.
@@ -553,6 +630,7 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
         <= OUTLINED_SMALL_LIMIT;
     let mut cells = squares.then(|| CellGrid::new(sz, layers));
     let mut dot_cells = CellGrid::new(sz, layers);
+    let mut pin_cells = squares.then(|| CellGrid::pins(sz, layers));
 
     for (k, visible) in &copies {
         let k = *k;
@@ -570,7 +648,7 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
             let slot = core.slot(id);
             let (fill_a, op) = info.fill_alpha(core, f.layer);
             if small_poly(f) {
-                let c = cx.t.apply([f.bbox.center()[0] + k, f.bbox.center()[1]]);
+                let Some(c) = cx.project([f.bbox.center()[0] + k, f.bbox.center()[1]]) else { continue };
                 if c[0] > -8.0 && c[0] < sz[0] + 8.0 && c[1] > -8.0 && c[1] < sz[1] + 8.0 {
                     // Never smaller than a point marker: at the zoom that fits a world-wide result a
                     // 10 km zone is a fraction of a pixel and must still be seen and told from the sea.
@@ -643,15 +721,18 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
             }
             let slot = core.slot(id);
             if tiny(f) {
-                dots.push((cx.t.apply([f.bbox.center()[0] + k, f.bbox.center()[1]]), slot));
+                if let Some(p) = cx.project([f.bbox.center()[0] + k, f.bbox.center()[1]]) {
+                    dots.push((p, slot));
+                }
                 continue;
             }
             let vertices = f.vertices;
             let op = core.style(f.layer).opacity;
             let geom = core.lod.pick(level, id, &core.prepared.features[id].geom, vertices);
             // A width-by-column line is stroked on its own: the batches share one width per colour.
-            let own_width = (core.kind(f.layer) == LayerKind::Lines && core.style(f.layer).lines.width_by.is_some())
-                .then(|| core.ls.width_of[id]);
+            let own_width = (core.kind(f.layer) == LayerKind::Lines
+                && core.style(f.layer).lines.width_by.is_some())
+            .then(|| core.ls.width_of[id]);
             for_each_part(&geom, &mut |part| {
                 if let Part::Line(l) = part {
                     for piece in line_pieces(cx, k, l, &mut buf) {
@@ -681,17 +762,28 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
             let r = core.ls.radius_of[id];
             let sized = core.style(f.layer).points.radius_by.is_some();
             let mut draw = |c: Coord| {
-                let s = cx.t.apply([c[0] + k, c[1]]);
+                let Some(s) = cx.project([c[0] + k, c[1]]) else { return };
                 if !inside(s) {
+                    return;
+                }
+                if core.style(f.layer).points.pins {
+                    if pin_cells.as_mut().is_none_or(|grid| grid.claim(f.layer, s)) {
+                        markers.push((id, s));
+                    }
                     return;
                 }
                 match cells.as_mut() {
                     Some(cells) => {
                         if cells.claim(f.layer, s) {
-                            squares_mesh.slot(slot).square(cx.pt(s), square_half(r, sized, cells.cell()), color, window);
+                            squares_mesh.slot(slot).square(
+                                cx.pt(s),
+                                square_half(r, sized, cells.cell()),
+                                color,
+                                window,
+                            );
                         }
                     }
-                    None => circle(cx, s, r, color, 1.5, outline, window),
+                    None => markers.push((id, s)),
                 }
             };
             if f.kinds.points && !f.kinds.lines && !f.kinds.polygons {
@@ -710,9 +802,24 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
                 });
             }
         }
+        // At world scale a short route can be smaller than a pixel.
+        // Keep sparse results visible without expanding dense batches.
+        let sparse = dots.len() <= OUTLINED_SMALL_LIMIT;
         for (s, slot) in dots {
             if inside(s) && dot_cells.claim(slot, s) {
-                squares_mesh.slot(slot).square(cx.pt(s), 1.5, slot_col(slot), window);
+                if sparse {
+                    circle(
+                        cx,
+                        s,
+                        3.5,
+                        slot_col(slot).opacity(info.opacity_slot(core, slot)),
+                        1.,
+                        outline,
+                        window,
+                    );
+                } else {
+                    squares_mesh.slot(slot).square(cx.pt(s), 1.5, slot_col(slot), window);
+                }
             }
         }
         squares_mesh.flush(|s| slot_col(s).opacity(info.opacity_slot(core, s)), window);
@@ -720,29 +827,42 @@ fn paint_features(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
         // Highlights go on top of everything of this copy.
         for &id in visible {
             let f = &core.prepared.features[id];
-            let (hover, selected) = is_highlight(core, id, f);
-            if !(hover || selected) {
+            let (hover, selected) = is_highlight(core, id);
+            if !(hover || selected)
+                || ((f.kinds.points || core.kind(f.layer) == LayerKind::Points)
+                    && (!squares || core.style(f.layer).points.pins))
+            {
                 continue;
             }
+            let pins = core.style(core.prepared.features[id].layer).points.pins;
             let style = if selected {
                 Style {
+                    pins,
                     color: cx.colors.accent,
                     fill_alpha: 0.3,
                     outline: 2.5,
                     line: 3.5,
-                    radius: 7.5,
+                    radius: if pins { core.ls.radius_of[id] + 2. } else { 7.5 },
                     halo: Some(cx.colors.accent.opacity(0.4)),
                 }
             } else {
                 Style {
+                    pins,
                     color: to_hsla(layer_color(f.layer, dark).brighter(), 1.0),
                     fill_alpha: 0.38,
                     outline: 2.5,
                     line: 3.5,
-                    radius: 6.5,
+                    radius: if pins { core.ls.radius_of[id] + 1. } else { 6.5 },
                     halo: None,
                 }
             };
+            if tiny(f) && core.kind(f.layer) != LayerKind::Points {
+                let [x, y] = f.bbox.center();
+                if let Some(p) = cx.project([x + k, y]) {
+                    circle(cx, p, style.radius, style.color, 1.5, outline, window);
+                }
+                continue;
+            }
             let vertices = f.vertices;
             let geom = core.lod.pick(level, id, &core.prepared.features[id].geom, vertices);
             paint_single(cx, k, &geom, &style, sz, &mut buf, window);
@@ -771,7 +891,12 @@ impl SlotInfo {
 
     pub(crate) fn color(&self, slot: usize) -> Hsla {
         let [r, g, b] = self.rgb[slot.min(self.rgb.len() - 1)];
-        Hsla::from(gpui_kit::Rgba { r: f32::from(r) / 255.0, g: f32::from(g) / 255.0, b: f32::from(b) / 255.0, a: 1.0 })
+        Hsla::from(gpui_kit::Rgba {
+            r: f32::from(r) / 255.0,
+            g: f32::from(g) / 255.0,
+            b: f32::from(b) / 255.0,
+            a: 1.0,
+        })
     }
 
     pub(crate) fn layer_of(&self, slot: usize) -> usize {
@@ -810,17 +935,24 @@ pub(crate) fn fill_alpha(core: &Core, l: usize) -> f32 {
 
 /// Hover and selection highlights for features of tiled layers (the legacy painter handles
 /// the others in its own loop). Uses the full-detail geometry: only a few features are drawn.
-pub(crate) fn paint_tiled_highlights(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
+pub(crate) fn paint_tiled_highlights(
+    core: &mut Core,
+    cx: &Cx,
+    sz: [f64; 2],
+    squares: bool,
+    window: &mut Window,
+) {
     let mut ids: Vec<(usize, bool)> = Vec::new();
     if let Some(h) = core.hover {
         ids.push((h, false));
     }
-    if let Some(row) = core.selected_row {
-        ids.extend(core.features_of_row(row).into_iter().map(|i| (i, true)));
-    }
+    ids.extend(core.selected.iter().map(|&i| (i, true)));
     ids.retain(|(i, _)| {
         let l = core.prepared.features[*i].layer;
-        core.is_tiled(l) && core.layers.get(l).is_some_and(|l| l.visible)
+        core.is_tiled(l)
+            && core.layers.get(l).is_some_and(|l| l.visible)
+            && !((core.prepared.features[*i].kinds.points || core.kind(l) == LayerKind::Points)
+                && (!squares || core.style(l).points.pins))
     });
     if ids.is_empty() {
         return;
@@ -831,22 +963,25 @@ pub(crate) fn paint_tiled_highlights(core: &mut Core, cx: &Cx, sz: [f64; 2], win
     for (k, _) in core.copy_queries(&cx.t, sz, MARGIN) {
         for &(id, selected) in &ids {
             let (layer, vertices) = (core.prepared.features[id].layer, core.prepared.features[id].vertices);
+            let pins = core.style(core.prepared.features[id].layer).points.pins;
             let style = if selected {
                 Style {
+                    pins,
                     color: cx.colors.accent,
                     fill_alpha: 0.3,
                     outline: 2.5,
                     line: 3.5,
-                    radius: 7.5,
+                    radius: if pins { core.ls.radius_of[id] + 2. } else { 7.5 },
                     halo: Some(cx.colors.accent.opacity(0.4)),
                 }
             } else {
                 Style {
+                    pins,
                     color: to_hsla(layer_color(layer, dark).brighter(), 1.0),
                     fill_alpha: 0.38,
                     outline: 2.5,
                     line: 3.5,
-                    radius: 6.5,
+                    radius: if pins { core.ls.radius_of[id] + 1. } else { 6.5 },
                     halo: None,
                 }
             };
@@ -913,8 +1048,12 @@ fn paint_single(
             }
         }
         Part::Point(c) => {
-            let s = cx.t.apply([c[0] + k, c[1]]);
+            let Some(s) = cx.project([c[0] + k, c[1]]) else { return };
             if inside(s) {
+                if st.pins {
+                    pin(window, cx.pt(s), st.radius, st.color, white);
+                    return;
+                }
                 if let Some(h) = st.halo {
                     circle(cx, s, st.radius + 6.0, h, 0.0, h, window);
                 }
@@ -930,7 +1069,36 @@ fn paint_measure(core: &Core, cx: &Cx, window: &mut Window) {
         return;
     }
     let to_screen = |c: Coord| core.measure_screen(c);
-    let mut pts: Vec<P> = m.points.iter().map(|c| to_screen(*c)).collect();
+    let mut pts: Vec<P> = m.points.iter().filter_map(|c| to_screen(*c)).collect();
+    if cx.surface.is_some() {
+        let mut coords: Vec<_> = m.points.iter().copied().map(crate::world::geographic_world).collect();
+        if m.closed {
+            if let Some(first) = coords.first().copied() {
+                coords.push(first);
+            }
+        } else if core.measuring
+            && let Some(w) = core.pointer.and_then(|p| core.pointer_world(p))
+        {
+            coords.push(w);
+        }
+        // Unwrap measurement edges exactly as data edges are unwrapped at preparation.
+        for i in 1..coords.len() {
+            coords[i][0] += (coords[i - 1][0] - coords[i][0]).round();
+        }
+        let accent = cx.colors.accent;
+        if m.closed {
+            let rings = polygon_rings(cx, 0.0, &[coords.clone()], &mut Vec::new());
+            paint_fill(cx, &rings, accent.opacity(0.15), window);
+        }
+        for line in line_pieces(cx, 0.0, &coords, &mut Vec::new()) {
+            stroke_path(cx, &line, false, 5.0, cx.colors.fg.opacity(0.92), window);
+            stroke_path(cx, &line, false, 2.5, accent, window);
+        }
+        for p in pts {
+            circle(cx, p, 4.0, accent, 1.5, hsla(0.0, 0.0, 1.0, 1.0), window);
+        }
+        return;
+    }
     let accent = cx.colors.accent;
     if m.closed && pts.len() >= 3 {
         paint_fill(cx, &[pts.clone()], accent.opacity(0.15), window);
@@ -968,8 +1136,16 @@ pub(crate) fn paint_text(
     centered: bool,
 ) -> Pixels {
     let font = window.text_style().font();
-    let run = TextRun { len: text.len(), font, color, background_color: None, underline: None, strikethrough: None };
-    let line = window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None);
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line =
+        window.text_system().shape_line(SharedString::from(text.to_string()), px(size_px), &[run], None);
     let w = line.width;
     let origin = if centered { point(origin.x - w / 2.0, origin.y) } else { origin };
     let _ = line.paint(origin, px(size_px + 3.0), TextAlign::Left, None, window, app);

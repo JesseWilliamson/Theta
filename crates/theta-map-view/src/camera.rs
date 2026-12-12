@@ -1,8 +1,7 @@
-//! Camera wrapper over `theta_geo`'s `MapView` / `PlanarView`, plus the linear
-//! world-to-pixel transform used for bulk vertex projection.
-
+//! Project query results with Meridian’s native camera. Keep Cartesian coordinates for unknown CRSs.
 use crate::world::{Mode, lon_lat_to_world, world_bbox_to_lon_lat};
-use theta_geo::{BBox, Coord, MapView, PlanarView};
+use meridian_map::Camera as Native;
+use theta_geo::{BBox, Coord, PlanarView};
 
 /// Pixels per world unit transform: `screen = half + (world - center) * scale`, with the
 /// y scale negative in planar mode (world y is up there).
@@ -14,33 +13,45 @@ pub struct Transform {
     pub center: Coord,
     /// Pixels per world unit on x and y.
     pub scale: [f64; 2],
+    // sin bearing, cos bearing, cos pitch, perspective slope.
+    orientation: [f64; 4],
 }
 
 impl Transform {
-    /// World to screen pixels.
-    #[inline]
-    pub fn apply(&self, w: Coord) -> [f64; 2] {
+    pub fn linear(center: Coord, half: Coord, scale: Coord) -> Self {
+        Self { center, half, scale, orientation: [0., 1., 1., 0.] }
+    }
+    pub fn axis_aligned(&self) -> bool {
+        self.orientation == [0., 1., 1., 0.]
+    }
+    pub fn apply(&self, w: Coord) -> Coord {
+        let [s, c, cp, slope] = self.orientation;
+        let x = (w[0] - self.center[0]) * self.scale[0];
+        let y = (w[1] - self.center[1]) * self.scale[1];
+        let b = s * x + c * y;
+        let k = (1. - b * slope).max(0.001);
+        [self.half[0] + (c * x - s * y) / k, self.half[1] + cp * b / k]
+    }
+    pub fn invert(&self, p: Coord) -> Coord {
+        let [s, c, cp, slope] = self.orientation;
+        let x = p[0] - self.half[0];
+        let y = p[1] - self.half[1];
+        let k = (cp + y * slope).max(0.1);
         [
-            self.half[0] + (w[0] - self.center[0]) * self.scale[0],
-            self.half[1] + (w[1] - self.center[1]) * self.scale[1],
+            self.center[0] + (c * x * cp + s * y) / (self.scale[0] * k),
+            self.center[1] + (c * y - s * x * cp) / (self.scale[1] * k),
         ]
     }
-
-    /// Screen pixels to world.
-    pub fn invert(&self, s: [f64; 2]) -> Coord {
-        [
-            self.center[0] + (s[0] - self.half[0]) / self.scale[0],
-            self.center[1] + (s[1] - self.half[1]) / self.scale[1],
-        ]
+    pub fn world_rect(&self, size: Coord, margin: f64) -> BBox {
+        let mut b = BBox { min: self.center, max: self.center };
+        for x in [-margin, size[0] + margin] {
+            for y in [-margin, size[1] + margin] {
+                let p = self.invert([x, y]);
+                b = b.union(BBox { min: p, max: p });
+            }
+        }
+        b
     }
-
-    /// The world rectangle covered by a viewport of `size`, grown by `margin_px`.
-    pub fn world_rect(&self, size: [f64; 2], margin_px: f64) -> BBox {
-        let a = self.invert([-margin_px, -margin_px]);
-        let b = self.invert([size[0] + margin_px, size[1] + margin_px]);
-        BBox { min: [a[0].min(b[0]), a[1].min(b[1])], max: [a[0].max(b[0]), a[1].max(b[1])] }
-    }
-
     /// Integer detail level for simplification caching: `floor(log2(pixels per unit))`.
     pub fn lod_level(&self) -> i32 {
         self.scale[0].abs().log2().floor() as i32
@@ -51,7 +62,7 @@ impl Transform {
 #[derive(Clone, Copy, Debug)]
 pub enum Camera {
     /// Slippy-map camera.
-    Geo(MapView),
+    Geo(Native),
     /// Planar camera.
     Planar(PlanarView),
 }
@@ -59,6 +70,23 @@ pub enum Camera {
 pub(crate) const FIT_PADDING: f64 = 40.0;
 
 impl Camera {
+    pub fn geo(center: Coord, level: f64, size: Coord) -> Self {
+        let mut camera = Camera::Geo(Native::new(center, level, 0, 15));
+        camera.set_size(size);
+        camera
+    }
+
+    fn fit_geo(bounds: BBox, size: Coord, pad: f64) -> Self {
+        let x = bounds.center()[0];
+        let a = lon_lat_to_world(bounds.min)[1];
+        let b = lon_lat_to_world(bounds.max)[1];
+        let center = [x, crate::world::frac_to_lat((a + b) * 0.5)];
+        let fit = |size: f64, span: f64| ((size - 2. * pad).max(1.) / (span * 512.)).log2();
+        let zoom = fit(size[0], bounds.width() / 360.).min(fit(size[1], (b - a).abs()));
+        let z = if zoom.is_finite() { zoom.clamp(2., 17.) } else { 14. };
+        Self::geo(center, z, size)
+    }
+
     /// A camera for `mode` showing `bbox` (world coordinates).
     pub fn fit(mode: Mode, bbox: Option<BBox>, size: [f64; 2]) -> Camera {
         Camera::fit_padded(mode, bbox, size, FIT_PADDING)
@@ -67,8 +95,8 @@ impl Camera {
     /// Like [`Camera::fit`] with explicit padding.
     pub fn fit_padded(mode: Mode, bbox: Option<BBox>, size: [f64; 2], pad: f64) -> Camera {
         match (mode, bbox) {
-            (Mode::Geographic, Some(b)) => Camera::Geo(MapView::fit(world_bbox_to_lon_lat(b), size, pad)),
-            (Mode::Geographic, None) => Camera::Geo(MapView { center: [0.0, 20.0], zoom: 1.5, size }),
+            (Mode::Geographic, Some(b)) => Self::fit_geo(world_bbox_to_lon_lat(b), size, pad),
+            (Mode::Geographic, None) => Self::geo([151.211, -33.862], 2., size),
             (Mode::Planar, Some(b)) => Camera::Planar(PlanarView::fit(b, size, pad)),
             (Mode::Planar, None) => {
                 Camera::Planar(PlanarView { center: [0.0, 0.0], units_per_px: 1.0, size })
@@ -97,13 +125,13 @@ impl Camera {
             ll.min[0] = west;
             ll.max[0] = east;
         }
-        Camera::Geo(MapView::fit(ll, size, pad))
+        Self::fit_geo(ll, size, pad)
     }
 
     /// Viewport size in pixels.
     pub fn size(&self) -> [f64; 2] {
         match self {
-            Camera::Geo(v) => v.size,
+            Camera::Geo(v) => [v.w as f64, v.h as f64],
             Camera::Planar(v) => v.size,
         }
     }
@@ -112,9 +140,8 @@ impl Camera {
     pub fn set_size(&mut self, size: [f64; 2]) {
         match self {
             Camera::Geo(v) => {
-                v.size = size;
-                // A wider viewport raises the minimum zoom (one world copy must cover it).
-                v.clamp_zoom();
+                v.w = size[0].round().max(1.) as u32;
+                v.h = size[1].round().max(1.) as u32;
             }
             Camera::Planar(v) => v.size = size,
         }
@@ -124,16 +151,17 @@ impl Camera {
     pub fn transform(&self) -> Transform {
         match self {
             Camera::Geo(v) => {
-                let s = 256.0 * v.zoom.exp2();
+                let (s, c) = v.angle.sin_cos();
                 Transform {
-                    half: [v.size[0] / 2.0, v.size[1] / 2.0],
-                    center: lon_lat_to_world(v.center),
-                    scale: [s, s],
+                    center: [v.x, v.y],
+                    half: self.size().map(|d| d / 2.),
+                    scale: [v.world(); 2],
+                    orientation: [s, c, v.pitch.cos(), v.pitch.sin() * v.lens()],
                 }
             }
             Camera::Planar(v) => {
                 let s = 1.0 / v.units_per_px;
-                Transform { half: [v.size[0] / 2.0, v.size[1] / 2.0], center: v.center, scale: [s, -s] }
+                Transform::linear(v.center, self.size().map(|d| d / 2.), [s, -s])
             }
         }
     }
@@ -141,7 +169,7 @@ impl Camera {
     /// Zoom as a log2 level (geographic: the map zoom; planar: `log2(px per unit)`).
     pub fn level(&self) -> f64 {
         match self {
-            Camera::Geo(v) => v.zoom,
+            Camera::Geo(v) => v.z,
             Camera::Planar(v) => (1.0 / v.units_per_px).log2(),
         }
     }
@@ -149,7 +177,7 @@ impl Camera {
     /// Drag the content by a screen delta.
     pub fn pan_by(&mut self, dx: f64, dy: f64) {
         match self {
-            Camera::Geo(v) => v.pan_by(dx, dy),
+            Camera::Geo(v) => v.pan(dx, dy),
             Camera::Planar(v) => v.pan_by(dx, dy),
         }
     }
@@ -157,7 +185,7 @@ impl Camera {
     /// Zoom by `delta` levels (positive zooms in) keeping the point under `anchor` fixed.
     pub fn zoom_around(&mut self, anchor: [f64; 2], delta: f64) {
         match self {
-            Camera::Geo(v) => v.zoom_around(anchor, delta),
+            Camera::Geo(v) => v.zoom(delta, anchor[0], anchor[1]),
             Camera::Planar(v) => v.zoom_around(anchor, delta.exp2()),
         }
     }
@@ -165,24 +193,27 @@ impl Camera {
     /// Allowed zoom range in levels; the lower end keeps the world from repeating.
     pub fn level_limits(&self) -> (f64, f64) {
         match self {
-            Camera::Geo(v) => (v.min_zoom(), 20.0),
+            Camera::Geo(_) => (1., 22.),
             Camera::Planar(_) => (-40.0, 40.0),
         }
     }
 
     /// Move the viewport centre to world coordinate `target` (instantly).
     pub fn center_on(&mut self, target: Coord) {
-        let t = self.transform();
-        let d = [(target[0] - t.center[0]) * t.scale[0], (target[1] - t.center[1]) * t.scale[1]];
-        // Dragging the content by -d brings `target` to the middle.
-        self.pan_by(-d[0], -d[1]);
+        match self {
+            Camera::Geo(v) => {
+                v.x = target[0].rem_euclid(1.);
+                v.y = target[1].clamp(0., 1.);
+            }
+            Camera::Planar(v) => v.center = target,
+        }
     }
 
     /// Screen pixels to a coordinate in the data's own space: lon/lat for geographic
     /// cameras (wrapped), world units for planar.
     pub fn unproject(&self, s: [f64; 2]) -> Coord {
         match self {
-            Camera::Geo(v) => v.unproject(s),
+            Camera::Geo(v) => v.at(s[0], s[1]),
             Camera::Planar(v) => v.unproject(s),
         }
     }
@@ -190,7 +221,14 @@ impl Camera {
     /// Screen position of a coordinate in the data's own space.
     pub fn project(&self, c: Coord) -> [f64; 2] {
         match self {
-            Camera::Geo(v) => v.project(c),
+            Camera::Geo(v) => {
+                let mut w = crate::world::geographic_world(c);
+                if v.globe {
+                    return crate::projection::Surface::new(*v).project(w).unwrap_or([f64::NAN; 2]);
+                }
+                w[0] += (v.x - w[0]).round();
+                self.transform().apply(w)
+            }
             Camera::Planar(v) => v.project(c),
         }
     }
@@ -198,7 +236,7 @@ impl Camera {
     /// Ground metres per pixel, for the scale bar (None in planar mode).
     pub fn meters_per_pixel(&self) -> Option<f64> {
         match self {
-            Camera::Geo(v) => Some(v.meters_per_pixel()),
+            Camera::Geo(v) => Some(1. / v.metres()),
             Camera::Planar(_) => None,
         }
     }
@@ -223,7 +261,7 @@ mod tests {
 
     #[test]
     fn transform_matches_map_view() {
-        let cam = Camera::Geo(MapView { center: [16.37, 48.2], zoom: 9.3, size: [900.0, 500.0] });
+        let cam = Camera::geo([16.37, 48.2], 9.3, [900.0, 500.0]);
         let t = cam.transform();
         for p in [[16.5, 48.3], [15.0, 47.0]] {
             let a = t.apply(lon_lat_to_world(p));
@@ -247,20 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn geo_limits_follow_the_viewport_size() {
-        // A short wide panel may zoom out until the world is 80% as tall as it: well below one world width.
-        let mut cam = Camera::Geo(MapView { center: [0.0, 0.0], zoom: 0.0, size: [256.0, 100.0] });
-        let low = cam.level_limits().0;
-        assert!((256.0 * low.exp2() - 80.0).abs() < 1e-9, "{low}");
-        cam.set_size([1024.0, 100.0]);
-        assert_eq!(cam.level_limits().0, low, "the height decides, not the width");
-        assert!(cam.level() >= low);
-        cam.zoom_around([512.0, 50.0], -9.0);
-        assert_eq!(cam.level(), low);
-        // A taller panel raises the floor and set_size re-clamps the zoom to it.
-        cam.set_size([1024.0, 400.0]);
-        assert!(cam.level_limits().0 > low);
-        assert!(cam.level() >= cam.level_limits().0);
+    fn tilted_projection_matches_native_ground() {
+        let mut native = Native::new([151.21, -33.86], 15., 0, 15);
+        native.rotate(30., -110.);
+        let cam = Camera::Geo(native);
+        for p in [[0., 50.], [300., 400.], [740., 650.]] {
+            let world = lon_lat_to_world(native.at(p[0], p[1]));
+            let screen = cam.transform().apply(world);
+            assert!((screen[0] - p[0]).hypot(screen[1] - p[1]) < 1e-6);
+            assert!(cam.transform().world_rect(cam.size(), 0.).intersects(&BBox { min: world, max: world }));
+        }
     }
 
     #[test]
@@ -272,20 +306,20 @@ mod tests {
         let cam =
             Camera::fit_boxes(Mode::Geographic, [at(179.0), at(-179.0)].into_iter(), [900.0, 420.0], 40.0);
         let Camera::Geo(v) = cam else { panic!("geographic") };
-        assert!((v.center[0].abs() - 180.0).abs() < 1e-9, "{:?}", v.center);
+        assert!((v.center()[0].abs() - 180.0).abs() < 1e-9, "{:?}", v.center());
         let (a, b) = (cam.project([179.0, 11.0]), cam.project([-179.0, 11.0]));
         assert!(a[0] > 0.0 && b[0] < 900.0 && (b[0] - a[0] - 820.0).abs() < 1e-6, "{a:?} {b:?}");
         // The plain union would have been the whole world on the other side: shown whole, far
         // further out than the short-arc camera.
         let wide = Camera::fit(Mode::Geographic, Some(at(179.0).union(at(-179.0))), [900.0, 420.0]);
         assert!(wide.level() < cam.level() - 4.0, "{} vs {}", wide.level(), cam.level());
-        assert!(256.0 * wide.level().exp2() <= 900.0, "the whole world fits the width");
+        assert!(matches!(wide,Camera::Geo(v) if v.globe));
     }
 
     #[test]
     fn center_on_moves_target_to_middle() {
         for mut cam in [
-            Camera::Geo(MapView { center: [0.0, 0.0], zoom: 6.0, size: [800.0, 600.0] }),
+            Camera::geo([0.0, 0.0], 6.0, [800.0, 600.0]),
             Camera::Planar(PlanarView { center: [0.0, 0.0], units_per_px: 2.0, size: [800.0, 600.0] }),
         ] {
             let target = match cam {
@@ -309,7 +343,7 @@ mod tests {
 
     #[test]
     fn lod_level_is_floor_log2_scale() {
-        let cam = Camera::Geo(MapView { center: [0.0, 0.0], zoom: 3.7, size: [10.0, 10.0] });
-        assert_eq!(cam.transform().lod_level(), 8 + 3);
+        let cam = Camera::geo([0.0, 0.0], 3.7, [10.0, 10.0]);
+        assert_eq!(cam.transform().lod_level(), 9 + 3);
     }
 }

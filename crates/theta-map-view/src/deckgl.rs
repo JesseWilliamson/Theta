@@ -1,6 +1,6 @@
 //! "Open in deck.gl": a standalone HTML page with the visible layers' data and a mapping of
-//! Theta's layer model onto deck.gl layers, over a MapLibre raster basemap with the same
-//! tiles and attribution as the in-app map.
+//! Theta's layer model onto deck.gl. The export keeps the camera scale and theme while
+//! rendering query data without connecting to any tile service.
 //!
 //! Everything here is pure (no window, no I/O) so the mapping, the size estimate and the page
 //! can be tested. The page loads deck.gl and MapLibre from jsDelivr at exact versions with
@@ -8,7 +8,8 @@
 //! recomputing the hashes: `openssl dgst -sha384 -binary FILE | openssl base64 -A`.
 
 use crate::arc;
-use crate::basemap::{Basemap, attribution_text};
+use crate::basemap::Basemap;
+use crate::labels;
 use crate::layers::Legend;
 use crate::model::MapFeature;
 use crate::ramp::PaletteId;
@@ -88,10 +89,11 @@ pub struct DeckIn {
     pub legends: Vec<Legend>,
     /// The basemap in force.
     pub basemap: Basemap,
-    /// Initial view: longitude, latitude, zoom (256-px tile convention, as in the app).
+    /// Initial view: longitude, latitude, zoom (512-px tile convention, as in the app).
     pub view: [f64; 3],
-    /// Dark theme.
-    pub dark: bool,
+    /// Clockwise bearing from north and tilt from vertical in degrees.
+    pub bearing: f64,
+    pub pitch: f64,
     /// Page title.
     pub title: String,
 }
@@ -110,9 +112,9 @@ pub fn layer_class(kind: LayerKind, only_points: bool, features: usize) -> (&'st
     }
 }
 
-/// Metres per screen pixel at `zoom` (256-px tiles) and latitude `lat`.
+/// Metres per screen pixel at `zoom` (512-px tiles) and latitude `lat`.
 pub fn metres_per_pixel(zoom: f64, lat: f64) -> f64 {
-    156_543.033_928 * lat.to_radians().cos().abs().max(0.05) / zoom.exp2()
+    78_271.516_964 * lat.to_radians().cos().abs().max(0.05) / zoom.exp2()
 }
 
 fn aggregation(v: BinValue) -> &'static str {
@@ -132,8 +134,12 @@ fn ramp(p: PaletteId, n: usize, reversed: bool) -> Vec<Vec<u8>> {
 pub fn layer_props(style: &LayerStyle, view: [f64; 3]) -> Value {
     let mpp = metres_per_pixel(view[2], view[1]);
     match style.kind {
-        LayerKind::Auto => json!({ "opacity": style.opacity, "filled": style.fill, "fillAlpha": 0.35, "strokeOnly": false }),
-        LayerKind::Lines => json!({ "opacity": style.opacity, "filled": false, "fillAlpha": 0.0, "strokeOnly": true }),
+        LayerKind::Auto => {
+            json!({ "opacity": style.opacity, "filled": style.fill, "fillAlpha": 0.35, "strokeOnly": false })
+        }
+        LayerKind::Lines => {
+            json!({ "opacity": style.opacity, "filled": false, "fillAlpha": 0.0, "strokeOnly": true })
+        }
         LayerKind::Points => json!({ "opacity": style.opacity, "radius": style.points.radius_px }),
         LayerKind::Heatmap => json!({
             "opacity": style.opacity,
@@ -168,31 +174,14 @@ pub fn layer_props(style: &LayerStyle, view: [f64; 3]) -> Value {
     }
 }
 
-/// MapLibre style for a basemap: one raster source with the app's tiles, or a plain background.
-pub fn basemap_style(b: &Basemap, dark: bool) -> Value {
-    let shareable = b.shareable();
-    let b = &shareable;
-    let bg = if dark { "#14161a" } else { "#e9edf1" };
-    let mut layers = vec![json!({ "id": "background", "type": "background", "paint": { "background-color": bg } })];
-    let mut sources = serde_json::Map::new();
-    if let Some(t) = &b.template {
-        let urls: Vec<String> = if t.contains("{s}") {
-            ["a", "b", "c"].iter().map(|s| t.replace("{s}", s)).collect()
-        } else {
-            vec![t.clone()]
-        };
-        let urls: Vec<String> = urls.into_iter().map(|u| u.replace("{r}", "")).collect();
-        sources.insert(
-            "basemap".into(),
-            json!({ "type": "raster", "tiles": urls, "tileSize": 256, "maxzoom": b.max_zoom, "attribution": attribution_text(b) }),
-        );
-        let mut layer = json!({ "id": "basemap", "type": "raster", "source": "basemap" });
-        if b.monochrome() {
-            layer["paint"] = json!({ "raster-saturation": -1 });
-        }
-        layers.push(layer);
-    }
-    json!({ "version": 8, "sources": sources, "layers": layers })
+/// Native PMTiles rendering stays in Theta. Shared HTML only embeds the visible data layers.
+fn basemap_style(b: &Basemap) -> Value {
+    let bg = if b.dark { "#14161a" } else { "#e9edf1" };
+    json!({
+        "version": 8,
+        "sources": {},
+        "layers": [{"id": "background", "type": "background", "paint": {"background-color": bg}}]
+    })
 }
 
 // ---- number and geometry writers -------------------------------------------------------
@@ -440,7 +429,13 @@ fn cols_data(inp: &DeckIn, layer: &DeckLayerIn, li: usize) -> (String, usize, Ve
     } else {
         let set = crate::agg::point_set(&inp.prepared, li);
         let ll: Vec<[f64; 2]> = set.xy.iter().map(|w| world_to_lon_lat(*w)).collect();
-        (ll.iter().map(|c| c[0]).collect(), ll.iter().map(|c| c[1]).collect(), Vec::new(), Vec::new(), set.feat.iter().map(|f| *f as usize).collect())
+        (
+            ll.iter().map(|c| c[0]).collect(),
+            ll.iter().map(|c| c[1]).collect(),
+            Vec::new(),
+            Vec::new(),
+            set.feat.iter().map(|f| *f as usize).collect(),
+        )
     };
     let n = feat.len();
     let _ = write!(out, "{{\"n\":{n},\"lon\":");
@@ -499,10 +494,7 @@ fn cols_data(inp: &DeckIn, layer: &DeckLayerIn, li: usize) -> (String, usize, Ve
                     out.push(',');
                 }
                 let src = &inp.source[inp.prepared.features[f].src];
-                let t = match col {
-                    Some(c) => src.values.get(c).and_then(|v| v.text()),
-                    None => src.label.clone(),
-                };
+                let t = labels::text(src, col);
                 json_str(&mut out, &t.unwrap_or_default());
             }
             out.push(']');
@@ -516,6 +508,51 @@ fn cols_data(inp: &DeckIn, layer: &DeckLayerIn, li: usize) -> (String, usize, Ve
     (out, n, feat)
 }
 
+/// Keep the labels nested under the exported geometry so one toggle controls
+/// both. Emit compact rows instead of duplicating the feature properties.
+fn label_overlay(out: &mut String, inp: &DeckIn, layer: &DeckLayerIn, li: usize) {
+    let st = &layer.style;
+    let col = st.labels.column.as_ref().and_then(|c| layer.columns.iter().position(|n| n == c));
+    let _ =
+        write!(out, r#","labels":{{"minZoom":{},"size":{},"rows":["#, st.labels.min_zoom, st.labels.size_px);
+    let mut first = true;
+    let mut push = |id: usize, xy| {
+        let f = &inp.prepared.features[id];
+        let Some(text) = labels::text(&inp.source[f.src], col) else { return };
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let [lon, lat] = world_to_lon_lat(xy);
+        out.push('[');
+        num(out, lon);
+        out.push(',');
+        num(out, lat);
+        out.push(',');
+        json_str(out, &text);
+        // The exported point symbol is a circle even for a native pin.
+        if st.kind == LayerKind::Points || (st.kind == LayerKind::Auto && f.kinds.points) {
+            out.push(',');
+            num(out, f64::from(inp.radius_of.get(id).copied().unwrap_or(st.points.radius_px)));
+        }
+        out.push(']');
+    };
+    if st.kind == LayerKind::Arcs {
+        for a in arc::endpoints(&inp.prepared, li, layer.dest, true) {
+            let path = arc::world_path(true, a.o, a.d, Some(2));
+            push(a.id as usize, path[path.len() / 2]);
+        }
+    } else {
+        for id in ids_of(inp, li) {
+            let f = &inp.prepared.features[id];
+            if st.kind != LayerKind::Lines || f.kinds.lines {
+                push(id, f.bbox.center());
+            }
+        }
+    }
+    out.push_str("]}");
+}
+
 /// A rough size of the page in bytes, from the data alone (no JSON is built): good enough to
 /// warn or refuse before doing the work. See the test that compares it with real pages.
 pub fn estimate_bytes(inp: &DeckIn) -> usize {
@@ -525,6 +562,14 @@ pub fn estimate_bytes(inp: &DeckIn) -> usize {
             continue;
         }
         let ids = ids_of(inp, li);
+        if layer.style.has_labels() && layer.style.kind != LayerKind::Labels {
+            let col =
+                layer.style.labels.column.as_ref().and_then(|c| layer.columns.iter().position(|n| n == c));
+            for &id in &ids {
+                let src = &inp.source[inp.prepared.features[id].src];
+                total += labels::text(src, col).map_or(0, |t| t.len() + 34);
+            }
+        }
         let (_, form) = layer_class(layer.style.kind, layer.only_points, ids.len());
         match form {
             Form::Geo => {
@@ -532,7 +577,8 @@ pub fn estimate_bytes(inp: &DeckIn) -> usize {
                     let f = &inp.prepared.features[*id];
                     let src = &inp.source[f.src];
                     let props: usize =
-                        src.properties.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>() + src.label.as_ref().map_or(0, |l| l.len() + 12);
+                        src.properties.iter().map(|(k, v)| k.len() + v.len() + 6).sum::<usize>()
+                            + src.label.as_ref().map_or(0, |l| l.len() + 12);
                     total += 150 + f.vertices * 20 + props;
                 }
             }
@@ -545,7 +591,8 @@ pub fn estimate_bytes(inp: &DeckIn) -> usize {
                     for id in &ids {
                         let src = &inp.source[inp.prepared.features[*id].src];
                         total += 8 + src.label.as_ref().map_or(4, |l| l.len() + 3);
-                        total += src.values.iter().map(|v| v.text().map_or(5, |t| t.len() + 3)).sum::<usize>();
+                        total +=
+                            src.values.iter().map(|v| v.text().map_or(5, |t| t.len() + 3)).sum::<usize>();
                     }
                 }
                 if layer.style.kind == LayerKind::Labels {
@@ -562,7 +609,9 @@ pub fn file_url(path: &std::path::Path) -> String {
     let mut out = String::from("file://");
     for b in path.to_string_lossy().bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-' | b'~' => out.push(char::from(b)),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'_' | b'-' | b'~' => {
+                out.push(char::from(b))
+            }
             _ => {
                 let _ = write!(out, "%{b:02X}");
             }
@@ -577,7 +626,13 @@ const KEEP_PAGES: usize = 5;
 /// Write `html` to `<cache>/theta/deck/theta-map-<seconds>.html`, keeping only the newest few
 /// pages, and return the path.
 pub fn write_deck_page(html: &str) -> std::io::Result<std::path::PathBuf> {
-    let dir = crate::tiles::cache_root().parent().map_or_else(std::env::temp_dir, std::path::Path::to_path_buf).join("deck");
+    let dir = std::env::var_os("THETA_CACHE_DIR")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("theta")
+        .join("deck");
     std::fs::create_dir_all(&dir)?;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let path = dir.join(format!("theta-map-{secs}.html"));
@@ -585,7 +640,11 @@ pub fn write_deck_page(html: &str) -> std::io::Result<std::path::PathBuf> {
     let mut old: Vec<_> = std::fs::read_dir(&dir)?
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("theta-map-") && n.ends_with(".html")))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("theta-map-") && n.ends_with(".html"))
+        })
         .collect();
     old.sort();
     let drop = old.len().saturating_sub(KEEP_PAGES);
@@ -658,7 +717,11 @@ pub fn build(inp: &DeckIn) -> Result<String, String> {
             }
             Form::Cols => {
                 let (d, n, feat) = cols_data(inp, layer, li);
-                let tip = if layer.style.kind == LayerKind::Labels { None } else { tooltip_table(inp, layer, &feat) };
+                let tip = if layer.style.kind == LayerKind::Labels {
+                    None
+                } else {
+                    tooltip_table(inp, layer, &feat)
+                };
                 (d, n, tip)
             }
         };
@@ -686,6 +749,9 @@ pub fn build(inp: &DeckIn) -> Result<String, String> {
         layers.push_str(&meta);
         layers.push_str(",\"data\":");
         layers.push_str(&data);
+        if layer.style.has_labels() && layer.style.kind != LayerKind::Labels {
+            label_overlay(&mut layers, inp, layer, li);
+        }
         if let Some(t) = tip {
             layers.push_str(",\"tip\":");
             layers.push_str(&t);
@@ -708,10 +774,12 @@ pub fn build(inp: &DeckIn) -> Result<String, String> {
         })
         .collect();
     let head = json!({
-        "view": { "lon": inp.view[0], "lat": inp.view[1], "zoom": inp.view[2] },
-        "dark": inp.dark,
-        "style": basemap_style(&inp.basemap, inp.dark),
-        "attribution": attribution_text(&inp.basemap.shareable()),
+        "view": {
+            "lon": inp.view[0], "lat": inp.view[1], "zoom": inp.view[2],
+            "pitch": inp.pitch, "bearing": inp.bearing,
+        },
+        "dark": inp.basemap.dark,
+        "style": basemap_style(&inp.basemap),
         "legends": legends,
     });
     let mut spec = serde_json::to_string(&head).map_err(|e| e.to_string())?;
@@ -723,7 +791,7 @@ pub fn build(inp: &DeckIn) -> Result<String, String> {
     let spec = spec.replace('<', "\\u003c");
     let title = inp.title.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     Ok(TEMPLATE
-        .replace("%%THEME%%", if inp.dark { "dark" } else { "light" })
+        .replace("%%THEME%%", if inp.basemap.dark { "dark" } else { "light" })
         .replace("%%TITLE%%", &title)
         .replace("%%MAPLIBRE_VERSION%%", MAPLIBRE_VERSION)
         .replace("%%MAPLIBRE_CSS_SRI%%", MAPLIBRE_CSS_SRI)
@@ -775,9 +843,10 @@ mod tests {
                 dest: None,
             }],
             legends: vec![],
-            basemap: crate::basemap::builtins().remove(0),
+            basemap: crate::basemap::selected(&Default::default()),
             view: [4.0, 52.0, 8.0],
-            dark: false,
+            bearing: -15.0,
+            pitch: 38.0,
             title: "Result <map>".into(),
         }
     }
@@ -836,19 +905,21 @@ mod tests {
     }
 
     #[test]
-    fn basemap_style_uses_the_app_tiles_and_attribution() {
-        let osm = crate::basemap::builtins().remove(0);
-        let st = basemap_style(&osm, false);
-        assert_eq!(st["sources"]["basemap"]["tiles"][0], "https://tile.openstreetmap.org/{z}/{x}/{y}.png");
-        assert_eq!(st["sources"]["basemap"]["attribution"], "\u{a9} OpenStreetMap contributors");
-        let topo = crate::basemap::builtins().remove(1);
-        let st = basemap_style(&topo, true);
-        let tiles = st["sources"]["basemap"]["tiles"].as_array().unwrap();
-        assert_eq!(tiles.len(), 3, "{{s}} becomes a, b, c");
-        assert!(tiles[1].as_str().unwrap().starts_with("https://b.tile"));
-        assert_eq!(st["sources"]["basemap"]["maxzoom"], 17);
-        let none = crate::basemap::builtins().remove(2);
-        assert!(basemap_style(&none, false)["sources"].as_object().unwrap().is_empty());
+    fn shared_pages_preserve_meridian_zoom_and_colours_without_any_tile_requests() {
+        for b in crate::basemap::builtins() {
+            let mut inp = input(LayerKind::Points, 3);
+            inp.basemap = b;
+            let html = build(&inp).unwrap();
+            let spec = spec_of(&html);
+            let bg = if inp.basemap.dark { "#14161a" } else { "#e9edf1" };
+            assert_eq!(spec["style"]["sources"], json!({}));
+            assert_eq!(spec["style"]["layers"][0]["paint"]["background-color"], bg);
+            assert_eq!(spec["view"]["zoom"], inp.view[2]);
+            assert_eq!(spec["view"]["bearing"], inp.bearing);
+            assert_eq!(spec["view"]["pitch"], inp.pitch);
+            assert_eq!(spec["dark"], inp.basemap.dark);
+            assert!(!html.contains(".pmtiles"));
+        }
     }
 
     #[test]
@@ -863,7 +934,10 @@ mod tests {
         assert!(html.matches("crossorigin=\"anonymous\"").count() >= 3);
         assert!(!html.contains("%%"), "every placeholder is filled");
         for v in [DECK_VERSION, MAPLIBRE_VERSION] {
-            assert!(v.split('.').count() == 3 && v.chars().all(|c| c.is_ascii_digit() || c == '.'), "exact version: {v}");
+            assert!(
+                v.split('.').count() == 3 && v.chars().all(|c| c.is_ascii_digit() || c == '.'),
+                "exact version: {v}"
+            );
         }
     }
 
@@ -881,7 +955,7 @@ mod tests {
         assert_eq!(l["tip"]["rows"][2], json!(["2", "shop"]));
         assert_eq!(l["tip"]["labels"][3], "P3");
         assert_eq!(l["data"]["row"], json!([0, 1, 2, 3]));
-        assert_eq!(spec["style"]["sources"]["basemap"]["attribution"], "\u{a9} OpenStreetMap contributors");
+        assert_eq!(spec["style"]["sources"], json!({}));
     }
 
     #[test]
@@ -916,6 +990,28 @@ mod tests {
     }
 
     #[test]
+    fn attached_labels_leave_the_geometry_visible_below_the_text_threshold() {
+        for kind in
+            [LayerKind::Auto, LayerKind::Points, LayerKind::Heatmap, LayerKind::Hexagons, LayerKind::Clusters]
+        {
+            let mut inp = input(kind, 2);
+            let st = &mut inp.layers[0].style;
+            st.labels.column = Some("kind".into());
+            st.labels.min_zoom = 9.;
+            let spec = spec_of(&build(&inp).unwrap());
+            let layer = &spec["layers"][0];
+            assert_eq!(spec["layers"].as_array().unwrap().len(), 1);
+            assert!(layer["minZoom"].is_null());
+            assert_eq!(layer["labels"]["minZoom"], 9);
+            assert_eq!(layer["labels"]["rows"][0][2], "shop");
+        }
+        let mut inp = input(LayerKind::Points, 1);
+        inp.layers[0].style.labels.feature_name = true;
+        let spec = spec_of(&build(&inp).unwrap());
+        assert_eq!(spec["layers"][0]["labels"]["rows"][0], json!([4, 52, "P0", 5]));
+    }
+
+    #[test]
     fn arcs_between_two_layers_pair_the_points_of_the_same_row() {
         let mut feats = Vec::new();
         for i in 0..3 {
@@ -942,16 +1038,20 @@ mod tests {
             source: Arc::new(feats),
             layers: vec![mk("origin", Some(1)), DeckLayerIn { visible: false, ..mk("dest", None) }],
             legends: vec![],
-            basemap: crate::basemap::builtins().remove(2),
+            basemap: crate::basemap::selected(&Default::default()),
             view: [0.0, 0.0, 2.0],
-            dark: true,
+            bearing: 0.0,
+            pitch: 0.0,
             title: "t".into(),
         };
         let spec = spec_of(&build(&inp).unwrap());
         let d = &spec["layers"][0]["data"];
         assert_eq!(spec["layers"][0]["cls"], "ArcLayer");
         assert_eq!(d["n"], 3);
-        assert!((d["lon"][0].as_f64().unwrap() - 4.0).abs() < 1e-6 && (d["lon2"][0].as_f64().unwrap() - 139.0).abs() < 1e-6);
+        assert!(
+            (d["lon"][0].as_f64().unwrap() - 4.0).abs() < 1e-6
+                && (d["lon2"][0].as_f64().unwrap() - 139.0).abs() < 1e-6
+        );
         assert_eq!(spec["layers"].as_array().unwrap().len(), 1, "the hidden layer is not exported");
     }
 
@@ -994,12 +1094,16 @@ mod tests {
 
     #[test]
     fn file_urls_are_percent_encoded() {
-        assert_eq!(file_url(std::path::Path::new("/home/a b/c\u{e9}.html")), "file:///home/a%20b/c%C3%A9.html");
+        assert_eq!(
+            file_url(std::path::Path::new("/home/a b/c\u{e9}.html")),
+            "file:///home/a%20b/c%C3%A9.html"
+        );
         assert_eq!(file_url(std::path::Path::new("/tmp/theta-map-1.html")), "file:///tmp/theta-map-1.html");
     }
 
     #[test]
     fn metres_per_pixel_halves_each_zoom_and_shrinks_with_latitude() {
+        assert!((metres_per_pixel(0.0, 0.0) * 512.0 - 40_075_016.686).abs() < 0.001);
         let a = metres_per_pixel(5.0, 0.0);
         assert!((metres_per_pixel(6.0, 0.0) * 2.0 - a).abs() < 1e-6);
         assert!(metres_per_pixel(5.0, 60.0) < a * 0.51);
@@ -1011,8 +1115,14 @@ mod tests {
     fn write_sample_pages() {
         let Some(dir) = std::env::var_os("THETA_DECK_OUT") else { return };
         let cities = [
-            ("London", -0.12, 51.5), ("Paris", 2.35, 48.86), ("New York", -74.0, 40.7), ("Tokyo", 139.7, 35.7),
-            ("Sydney", 151.2, -33.9), ("Cairo", 31.2, 30.0), ("Mumbai", 72.8, 19.1), ("Los Angeles", -118.2, 34.05),
+            ("London", -0.12, 51.5),
+            ("Paris", 2.35, 48.86),
+            ("New York", -74.0, 40.7),
+            ("Tokyo", 139.7, 35.7),
+            ("Sydney", 151.2, -33.9),
+            ("Cairo", 31.2, 30.0),
+            ("Mumbai", 72.8, 19.1),
+            ("Los Angeles", -118.2, 34.05),
         ];
         let mut feats = Vec::new();
         for (i, (n, lon, lat)) in cities.iter().enumerate() {
@@ -1029,7 +1139,8 @@ mod tests {
         }
         // A few hundred scattered points for the aggregation layers.
         for i in 0..400 {
-            let (lon, lat) = (-10.0 + (i % 20) as f64 * 1.3 + (i / 20) as f64 * 0.1, 40.0 + (i / 20) as f64 * 1.1);
+            let (lon, lat) =
+                (-10.0 + (i % 20) as f64 * 1.3 + (i / 20) as f64 * 0.1, 40.0 + (i / 20) as f64 * 1.1);
             let mut scatter = point(i, 100 + i, 2, lon, lat, (i % 17) as f64);
             scatter.label = None;
             feats.push(scatter);
@@ -1040,7 +1151,15 @@ mod tests {
             style.kind = kind;
             style.labels.column = None;
             style.bins.cell_px = 30.0;
-            DeckLayerIn { name: name.into(), visible: true, style, columns: vec!["w".into(), "kind".into()], only_points, colors: vec![[78, 121, 167]], dest }
+            DeckLayerIn {
+                name: name.into(),
+                visible: true,
+                style,
+                columns: vec!["w".into(), "kind".into()],
+                only_points,
+                colors: vec![[78, 121, 167]],
+                dest,
+            }
         };
         let base = |layers: Vec<DeckLayerIn>, legends: Vec<Legend>, dark: bool| DeckIn {
             class_of: vec![0; prepared.features.len()],
@@ -1050,9 +1169,10 @@ mod tests {
             source: Arc::new(feats.clone()),
             layers,
             legends,
-            basemap: crate::basemap::builtins().remove(0),
+            basemap: crate::basemap::builtins().into_iter().find(|b| b.dark == dark).unwrap(),
             view: [20.0, 30.0, 2.0],
-            dark,
+            bearing: 0.0,
+            pitch: 0.0,
             title: "Theta map".into(),
         };
         let dir = std::path::PathBuf::from(dir);
@@ -1066,9 +1186,14 @@ mod tests {
             mk("arcs", LayerKind::Arcs, Some(3), true),
             hide("scatter"),
             hide("destinations"),
-            { let mut l = mk("names", LayerKind::Labels, None, true); l.style.labels.min_zoom = 2.0; l },
+            {
+                let mut l = mk("names", LayerKind::Labels, None, true);
+                l.style.labels.min_zoom = 2.0;
+                l
+            },
         ];
-        std::fs::write(dir.join("arcs_labels.html"), build(&base(all, vec![legend.clone()], false)).unwrap()).unwrap();
+        std::fs::write(dir.join("arcs_labels.html"), build(&base(all, vec![legend.clone()], false)).unwrap())
+            .unwrap();
         let mut hex = mk("scatter", LayerKind::Hexagons, None, true);
         hex.name = "hex".into();
         let heat = mk("heat", LayerKind::Heatmap, None, true);

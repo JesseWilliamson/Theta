@@ -5,15 +5,16 @@
 use crate::classify::Method;
 use crate::ramp::PaletteId;
 use crate::style::{
-    BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, RadiusBy, Simplify, TilingMode,
-    WidthBy,
+    BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, RadiusBy, Simplify, TilingMode, WidthBy,
 };
+use crate::style_picker::colour_spec;
 use std::rc::Rc;
 
 /// A group of rows under one heading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sect {
     Type,
+    Fields,
     Colour,
     Size,
     Aggregation,
@@ -26,11 +27,12 @@ pub(crate) enum Sect {
 impl Sect {
     pub(crate) fn title(self) -> &'static str {
         match self {
-            Sect::Type => "Type",
+            Sect::Type => "Show",
+            Sect::Fields => "Fields",
             Sect::Colour => "Colour",
             Sect::Size => "Size",
             Sect::Aggregation => "Aggregation",
-            Sect::Tiling => "Simplification and tiling",
+            Sect::Tiling => "Detail and tiling",
             Sect::Labels => "Labels",
             Sect::Footer => "",
         }
@@ -40,13 +42,34 @@ impl Sect {
 pub(crate) type Edit = Rc<dyn Fn(&mut LayerStyle)>;
 pub(crate) type EditAt = Rc<dyn Fn(&mut LayerStyle, usize)>;
 
+/// Mouse and keyboard input use the same choice indices.
+#[derive(Clone)]
+pub enum Layout {
+    Menu,
+    Segments,
+    Styles(Rc<[LayerKind]>),
+    Ramps { reversed: bool, palettes: Rc<[PaletteId]> },
+    Swatches,
+}
+
+pub const SWATCHES: [(&str, [u8; 3]); 8] = [
+    ("Blue", [39, 102, 239]),
+    ("Violet", [132, 78, 212]),
+    ("Pink", [211, 62, 137]),
+    ("Red", [228, 77, 61]),
+    ("Amber", [233, 157, 30]),
+    ("Green", [27, 156, 89]),
+    ("Teal", [0, 158, 170]),
+    ("Slate", [96, 118, 150]),
+];
+
 /// What a row's control does.
 #[derive(Clone)]
 pub(crate) enum Ctl {
     /// A value with minus and plus.
-    Step { text: String, dec: Edit, inc: Edit },
+    Step { text: String, adjust: Adjust },
     /// One of several values; `checked` is the current index.
-    Choice { value: String, items: Vec<String>, checked: Option<usize>, apply: EditAt },
+    Choice { layout: Layout, value: String, items: Vec<String>, checked: Option<usize>, apply: EditAt },
     /// On or off.
     Toggle { on: bool, flip: Edit },
     /// An explanation; not focusable.
@@ -63,6 +86,13 @@ pub(crate) struct Row {
 }
 
 impl Row {
+    fn layout(mut self, mode: Layout) -> Self {
+        if let Ctl::Choice { layout, .. } = &mut self.ctl {
+            *layout = mode;
+        }
+        self
+    }
+
     pub(crate) fn focusable(&self) -> bool {
         !matches!(self.ctl, Ctl::Note(_))
     }
@@ -75,16 +105,46 @@ pub(crate) struct PanelInfo {
     pub all_cols: Vec<String>,
     /// The numeric ones.
     pub numeric: Vec<String>,
+    /// A name-like field to prefer over a category when labelling.
+    pub label: Option<String>,
     /// Names of the other geometry layers (arc destinations).
     pub other_layers: Vec<String>,
-    /// The layer has only point geometry.
-    pub only_points: bool,
+    pub geometry: crate::world::Kinds,
+    pub has_names: bool,
     /// The layer is drawn from tiles now.
     pub tiled: bool,
 }
 
-fn step(sect: Sect, label: &str, text: String, dec: impl Fn(&mut LayerStyle) + 'static, inc: impl Fn(&mut LayerStyle) + 'static) -> Row {
-    Row { sect, label: label.into(), ctl: Ctl::Step { text, dec: Rc::new(dec), inc: Rc::new(inc) } }
+/// Buttons, arrow keys and typed numbers share the same limits and unit conversions.
+#[derive(Clone, Copy)]
+pub(crate) enum Change {
+    Step(i32),
+    Set(f32),
+}
+
+impl Change {
+    fn value(self, current: f32, step: f32, low: f32, high: f32) -> f32 {
+        let next = match self {
+            Self::Step(direction) => current + direction as f32 * step,
+            Self::Set(value) => value,
+        };
+        (next.clamp(low, high) * 100.).round() / 100.
+    }
+
+    fn budget(self, current: usize) -> usize {
+        let next = match self {
+            Self::Step(direction) if direction < 0 => current / 2,
+            Self::Step(_) => current.saturating_mul(2),
+            Self::Set(value) => value.round() as usize,
+        };
+        next.clamp(500, 500_000)
+    }
+}
+
+pub(crate) type Adjust = Rc<dyn Fn(&mut LayerStyle, Change)>;
+
+fn step(sect: Sect, label: &str, text: String, adjust: impl Fn(&mut LayerStyle, Change) + 'static) -> Row {
+    Row { sect, label: label.into(), ctl: Ctl::Step { text, adjust: Rc::new(adjust) } }
 }
 
 fn choice(
@@ -95,7 +155,24 @@ fn choice(
     checked: Option<usize>,
     apply: impl Fn(&mut LayerStyle, usize) + 'static,
 ) -> Row {
-    Row { sect, label: label.into(), ctl: Ctl::Choice { value, items, checked, apply: Rc::new(apply) } }
+    Row {
+        sect,
+        label: label.into(),
+        ctl: Ctl::Choice { layout: Layout::Menu, value, items, checked, apply: Rc::new(apply) },
+    }
+}
+
+fn shape_choice(label: &str, names: [&str; 2], second: bool, set: fn(&mut LayerStyle, bool)) -> Row {
+    let selected = usize::from(second);
+    choice(
+        Sect::Type,
+        label,
+        names[selected].into(),
+        names.map(str::to_owned).into(),
+        Some(selected),
+        move |s, i| set(s, i == 1),
+    )
+    .layout(Layout::Segments)
 }
 
 fn toggle(sect: Sect, label: &str, on: bool, flip: impl Fn(&mut LayerStyle) + 'static) -> Row {
@@ -108,14 +185,10 @@ fn note(sect: Sect, text: impl Into<String>) -> Row {
 
 /// A "None" entry followed by `cols`; the index of `current` in it.
 fn optional(none: &str, cols: &[String], current: Option<&String>) -> (Vec<String>, Option<usize>) {
+    let checked = Some(current.and_then(|c| cols.iter().position(|i| i == c)).map_or(0, |i| i + 1));
     let mut items = vec![none.to_string()];
     items.extend(cols.iter().cloned());
-    let checked = current.and_then(|c| items.iter().position(|i| i == c)).or(Some(0));
     (items, checked)
-}
-
-fn palette_items() -> Vec<String> {
-    PaletteId::ALL.iter().map(|p| p.label().to_string()).collect()
 }
 
 fn method_items() -> Vec<String> {
@@ -129,7 +202,23 @@ fn by_column(s: &mut LayerStyle) -> Option<&mut ColorBy> {
     }
 }
 
-fn colour_by_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
+fn swatches(style: &LayerStyle) -> Row {
+    let mut items = vec!["Auto".to_owned()];
+    items.extend(SWATCHES.iter().map(|(name, _)| name.to_string()));
+    let checked = match style.color {
+        ColorSpec::Single(Some(c)) => SWATCHES.iter().position(|(_, rgb)| c == *rgb).map(|i| i + 1),
+        _ => Some(0),
+    };
+    choice(Sect::Colour, "Colour", String::new(), items, checked, |s, i| {
+        s.color = ColorSpec::Single(i.checked_sub(1).map(|n| SWATCHES[n].1));
+    })
+    .layout(Layout::Swatches)
+}
+
+fn colour_field(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
+    if info.all_cols.is_empty() {
+        return;
+    }
     let cur = match &style.color {
         ColorSpec::ByColumn(c) => Some(&c.column),
         ColorSpec::Single(_) => None,
@@ -137,7 +226,7 @@ fn colour_by_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
     let (items, checked) = optional("Single colour", &info.all_cols, cur);
     let (names, numeric) = (info.all_cols.clone(), info.numeric.clone());
     out.push(choice(
-        Sect::Colour,
+        Sect::Fields,
         "Colour by",
         cur.cloned().unwrap_or_else(|| "Single colour".into()),
         items,
@@ -148,19 +237,23 @@ fn colour_by_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
                 return;
             }
             let column = names[i - 1].clone();
-            s.color = ColorSpec::ByColumn(if numeric.contains(&column) {
-                ColorBy {
-                    column,
-                    scheme: ColorScheme::Numeric { method: Method::Quantile, classes: 7 },
-                    palette: PaletteId::Viridis,
-                    reversed: false,
-                }
+            let numeric = numeric.contains(&column);
+            if let Some(by) = by_column(s)
+                && matches!(by.scheme, ColorScheme::Numeric { .. }) == numeric
+            {
+                by.column = column;
             } else {
-                ColorBy { column, scheme: ColorScheme::Categorical { top_n: 8 }, palette: PaletteId::Tableau10, reversed: false }
-            });
+                s.color = colour_spec(&column, numeric);
+            }
         },
     ));
-    let ColorSpec::ByColumn(by) = &style.color else { return };
+}
+
+fn colour_rows(out: &mut Vec<Row>, style: &LayerStyle) {
+    let ColorSpec::ByColumn(by) = &style.color else {
+        out.push(swatches(style));
+        return;
+    };
     match by.scheme {
         ColorScheme::Numeric { method, classes } => {
             let mi = Method::ALL.iter().position(|m| *m == method);
@@ -171,34 +264,27 @@ fn colour_by_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
                     *method = Method::ALL[i];
                 }
             }));
-            let bump = |d: i32| {
-                move |s: &mut LayerStyle| {
-                    if let Some(c) = by_column(s)
-                        && let ColorScheme::Numeric { classes, .. } = &mut c.scheme
-                    {
-                        *classes = (*classes as i32 + d).clamp(5, 9) as usize;
-                    }
+            out.push(step(Sect::Colour, "Class count", classes.to_string(), |s, change| {
+                if let Some(c) = by_column(s)
+                    && let ColorScheme::Numeric { classes, .. } = &mut c.scheme
+                {
+                    *classes = change.value(*classes as f32, 1., 5., 9.).round() as usize;
                 }
-            };
-            out.push(step(Sect::Colour, "Class count", classes.to_string(), bump(-1), bump(1)));
+            }));
         }
         ColorScheme::Categorical { top_n } => {
-            let bump = |d: i32| {
-                move |s: &mut LayerStyle| {
-                    if let Some(c) = by_column(s)
-                        && let ColorScheme::Categorical { top_n } = &mut c.scheme
-                    {
-                        *top_n = (*top_n as i32 + d).clamp(2, 10) as usize;
-                    }
+            out.push(step(Sect::Colour, "Top values", top_n.to_string(), |s, change| {
+                if let Some(c) = by_column(s)
+                    && let ColorScheme::Categorical { top_n, .. } = &mut c.scheme
+                {
+                    *top_n = change.value(*top_n as f32, 1., 2., 10.).round() as usize;
                 }
-            };
-            out.push(step(Sect::Colour, "Top values", top_n.to_string(), bump(-1), bump(1)));
+            }));
         }
     }
-    let pi = PaletteId::ALL.iter().position(|p| *p == by.palette);
-    out.push(choice(Sect::Colour, "Palette", by.palette.label().into(), palette_items(), pi, |s, i| {
+    out.push(palette_choice(Sect::Colour, by.palette, by.reversed, false, |s, p| {
         if let Some(c) = by_column(s) {
-            c.palette = PaletteId::ALL[i];
+            c.palette = p;
         }
     }));
     out.push(toggle(Sect::Colour, "Reverse palette", by.reversed, |s| {
@@ -209,34 +295,106 @@ fn colour_by_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
 }
 
 fn opacity_row(out: &mut Vec<Row>, style: &LayerStyle, sect: Sect) {
-    let pct = |s: &mut LayerStyle, d: f32| s.opacity = ((s.opacity * 100.0 + d).round() / 100.0).clamp(0.1, 1.0);
-    out.push(step(sect, "Opacity", format!("{:.0}%", style.opacity * 100.0), move |s| pct(s, -10.0), move |s| pct(s, 10.0)));
+    out.push(step(sect, "Opacity", format!("{:.0}%", style.opacity * 100.0), |s, change| {
+        s.opacity = change.value(s.opacity * 100., 10., 10., 100.).round() / 100.;
+    }));
 }
 
-fn width_by_rows(out: &mut Vec<Row>, current: Option<&WidthBy>, numeric: &[String], arcs: bool) {
-    let (items, checked) = optional("None", numeric, current.map(|w| &w.column));
+fn range_rows(out: &mut Vec<Row>, min: f32, max: f32) {
+    for (name, value, lower) in [("Minimum", min, true), ("Maximum", max, false)] {
+        out.push(step(Sect::Size, name, format!("{value} px"), move |s, change| {
+            let adjust = |lo: &mut f32, hi: &mut f32, min_cap: f32, max_cap: f32| {
+                if lower {
+                    *lo = change.value(*lo, 0.5, 0.5, hi.min(min_cap));
+                } else {
+                    *hi = change.value(*hi, 0.5, *lo, max_cap);
+                }
+            };
+            match s.kind {
+                LayerKind::Arcs | LayerKind::Lines => {
+                    let by =
+                        if s.kind == LayerKind::Arcs { &mut s.arcs.width_by } else { &mut s.lines.width_by };
+                    if let Some(r) = by {
+                        adjust(&mut r.min_px, &mut r.max_px, 20., 40.);
+                    }
+                }
+                _ => {
+                    if let Some(r) = &mut s.points.radius_by {
+                        adjust(&mut r.min_px, &mut r.max_px, 40., 60.);
+                    }
+                }
+            }
+        }));
+    }
+}
+
+fn width_field(out: &mut Vec<Row>, style: &LayerStyle, numeric: &[String]) {
+    if numeric.is_empty() {
+        return;
+    }
+    let arcs = style.kind == LayerKind::Arcs;
+    let current = if arcs { style.arcs.width_by.as_ref() } else { style.lines.width_by.as_ref() };
+    let (items, checked) = optional("Fixed", numeric, current.map(|w| &w.column));
     let names = numeric.to_vec();
     out.push(choice(
-        Sect::Size,
+        Sect::Fields,
         "Width by",
-        current.map_or_else(|| "None".into(), |w| w.column.clone()),
+        current.map_or_else(|| "Fixed".into(), |w| w.column.clone()),
         items,
         checked,
         move |s, i| {
-            let by = (i > 0).then(|| WidthBy { column: names[i - 1].clone(), min_px: 1.0, max_px: 8.0 });
-            if arcs {
-                s.arcs.width_by = by;
+            let by = if arcs {
+                &mut s.arcs.width_by
             } else {
-                s.lines.width_by = by;
+                s.kind = LayerKind::Lines;
+                &mut s.lines.width_by
+            };
+            if i == 0 {
+                *by = None;
+            } else if let Some(binding) = by {
+                binding.column = names[i - 1].clone();
+            } else {
+                *by = Some(WidthBy { column: names[i - 1].clone(), min_px: 1., max_px: 8. });
             }
         },
     ));
 }
 
+fn width_rows(out: &mut Vec<Row>, style: &LayerStyle) {
+    let current = if style.kind == LayerKind::Arcs {
+        style.arcs.width_by.as_ref()
+    } else {
+        style.lines.width_by.as_ref()
+    };
+    if let Some(by) = current {
+        range_rows(out, by.min_px, by.max_px);
+    } else {
+        out.push(step(Sect::Size, "Width", format!("{} px", style.stroke_width + 0.5), |s, change| {
+            s.stroke_width = change.value(s.stroke_width + 0.5, 0.5, 0.5, 8.5) - 0.5
+        }));
+    }
+}
+
+fn palette_choice(
+    sect: Sect,
+    palette: PaletteId,
+    reversed: bool,
+    heat: bool,
+    apply: impl Fn(&mut LayerStyle, PaletteId) + 'static,
+) -> Row {
+    let palettes: Rc<[_]> = PaletteId::ALL
+        .into_iter()
+        .filter(|p| if heat { !p.is_categorical() } else { *p != PaletteId::Thermal || *p == palette })
+        .collect();
+    let index = palettes.iter().position(|p| *p == palette);
+    let items = palettes.iter().map(|p| p.label().to_owned()).collect();
+    let choices = palettes.clone();
+    choice(sect, "Palette", palette.label().into(), items, index, move |s, i| apply(s, choices[i]))
+        .layout(Layout::Ramps { reversed, palettes })
+}
+
 fn palette_rows(out: &mut Vec<Row>, sect: Sect, palette: PaletteId, reversed: bool, heat: bool) {
-    let pi = PaletteId::ALL.iter().position(|p| *p == palette);
-    out.push(choice(sect, "Palette", palette.label().into(), palette_items(), pi, move |s, i| {
-        let p = PaletteId::ALL[i];
+    out.push(palette_choice(sect, palette, reversed, heat, move |s, p| {
         if heat {
             s.heatmap.palette = p;
         } else {
@@ -262,19 +420,15 @@ fn tiling_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
         out.push(note(
             s,
             if n == usize::MAX {
-                format!("Every {what} in view is drawn.")
+                format!("No limit on visible {what}.")
             } else {
-                format!("At most {} {what} are drawn at once; more are thinned evenly.", thousands(n))
+                format!("Up to {} {what} per view.", thousands(n))
             },
         ));
         if !tl.keep_every_feature {
-            out.push(step(
-                s,
-                "Point budget",
-                tl.point_budget.to_string(),
-                |s| s.tiling.point_budget = (s.tiling.point_budget / 2).max(500),
-                |s| s.tiling.point_budget = (s.tiling.point_budget * 2).min(500_000),
-            ));
+            out.push(step(s, "Point budget", tl.point_budget.to_string(), |s, change| {
+                s.tiling.point_budget = change.budget(s.tiling.point_budget)
+            }));
         }
         out.push(toggle(s, "Keep every feature", tl.keep_every_feature, |s| {
             s.tiling.keep_every_feature = !s.tiling.keep_every_feature
@@ -292,197 +446,249 @@ fn tiling_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
         s.tiling.mode = [TilingMode::Auto, TilingMode::On, TilingMode::Off][i]
     }));
     if !info.tiled {
-        out.push(note(s, "Drawn from the full data; tiles start above 20,000 features."));
+        out.push(note(s, "Using the full data at every zoom."));
         return;
     }
-    out.push(step(
-        s,
-        "Detail",
-        format!("{:.1} px", tl.detail_px),
-        |s| s.tiling.detail_px = (s.tiling.detail_px - 0.2).max(0.0),
-        |s| s.tiling.detail_px = (s.tiling.detail_px + 0.2).min(8.0),
-    ));
+    out.push(step(s, "Detail", format!("{} px", tl.detail_px), |s, change| {
+        s.tiling.detail_px = change.value(s.tiling.detail_px, 0.2, 0.0, 8.0)
+    }));
     let algos: Vec<String> = Simplify::ALL.iter().map(|a| a.label().to_string()).collect();
     let ai = Simplify::ALL.iter().position(|a| *a == tl.simplify);
-    out.push(choice(s, "Simplify", tl.simplify.label().into(), algos, ai, |s, i| s.tiling.simplify = Simplify::ALL[i]));
-    if info.only_points {
-        out.push(step(
-            s,
-            "Point budget",
-            tl.point_budget.to_string(),
-            |s| s.tiling.point_budget = (s.tiling.point_budget / 2).max(500),
-            |s| s.tiling.point_budget = (s.tiling.point_budget * 2).min(500_000),
-        ));
+    out.push(choice(s, "Simplify", tl.simplify.label().into(), algos, ai, |s, i| {
+        s.tiling.simplify = Simplify::ALL[i]
+    }));
+    if info.only_points() {
+        out.push(step(s, "Point budget", tl.point_budget.to_string(), |s, change| {
+            s.tiling.point_budget = change.budget(s.tiling.point_budget)
+        }));
     }
-    out.push(toggle(s, "Drop tiny polygons", tl.drop_tiny_polygons, |s| s.tiling.drop_tiny_polygons = !s.tiling.drop_tiny_polygons));
-    out.push(toggle(s, "Keep every feature", tl.keep_every_feature, |s| s.tiling.keep_every_feature = !s.tiling.keep_every_feature));
-    out.push(toggle(s, "Show tile boundaries", tl.show_boundaries, |s| s.tiling.show_boundaries = !s.tiling.show_boundaries));
+    out.push(toggle(s, "Drop tiny polygons", tl.drop_tiny_polygons, |s| {
+        s.tiling.drop_tiny_polygons = !s.tiling.drop_tiny_polygons
+    }));
+    out.push(toggle(s, "Keep every feature", tl.keep_every_feature, |s| {
+        s.tiling.keep_every_feature = !s.tiling.keep_every_feature
+    }));
+    out.push(toggle(s, "Show tile boundaries", tl.show_boundaries, |s| {
+        s.tiling.show_boundaries = !s.tiling.show_boundaries
+    }));
+}
+
+fn label_size(out: &mut Vec<Row>, style: &LayerStyle) {
+    out.push(step(Sect::Labels, "Minimum zoom", style.labels.min_zoom.to_string(), |s, change| {
+        s.labels.min_zoom = change.value(s.labels.min_zoom, 1., 0., 20.)
+    }));
+    out.push(step(Sect::Labels, "Text size", format!("{} px", style.labels.size_px), |s, change| {
+        s.labels.size_px = change.value(s.labels.size_px, 1., 8., 24.)
+    }));
+}
+
+fn size_field(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
+    if info.numeric.is_empty() {
+        return;
+    }
+    let cur = style.points.radius_by.as_ref().map(|r| &r.column);
+    let (items, checked) = optional("Fixed", &info.numeric, cur);
+    let names = info.numeric.clone();
+    out.push(choice(
+        Sect::Fields,
+        "Size by",
+        cur.cloned().unwrap_or_else(|| "Fixed".into()),
+        items,
+        checked,
+        move |s, i| {
+            if i == 0 {
+                s.points.radius_by = None;
+            } else if let Some(by) = &mut s.points.radius_by {
+                by.column = names[i - 1].clone();
+            } else {
+                s.points.radius_by = Some(RadiusBy { column: names[i - 1].clone(), min_px: 2., max_px: 16. });
+            }
+        },
+    ));
+}
+
+fn label_field(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
+    if info.all_cols.is_empty() && !info.has_names && !style.has_labels() {
+        return;
+    }
+    let mut cols = info.all_cols.clone();
+    if let Some(label) = &info.label {
+        cols.sort_by_key(|c| c != label);
+    }
+    let named = info.has_names || (style.has_labels() && style.labels.column.is_none());
+    let mut items = vec!["Off".to_owned()];
+    if named {
+        items.push("Feature name".into());
+    }
+    let offset = items.len();
+    let index = if let Some(col) = &style.labels.column {
+        cols.iter().position(|c| c == col).map_or(0, |i| i + offset)
+    } else {
+        usize::from(style.has_labels())
+    };
+    items.extend(cols.iter().cloned());
+    out.push(choice(Sect::Fields, "Label by", items[index].clone(), items, Some(index), move |s, i| {
+        if s.kind == LayerKind::Labels {
+            s.kind = LayerKind::Auto;
+        }
+        s.labels.feature_name = named && i == 1;
+        s.labels.column = i.checked_sub(offset).map(|n| cols[n].clone());
+    }));
+}
+
+fn set_pins(s: &mut LayerStyle, pins: bool) {
+    if s.points.pins != pins {
+        let (from, to) = if pins { (5., 9.) } else { (9., 5.) };
+        if s.points.radius_px == from {
+            s.points.radius_px = to;
+        }
+        s.points.pins = pins;
+    }
 }
 
 /// The rows for a layer with `style`, in display order. The last row is always Reset.
 pub(crate) fn style_rows(style: &LayerStyle, info: &PanelInfo) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
-    let kinds: Vec<String> = LayerKind::ALL.iter().map(|k| k.label().to_string()).collect();
-    let ki = LayerKind::ALL.iter().position(|k| *k == style.kind);
-    let (only_points, others) = (info.only_points, info.other_layers.clone());
-    let first_text = info.all_cols.iter().find(|c| !info.numeric.contains(c)).cloned();
-    out.push(choice(Sect::Type, "Type", style.kind.label().into(), kinds, ki, move |s, i| {
-        let k = LayerKind::ALL[i];
-        s.kind = k;
-        // Choosing Arcs for points needs a second layer for the other end; pick the first one.
-        if k == LayerKind::Arcs && only_points && s.arcs.dest.is_none() {
-            s.arcs.dest = others.first().cloned();
-        }
-        if k == LayerKind::Labels && s.labels.column.is_none() {
-            s.labels.column = first_text.clone();
-        }
-    }));
-    out.push(note(Sect::Type, style.kind.hint()));
-
-    match style.kind {
-        LayerKind::Auto | LayerKind::Points => {
-            colour_by_rows(&mut out, style, info);
-            opacity_row(&mut out, style, Sect::Colour);
-            if style.kind == LayerKind::Points || !info.only_points {
+    let drawing = info.drawing(style.kind);
+    let choices: Rc<[_]> = info.drawings(style.kind).into();
+    let menu = choices.clone();
+    let data = info.clone();
+    out.push(
+        choice(
+            Sect::Type,
+            "Show",
+            info.drawing_name(drawing).into(),
+            choices.iter().map(|&k| info.drawing_name(k).to_owned()).collect(),
+            choices.iter().position(|k| *k == drawing),
+            move |s, i| data.draw_as(s, menu[i]),
+        )
+        .layout(Layout::Styles(choices)),
+    );
+    match drawing {
+        LayerKind::Points => {
+            out.push(shape_choice("Marker", ["Circles", "Pins"], style.points.pins, set_pins));
+            let clustered = style.kind == LayerKind::Clusters;
+            out.push(toggle(Sect::Type, "Cluster nearby markers", clustered, |s| {
+                s.kind = if s.kind == LayerKind::Clusters { LayerKind::Points } else { LayerKind::Clusters };
+            }));
+            if clustered {
                 out.push(step(
-                    Sect::Size,
-                    "Outline",
-                    format!("{:.1} px", style.stroke_width),
-                    |s| s.stroke_width = (s.stroke_width - 0.5).max(0.0),
-                    |s| s.stroke_width = (s.stroke_width + 0.5).min(8.0),
-                ));
-            }
-            if info.only_points || style.kind == LayerKind::Points {
-                out.push(step(
-                    Sect::Size,
-                    "Radius",
-                    format!("{:.1} px", style.points.radius_px),
-                    |s| s.points.radius_px = (s.points.radius_px - 0.5).max(0.5),
-                    |s| s.points.radius_px = (s.points.radius_px + 0.5).min(40.0),
-                ));
-                let cur = style.points.radius_by.as_ref().map(|r| &r.column);
-                let (items, checked) = optional("None", &info.numeric, cur);
-                let names = info.numeric.clone();
-                out.push(choice(
-                    Sect::Size,
-                    "Size by",
-                    cur.cloned().unwrap_or_else(|| "None".into()),
-                    items,
-                    checked,
-                    move |s, i| {
-                        s.points.radius_by =
-                            (i > 0).then(|| RadiusBy { column: names[i - 1].clone(), min_px: 2.0, max_px: 16.0 })
-                    },
+                    Sect::Type,
+                    "Cluster radius",
+                    format!("{} px", style.clusters.radius_px),
+                    |s, change| s.clusters.radius_px = change.value(s.clusters.radius_px, 8.0, 16.0, 160.0),
                 ));
             }
         }
-        LayerKind::Lines => {
-            colour_by_rows(&mut out, style, info);
-            opacity_row(&mut out, style, Sect::Colour);
-            out.push(step(
-                Sect::Size,
-                "Width",
-                format!("{:.1} px", style.stroke_width + 0.5),
-                |s| s.stroke_width = (s.stroke_width - 0.5).max(0.0),
-                |s| s.stroke_width = (s.stroke_width + 0.5).min(8.0),
+        LayerKind::Hexagons | LayerKind::Grid => {
+            out.push(shape_choice(
+                "Cell shape",
+                ["Hexagons", "Squares"],
+                style.kind == LayerKind::Grid,
+                |s, squares| s.kind = if squares { LayerKind::Grid } else { LayerKind::Hexagons },
             ));
-            width_by_rows(&mut out, style.lines.width_by.as_ref(), &info.numeric, false);
         }
         LayerKind::Arcs => {
-            let (items, checked) = optional("Line's last vertex", &info.other_layers, style.arcs.dest.as_ref());
+            let (items, checked) = if info.geometry.lines {
+                optional("Line's last vertex", &info.other_layers, style.arcs.dest.as_ref())
+            } else {
+                (
+                    info.other_layers.clone(),
+                    info.other_layers.iter().position(|name| Some(name) == style.arcs.dest.as_ref()),
+                )
+            };
+            let lines = info.geometry.lines;
             let names = info.other_layers.clone();
             out.push(choice(
                 Sect::Type,
                 "Destination",
-                style.arcs.dest.clone().unwrap_or_else(|| "Line's last vertex".into()),
+                style.arcs.dest.clone().unwrap_or_else(|| {
+                    if lines { "Line's last vertex".into() } else { "Choose a layer".into() }
+                }),
                 items,
                 checked,
-                move |s, i| s.arcs.dest = (i > 0).then(|| names[i - 1].clone()),
+                move |s, i| s.arcs.dest = i.checked_sub(usize::from(lines)).map(|idx| names[idx].clone()),
             ));
-            if style.arcs.dest.is_none() && info.only_points {
-                out.push(note(
-                    Sect::Type,
-                    "These are points: choose the layer that holds the destination points, or use a line column.",
-                ));
+            if style.arcs.dest.is_none() && !info.geometry.lines {
+                out.push(note(Sect::Type, "Add a destination point layer or choose a line column."));
             }
-            colour_by_rows(&mut out, style, info);
-            opacity_row(&mut out, style, Sect::Colour);
-            out.push(step(
-                Sect::Size,
-                "Width",
-                format!("{:.1} px", style.stroke_width + 0.5),
-                |s| s.stroke_width = (s.stroke_width - 0.5).max(0.0),
-                |s| s.stroke_width = (s.stroke_width + 0.5).min(8.0),
-            ));
-            width_by_rows(&mut out, style.arcs.width_by.as_ref(), &info.numeric, true);
         }
-        LayerKind::Labels => {
-            let (items, checked) = optional("Feature name", &info.all_cols, style.labels.column.as_ref());
-            let names = info.all_cols.clone();
-            out.push(choice(
-                Sect::Labels,
-                "Label column",
-                style.labels.column.clone().unwrap_or_else(|| "Feature name".into()),
-                items,
-                checked,
-                move |s, i| s.labels.column = (i > 0).then(|| names[i - 1].clone()),
-            ));
-            let zoom = |d: f32| {
-                move |s: &mut LayerStyle| s.labels.min_zoom = (s.labels.min_zoom + d).clamp(0.0, 20.0)
-            };
-            out.push(step(Sect::Labels, "Minimum zoom", format!("{:.0}", style.labels.min_zoom), zoom(-1.0), zoom(1.0)));
-            let size = |d: f32| move |s: &mut LayerStyle| s.labels.size_px = (s.labels.size_px + d).clamp(8.0, 24.0);
-            out.push(step(Sect::Labels, "Text size", format!("{:.0} px", style.labels.size_px), size(-1.0), size(1.0)));
-            opacity_row(&mut out, style, Sect::Labels);
+        _ => {}
+    }
+
+    if drawing.can_tile() || drawing == LayerKind::Arcs {
+        colour_field(&mut out, style, info);
+        match drawing {
+            LayerKind::Points => size_field(&mut out, style, info),
+            LayerKind::Lines | LayerKind::Arcs => width_field(&mut out, style, &info.numeric),
+            _ => {}
+        }
+    }
+    label_field(&mut out, style, info);
+
+    match drawing {
+        LayerKind::Auto | LayerKind::Points | LayerKind::Lines | LayerKind::Arcs => {
+            colour_rows(&mut out, style);
+            opacity_row(&mut out, style, Sect::Colour);
+            if drawing == LayerKind::Auto && info.geometry.polygons {
+                out.push(toggle(Sect::Colour, "Fill polygons", style.fill, |s| s.fill = !s.fill));
+                out.push(step(Sect::Size, "Outline", format!("{} px", style.stroke_width), |s, change| {
+                    s.stroke_width = change.value(s.stroke_width, 0.5, 0.0, 8.0)
+                }));
+            }
+            if matches!(drawing, LayerKind::Lines | LayerKind::Arcs) {
+                width_rows(&mut out, style);
+            } else if drawing == LayerKind::Points {
+                if let Some(by) = &style.points.radius_by {
+                    range_rows(&mut out, by.min_px, by.max_px);
+                } else {
+                    out.push(step(
+                        Sect::Size,
+                        "Radius",
+                        format!("{} px", style.points.radius_px),
+                        |s, change| s.points.radius_px = change.value(s.points.radius_px, 0.5, 0.5, 40.0),
+                    ));
+                }
+            }
         }
         LayerKind::Heatmap => {
             let h = &style.heatmap;
             palette_rows(&mut out, Sect::Colour, h.palette, h.reversed, true);
             opacity_row(&mut out, style, Sect::Colour);
-            out.push(step(
-                Sect::Size,
-                "Radius",
-                format!("{:.0} px", h.radius_px),
-                |s| s.heatmap.radius_px = (s.heatmap.radius_px - 4.0).max(2.0),
-                |s| s.heatmap.radius_px = (s.heatmap.radius_px + 4.0).min(120.0),
-            ));
-            let (items, checked) = optional("None (count)", &info.numeric, h.weight.as_ref());
-            let names = info.numeric.clone();
-            out.push(choice(
-                Sect::Aggregation,
-                "Weight",
-                h.weight.clone().unwrap_or_else(|| "None (count)".into()),
-                items,
-                checked,
-                move |s, i| s.heatmap.weight = (i > 0).then(|| names[i - 1].clone()),
-            ));
-            out.push(step(
-                Sect::Aggregation,
-                "Intensity",
-                format!("{:.1}", h.intensity),
-                |s| s.heatmap.intensity = (s.heatmap.intensity - 0.2).max(0.1),
-                |s| s.heatmap.intensity = (s.heatmap.intensity + 0.2).min(10.0),
-            ));
-            out.push(step(
-                Sect::Aggregation,
-                "Threshold",
-                format!("{:.2}", h.threshold),
-                |s| s.heatmap.threshold = (s.heatmap.threshold - 0.02).max(0.0),
-                |s| s.heatmap.threshold = (s.heatmap.threshold + 0.02).min(0.9),
-            ));
+            out.push(step(Sect::Size, "Radius", format!("{} px", h.radius_px), |s, change| {
+                s.heatmap.radius_px = change.value(s.heatmap.radius_px, 4.0, 2.0, 120.0)
+            }));
+            if !info.numeric.is_empty() {
+                let (items, checked) = optional("None (count)", &info.numeric, h.weight.as_ref());
+                let names = info.numeric.clone();
+                out.push(choice(
+                    Sect::Aggregation,
+                    "Weight",
+                    h.weight.clone().unwrap_or_else(|| "None (count)".into()),
+                    items,
+                    checked,
+                    move |s, i| s.heatmap.weight = (i > 0).then(|| names[i - 1].clone()),
+                ));
+            }
+            out.push(step(Sect::Aggregation, "Intensity", h.intensity.to_string(), |s, change| {
+                s.heatmap.intensity = change.value(s.heatmap.intensity, 0.2, 0.1, 10.0)
+            }));
+            out.push(step(Sect::Aggregation, "Threshold", format!("{:.2}", h.threshold), |s, change| {
+                s.heatmap.threshold = change.value(s.heatmap.threshold, 0.02, 0.0, 0.9)
+            }));
         }
         LayerKind::Hexagons | LayerKind::Grid => {
             let b = &style.bins;
             palette_rows(&mut out, Sect::Colour, b.palette, b.reversed, false);
             opacity_row(&mut out, style, Sect::Colour);
-            out.push(step(
-                Sect::Size,
-                "Cell size",
-                format!("{:.0} px", b.cell_px),
-                |s| s.bins.cell_px = (s.bins.cell_px - 4.0).max(8.0),
-                |s| s.bins.cell_px = (s.bins.cell_px + 4.0).min(200.0),
-            ));
-            let vals: Vec<String> = BinValue::ALL.iter().map(|v| v.label().to_string()).collect();
+            out.push(step(Sect::Size, "Cell size", format!("{} px", b.cell_px), |s, change| {
+                s.bins.cell_px = change.value(s.bins.cell_px, 4.0, 8.0, 200.0)
+            }));
+            let vals: Vec<String> = BinValue::ALL
+                .iter()
+                .filter(|v| !info.numeric.is_empty() || **v == BinValue::Count)
+                .map(|v| v.label().to_string())
+                .collect();
             let vi = BinValue::ALL.iter().position(|v| *v == b.value);
             let first = info.numeric.first().cloned();
             out.push(choice(Sect::Aggregation, "Value", b.value.label().into(), vals, vi, move |s, i| {
@@ -508,30 +714,27 @@ pub(crate) fn style_rows(style: &LayerStyle, info: &PanelInfo) -> Vec<Row> {
                 ));
             }
             let mi = Method::ALL.iter().position(|m| *m == b.method);
-            out.push(choice(Sect::Aggregation, "Classes", b.method.label().into(), method_items(), mi, |s, i| {
-                s.bins.method = Method::ALL[i]
+            out.push(choice(
+                Sect::Aggregation,
+                "Classes",
+                b.method.label().into(),
+                method_items(),
+                mi,
+                |s, i| s.bins.method = Method::ALL[i],
+            ));
+            out.push(step(Sect::Aggregation, "Class count", b.classes.to_string(), |s, change| {
+                s.bins.classes = change.value(s.bins.classes as f32, 1., 5., 9.).round() as usize
             }));
-            out.push(step(
-                Sect::Aggregation,
-                "Class count",
-                b.classes.to_string(),
-                |s| s.bins.classes = s.bins.classes.saturating_sub(1).max(5),
-                |s| s.bins.classes = (s.bins.classes + 1).min(9),
-            ));
         }
-        LayerKind::Clusters => {
-            opacity_row(&mut out, style, Sect::Colour);
-            out.push(step(
-                Sect::Aggregation,
-                "Radius",
-                format!("{:.0} px", style.clusters.radius_px),
-                |s| s.clusters.radius_px = (s.clusters.radius_px - 8.0).max(16.0),
-                |s| s.clusters.radius_px = (s.clusters.radius_px + 8.0).min(160.0),
-            ));
-            out.push(note(Sect::Aggregation, "Click a cluster to zoom in."));
-        }
+        LayerKind::Clusters | LayerKind::Labels => unreachable!("mapped to an underlying drawing"),
     }
-    if matches!(style.kind, LayerKind::Auto | LayerKind::Points | LayerKind::Lines | LayerKind::Arcs | LayerKind::Labels) {
+    if style.has_labels() {
+        label_size(&mut out, style);
+    }
+    if matches!(
+        style.kind,
+        LayerKind::Auto | LayerKind::Points | LayerKind::Lines | LayerKind::Arcs | LayerKind::Labels
+    ) {
         tiling_rows(&mut out, style, info);
     }
     out.push(Row { sect: Sect::Footer, label: "Reset to defaults".into(), ctl: Ctl::Reset });
@@ -573,8 +776,10 @@ mod tests {
         PanelInfo {
             all_cols: vec!["name".into(), "pop".into()],
             numeric: vec!["pop".into()],
+            label: Some("name".into()),
             other_layers: vec!["dest".into()],
-            only_points: true,
+            geometry: crate::world::Kinds { points: true, ..Default::default() },
+            has_names: false,
             tiled: true,
         }
     }
@@ -605,7 +810,16 @@ mod tests {
 
     #[test]
     fn sections_are_grouped_in_order_without_repeats() {
-        let order = [Sect::Type, Sect::Colour, Sect::Size, Sect::Aggregation, Sect::Labels, Sect::Tiling, Sect::Footer];
+        let order = [
+            Sect::Type,
+            Sect::Fields,
+            Sect::Colour,
+            Sect::Size,
+            Sect::Aggregation,
+            Sect::Labels,
+            Sect::Tiling,
+            Sect::Footer,
+        ];
         for k in LayerKind::ALL {
             let secs = sections(&style_rows(&style(k), &info()));
             let mut sorted = secs.clone();
@@ -626,7 +840,7 @@ mod tests {
         assert!(has(LayerKind::Hexagons, Sect::Aggregation));
         assert!(has(LayerKind::Heatmap, Sect::Aggregation));
         assert!(has(LayerKind::Labels, Sect::Labels));
-        assert!(!has(LayerKind::Auto, Sect::Labels));
+        assert!(has(LayerKind::Auto, Sect::Fields));
         assert!(has(LayerKind::Points, Sect::Tiling));
         assert!(!has(LayerKind::Heatmap, Sect::Tiling));
         assert!(has(LayerKind::Arcs, Sect::Tiling), "arcs share the budget controls");
@@ -635,28 +849,184 @@ mod tests {
     #[test]
     fn choosing_arcs_for_points_picks_a_destination_layer() {
         let rows = style_rows(&style(LayerKind::Auto), &info());
-        let Ctl::Choice { apply, .. } = &rows[0].ctl else { panic!("first row is the type") };
+        let Ctl::Choice { items, apply, .. } = &rows[0].ctl else { panic!("first row is the type") };
         let mut s = LayerStyle::default();
-        apply(&mut s, LayerKind::ALL.iter().position(|k| *k == LayerKind::Arcs).unwrap());
+        apply(&mut s, items.iter().position(|k| k == "Arcs").unwrap());
         assert_eq!(s.kind, LayerKind::Arcs);
         assert_eq!(s.arcs.dest.as_deref(), Some("dest"));
-        apply(&mut s, LayerKind::ALL.iter().position(|k| *k == LayerKind::Labels).unwrap());
-        assert_eq!(s.labels.column.as_deref(), Some("name"), "first text column");
+        assert!(!items.iter().any(|k| k == "Labels"));
+    }
+
+    #[test]
+    fn marker_and_bin_shape_switches_keep_bindings_and_highlight_one_gallery_item() {
+        let info = info();
+        let mut s = LayerStyle { color: colour_spec("pop", true), ..Default::default() };
+        s.points.radius_by = Some(RadiusBy { column: "pop".into(), min_px: 2., max_px: 10. });
+        let mut expected = s.clone();
+        expected.points.pins = true;
+        expected.points.radius_px = 9.;
+        let rows = style_rows(&s, &info);
+        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Marker").unwrap().ctl else {
+            panic!()
+        };
+        apply(&mut s, 1);
+        assert_eq!(s, expected);
+        assert_eq!(info.drawing(s.kind), LayerKind::Points);
+
+        s.kind = LayerKind::Hexagons;
+        s.bins.cell_px = 52.;
+        let rows = style_rows(&s, &info);
+        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Cell shape").unwrap().ctl else {
+            panic!()
+        };
+        apply(&mut s, 1);
+        assert_eq!(s.kind, LayerKind::Grid);
+        assert_eq!(s.bins.cell_px, 52.);
+        let rows = style_rows(&s, &info);
+        let Ctl::Choice { items, checked: Some(idx), .. } = &rows[0].ctl else { panic!() };
+        assert_eq!(items[*idx], "Bins");
+        assert!(!items.iter().any(|i| matches!(i.as_str(), "Grid" | "Hexagons" | "Pins")));
+    }
+
+    #[test]
+    fn marker_switch_adapts_defaults_and_keeps_manual_radii() {
+        let mut s = LayerStyle::default();
+        set_pins(&mut s, true);
+        assert_eq!(s.points.radius_px, 9.);
+        set_pins(&mut s, false);
+        assert_eq!(s.points.radius_px, 5.);
+        s.points.radius_px = 12.;
+        set_pins(&mut s, true);
+        assert_eq!(s.points.radius_px, 12.);
+        set_pins(&mut s, false);
+        assert_eq!(s.points.radius_px, 12.);
+    }
+
+    #[test]
+    fn labels_attach_to_every_drawing_and_can_use_feature_names() {
+        let data = PanelInfo { has_names: true, ..info() };
+        for kind in LayerKind::ALL {
+            let mut s = style(kind);
+            let rows = style_rows(&s, &data);
+            let Ctl::Choice { items, apply, .. } = &rows.iter().find(|r| r.label == "Label by").unwrap().ctl
+            else {
+                panic!()
+            };
+            assert_eq!(items, &["Off", "Feature name", "name", "pop"]);
+            apply(&mut s, 1);
+            assert!(s.has_labels() && s.labels.feature_name && s.labels.column.is_none());
+            assert_eq!(s.kind, if kind == LayerKind::Labels { LayerKind::Auto } else { kind });
+            assert!(style_rows(&s, &data).iter().any(|r| r.label == "Text size"));
+            apply(&mut s, 2);
+            assert_eq!(s.labels.column.as_deref(), Some("name"));
+            assert!(!s.labels.feature_name);
+            apply(&mut s, 0);
+            assert!(!s.has_labels());
+            assert!(!style_rows(&s, &data).iter().any(|r| r.label == "Text size"));
+        }
+    }
+
+    #[test]
+    fn clustering_keeps_marker_shape_and_all_field_controls() {
+        let mut s = style(LayerKind::Points);
+        let data = info();
+        let rows = style_rows(&s, &data);
+        for (label, index) in [("Marker", 1), ("Colour by", 2), ("Size by", 1), ("Label by", 1)] {
+            let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == label).unwrap().ctl else {
+                panic!()
+            };
+            apply(&mut s, index);
+        }
+        let original = s.clone();
+        let Ctl::Toggle { flip, .. } =
+            &rows.iter().find(|r| r.label == "Cluster nearby markers").unwrap().ctl
+        else {
+            panic!()
+        };
+        flip(&mut s);
+        assert_eq!(s.kind, LayerKind::Clusters);
+        let clustered = style_rows(&s, &data);
+        for label in ["Marker", "Colour by", "Size by", "Label by", "Cluster radius"] {
+            assert!(clustered.iter().any(|r| r.label == label));
+        }
+        flip(&mut s);
+        assert_eq!(s, original);
+    }
+
+    #[test]
+    fn auto_line_layer_switches_to_variable_width_without_changing_colour() {
+        let data =
+            PanelInfo { geometry: crate::world::Kinds { lines: true, ..Default::default() }, ..info() };
+        let mut s = LayerStyle { color: colour_spec("name", false), ..Default::default() };
+        let rows = style_rows(&s, &data);
+        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Width by").unwrap().ctl else {
+            panic!()
+        };
+        apply(&mut s, 1);
+        assert_eq!(s.kind, LayerKind::Lines);
+        assert_eq!(s.lines.width_by.unwrap().column, "pop");
+        assert_eq!(s.color, colour_spec("name", false));
+    }
+
+    fn set_number(s: &mut LayerStyle, name: &str, number: f32) {
+        let rows = style_rows(s, &info());
+        let Ctl::Step { adjust, .. } = &rows.iter().find(|r| r.label == name).unwrap().ctl else {
+            panic!("missing numeric control {name}")
+        };
+        adjust(s, Change::Set(number));
+    }
+
+    #[test]
+    fn manual_values_use_the_display_units_and_preserve_decimals() {
+        let mut s = style(LayerKind::Lines);
+        set_number(&mut s, "Width", 3.25);
+        assert_eq!(s.stroke_width, 2.75);
+        set_number(&mut s, "Opacity", 82.);
+        assert_eq!(s.opacity, 0.82);
+        set_number(&mut s, "Opacity", 1000.);
+        assert_eq!(s.opacity, 1.);
+        s.kind = LayerKind::Heatmap;
+        set_number(&mut s, "Radius", 35.75);
+        let rows = style_rows(&s, &info());
+        assert!(rows.iter().any(|r| matches!(&r.ctl, Ctl::Step { text, .. } if text == "35.75 px")));
+        set_number(&mut s, "Threshold", -12.);
+        assert_eq!(s.heatmap.threshold, 0.);
+        set_number(&mut s, "Intensity", 1.25);
+        assert_eq!(s.heatmap.intensity, 1.25);
+    }
+
+    #[test]
+    fn manual_values_respect_budget_integer_and_range_limits() {
+        let mut s = style(LayerKind::Points);
+        set_number(&mut s, "Point budget", 34567.);
+        assert_eq!(s.tiling.point_budget, 34567);
+        set_number(&mut s, "Point budget", f32::MAX);
+        assert_eq!(s.tiling.point_budget, 500000);
+        s.points.radius_by = Some(RadiusBy { column: "pop".into(), min_px: 2., max_px: 11. });
+        set_number(&mut s, "Minimum", 19.);
+        set_number(&mut s, "Maximum", 1.);
+        let range = s.points.radius_by.as_ref().unwrap();
+        assert_eq!((range.min_px, range.max_px), (11., 11.));
+        s.kind = LayerKind::Hexagons;
+        set_number(&mut s, "Class count", 7.7);
+        assert_eq!(s.bins.classes, 8);
+        set_number(&mut s, "Class count", 77.);
+        assert_eq!(s.bins.classes, 9);
     }
 
     #[test]
     fn steppers_clamp_and_edit_the_style() {
         let rows = style_rows(&style(LayerKind::Heatmap), &info());
         let radius = rows.iter().find(|r| r.label == "Radius").unwrap();
-        let Ctl::Step { dec, inc, text } = &radius.ctl else { panic!() };
-        assert_eq!(text, "20 px");
+        let Ctl::Step { adjust, text } = &radius.ctl else { panic!() };
+        assert_eq!(text, "36 px");
         let mut s = style(LayerKind::Heatmap);
         for _ in 0..100 {
-            inc(&mut s);
+            adjust(&mut s, Change::Step(1));
         }
         assert_eq!(s.heatmap.radius_px, 120.0);
         for _ in 0..100 {
-            dec(&mut s);
+            adjust(&mut s, Change::Step(-1));
         }
         assert_eq!(s.heatmap.radius_px, 2.0);
     }
@@ -665,14 +1035,20 @@ mod tests {
     fn colour_by_a_numeric_column_offers_classes_a_categorical_one_top_values() {
         let mut s = style(LayerKind::Points);
         let rows = style_rows(&s, &info());
-        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Colour by").unwrap().ctl else { panic!() };
+        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Colour by").unwrap().ctl else {
+            panic!()
+        };
         apply(&mut s, 2); // "pop"
         let rows = style_rows(&s, &info());
         assert!(rows.iter().any(|r| r.label == "Class count"));
-        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Colour by").unwrap().ctl else { panic!() };
+        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Colour by").unwrap().ctl else {
+            panic!()
+        };
         apply(&mut s, 1); // "name"
         let rows = style_rows(&s, &info());
-        assert!(rows.iter().any(|r| r.label == "Top values") && !rows.iter().any(|r| r.label == "Class count"));
+        assert!(
+            rows.iter().any(|r| r.label == "Top values") && !rows.iter().any(|r| r.label == "Class count")
+        );
     }
 
     #[test]
@@ -687,8 +1063,58 @@ mod tests {
         let mut s = style(LayerKind::Arcs);
         s.tiling.point_budget = 20_000;
         let rows = style_rows(&s, &info());
-        assert!(rows.iter().any(|r| matches!(&r.ctl, Ctl::Note(t) if t.contains("2,500"))), "{:?}",
-            rows.iter().filter_map(|r| if let Ctl::Note(t) = &r.ctl { Some(t.clone()) } else { None }).collect::<Vec<_>>());
+        assert!(
+            rows.iter().any(|r| matches!(&r.ctl, Ctl::Note(t) if t.contains("2,500"))),
+            "{:?}",
+            rows.iter()
+                .filter_map(|r| if let Ctl::Note(t) = &r.ctl { Some(t.clone()) } else { None })
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn size_by_controls_replace_fixed_radius_and_respect_limits() {
+        let mut s = style(LayerKind::Points);
+        let rows = style_rows(&s, &info());
+        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Size by").unwrap().ctl else {
+            panic!()
+        };
+        apply(&mut s, 1);
+        let rows = style_rows(&s, &info());
+        assert!(!rows.iter().any(|r| r.label == "Radius"));
+        let Ctl::Step { adjust, .. } = &rows.iter().find(|r| r.label == "Maximum").unwrap().ctl else {
+            panic!()
+        };
+        for _ in 0..40 {
+            adjust(&mut s, Change::Step(-1));
+        }
+        let by = s.points.radius_by.as_ref().unwrap();
+        assert_eq!(by.min_px, by.max_px);
+    }
+
+    #[test]
+    fn point_colour_and_label_are_independent() {
+        let mut s = style(LayerKind::Points);
+        let rows = style_rows(&s, &info());
+        let Ctl::Choice { apply: choose, .. } = &rows.iter().find(|r| r.label == "Colour").unwrap().ctl
+        else {
+            panic!()
+        };
+        let Ctl::Choice { apply: label, .. } = &rows.iter().find(|r| r.label == "Label by").unwrap().ctl
+        else {
+            panic!()
+        };
+        choose(&mut s, 2);
+        label(&mut s, 1);
+        assert_eq!(s.color, ColorSpec::Single(Some(SWATCHES[1].1)));
+        assert_eq!(s.labels.column.as_deref(), Some("name"));
+        assert_eq!(s.kind, LayerKind::Points);
+        let rows = style_rows(&s, &info());
+        assert!(rows.iter().any(|r| r.label == "Text size"));
+        choose(&mut s, 0);
+        label(&mut s, 0);
+        assert_eq!(s.color, ColorSpec::Single(None));
+        assert_eq!(s.labels.column, None);
     }
 
     #[test]

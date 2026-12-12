@@ -68,12 +68,6 @@ pub struct SettingsView {
     ui_font: Entity<SelectState<SearchableVec<&'static str>>>,
     buf_font: Entity<SelectState<SearchableVec<&'static str>>>,
     basemap: Entity<SelectState<Vec<String>>>,
-    bm_name: Entity<InputState>,
-    bm_url: Entity<InputState>,
-    bm_attr: Entity<InputState>,
-    bm_zoom: Entity<InputState>,
-    bm_dark: bool,
-    bm_error: Option<String>,
     filter: Entity<InputState>,
     /// (section, label, keys) rows of the application's actions.
     rows: Vec<(String, String, String)>,
@@ -144,12 +138,6 @@ impl SettingsView {
         let ui_font = font_select(&s.ui_font_family, window, cx);
         let buf_font = font_select(&s.buffer_font_family, window, cx);
         let basemap = basemap_select(&s, window, cx);
-        let bm_name = cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. My tiles"));
-        let bm_url =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://{s}.example.com/{z}/{x}/{y}.png"));
-        let bm_attr =
-            cx.new(|cx| InputState::new(window, cx).placeholder("\u{a9} the provider and OpenStreetMap"));
-        let bm_zoom = cx.new(|cx| InputState::new(window, cx).default_value("19"));
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search actions and keys"));
         let rows: Vec<(String, String, String)> = crate::palette::command_list(window);
         let editor_rows = (s.keymap, editor_reference(s.keymap));
@@ -199,12 +187,6 @@ impl SettingsView {
             ui_font,
             buf_font,
             basemap,
-            bm_name,
-            bm_url,
-            bm_attr,
-            bm_zoom,
-            bm_dark: false,
-            bm_error: None,
             filter,
             rows,
             editor_rows,
@@ -399,52 +381,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn add_basemap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = |e: &Entity<InputState>, cx: &App| e.read(cx).value().trim().to_string();
-        let (name, url, attribution) =
-            (value(&self.bm_name, cx), value(&self.bm_url, cx), value(&self.bm_attr, cx));
-        let max_zoom = value(&self.bm_zoom, cx).parse::<u8>().ok().filter(|z| (1..=22).contains(z));
-        self.bm_error = if name.is_empty() {
-            Some("Give the basemap a name.".into())
-        } else if !theta_ui::settings::CustomBasemap::url_is_valid(&url) {
-            Some("The URL must start with http(s):// and contain {z}, {x} and {y}.".into())
-        } else if max_zoom.is_none() {
-            Some("Max zoom is a number from 1 to 22.".into())
-        } else {
-            None
-        };
-        if self.bm_error.is_none() {
-            let dark = self.bm_dark;
-            Settings::update(cx, |s| {
-                let mut id = format!("custom-{}", name.to_lowercase().replace(' ', "-"));
-                while s.map_custom_basemaps.iter().any(|b| b.id == id) {
-                    id.push('x');
-                }
-                s.map_basemap = id.clone();
-                s.map_custom_basemaps.push(theta_ui::settings::CustomBasemap {
-                    id,
-                    name,
-                    url,
-                    attribution,
-                    max_zoom: max_zoom.unwrap_or(19),
-                    dark,
-                });
-            });
-            for e in [&self.bm_name, &self.bm_url, &self.bm_attr] {
-                e.update(cx, |i, cx| i.set_value("", window, cx));
-            }
-            self.refresh_basemaps(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// Rebuild the dropdown after the list of basemaps changed.
-    fn refresh_basemaps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let s = Settings::get(cx).clone();
-        self.basemap = basemap_select(&s, window, cx);
-        cx.notify();
-    }
-
     fn map(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let s = Settings::get(cx).clone();
@@ -453,19 +389,12 @@ impl SettingsView {
         v_flex()
             .gap_2()
             .child(self.row(
-                "Basemap",
-                Some("Shown under geographic results; the attribution stays on the map"),
+                "Map theme",
+                Some("Applies to the map and globe, including views without query results"),
                 div().w(px(250.)).child(Select::new(&self.basemap)),
                 cx,
             ))
-            .child(note(format!(
-                "Attribution: {}",
-                match theta_map_view::basemap::attribution_text(&current) {
-                    t if t.is_empty() => "none (no basemap)".to_string(),
-                    t => t,
-                }
-            )))
-            .children(current.configuration_hint().map(note))
+            .child(note(theta_map_view::basemap::attribution_text(&current)))
             .child(div().pt_3().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Layer defaults"))
             .child(note("What new layers start with. Layers you have restyled keep their style.".to_string()))
             .child(self.row(
@@ -481,7 +410,7 @@ impl SettingsView {
             ))
             .child(self.row(
                 "Palette",
-                Some("For colour by column, heatmaps and hexagons; Auto keeps each kind's own"),
+                Some("Auto uses the layer’s default colours for classifications, heatmaps and hexagons"),
                 self.stepper(
                     "map-palette",
                     PALETTES.iter().find(|p| p.0 == s.map_palette).map_or("Auto", |p| p.1).to_string(),
@@ -492,7 +421,7 @@ impl SettingsView {
             ))
             .child(self.row(
                 "Tile detail",
-                Some("How closely tiled lines and polygons follow the data; lower is finer"),
+                Some("Lower values preserve more detail in tiled lines and polygons"),
                 self.stepper(
                     "map-detail",
                     format!("{:.1} px", s.map_tile_detail),
@@ -503,7 +432,7 @@ impl SettingsView {
             ))
             .child(self.row(
                 "Point budget",
-                Some("Most points kept in one tile; arcs and labels draw an eighth of it"),
+                Some("Maximum points per tile. Arcs and labels use an eighth of this budget"),
                 self.stepper(
                     "map-budget",
                     s.map_point_budget.to_string(),
@@ -512,64 +441,6 @@ impl SettingsView {
                 ),
                 cx,
             ))
-            .child(div().pt_3().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child("Custom basemaps"))
-            .child(note(
-                "XYZ templates with {z}, {x}, {y}, and optionally {s} (a/b/c) and {r}. Respect the provider's \
-                 usage policy; providers that need an API key take it in the URL."
-                    .to_string(),
-            ))
-            .children(s.map_custom_basemaps.iter().map(|b| {
-                let id = b.id.clone();
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        v_flex().flex_1().min_w_0().child(div().text_size(px(13.)).child(b.name.clone())).child(
-                            div()
-                                .text_size(CHROME_TEXT_SIZE)
-                                .text_color(theme.muted_foreground)
-                                .overflow_hidden()
-                                .child(format!("{} \u{b7} max zoom {}{}", b.url, b.max_zoom, if b.dark { " \u{b7} dark" } else { "" })),
-                        ),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("bm-del-{id}"))).label("Remove").on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                let id = id.clone();
-                                Settings::update(cx, move |s| {
-                                    s.map_custom_basemaps.retain(|b| b.id != id);
-                                    if s.map_basemap == id {
-                                        s.map_basemap = theta_map_view::basemap::DEFAULT_ID.into();
-                                    }
-                                });
-                                this.refresh_basemaps(window, cx);
-                            }),
-                        ),
-                    )
-            }))
-            .child(Input::new(&self.bm_name))
-            .child(Input::new(&self.bm_url))
-            .child(Input::new(&self.bm_attr))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(div().w(px(90.)).child(Input::new(&self.bm_zoom)))
-                    .child(note("max zoom".into()))
-                    .child(
-                        Switch::new("bm-dark").label("Dark basemap").checked(self.bm_dark).on_change(
-                            cx.listener(|this, v, _, cx| {
-                                this.bm_dark = *v;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(Button::new("bm-add").label("Add basemap").on_click(cx.listener(
-                        |this, _, window, cx| this.add_basemap(window, cx),
-                    ))),
-            )
-            .children(self.bm_error.clone().map(|e| div().text_size(CHROME_TEXT_SIZE).text_color(theme.danger).child(e)))
             .into_any_element()
     }
 
@@ -756,7 +627,7 @@ impl SettingsView {
                     .into(),
             ))
             .child(line(
-                "Map tiles: attribution is shown on the map for the selected basemap (OpenStreetMap by default).".into(),
+                "Meridian uses Protomaps data from © OpenStreetMap contributors and Natural Earth.".into(),
             ))
             .child(
                 h_flex().pt_1().child(link(
