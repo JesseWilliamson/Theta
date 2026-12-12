@@ -20,7 +20,13 @@ impl Linear {
         if self.d1 == self.d0 {
             return (self.r0 + self.r1) / 2.0;
         }
-        self.r0 + (v - self.d0) / (self.d1 - self.d0) * (self.r1 - self.r0)
+        let span = self.d1 - self.d0;
+        let t = if span.is_finite() {
+            (v - self.d0) / span
+        } else {
+            (v * 0.5 - self.d0 * 0.5) / (self.d1 * 0.5 - self.d0 * 0.5)
+        };
+        self.r0 + t * (self.r1 - self.r0)
     }
 
     pub fn invert(&self, px: f64) -> f64 {

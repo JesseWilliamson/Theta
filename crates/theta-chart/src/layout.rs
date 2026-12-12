@@ -2,7 +2,8 @@
 //! the pointer, and what the readout says. Everything the painter needs, computed without a window, so each
 //! rule (margins, scales, bar widths, slice angles, hit testing) is tested here.
 
-use crate::hit::{nearest_x, nearest_xy};
+use crate::distribution::{Distribution, lerp};
+use crate::hit::nearest_x;
 use crate::scale::{Band, Linear};
 use crate::shape::{ChartData, Point, XKind};
 use crate::spec::ChartKind;
@@ -91,14 +92,26 @@ impl Layout {
             w: (width - MARGIN_LEFT - MARGIN_RIGHT).max(1.0),
             h: (height - MARGIN_TOP - MARGIN_BOTTOM).max(1.0),
         };
-        let y_axis = ticks::linear(data.y_range.0, data.y_range.1, ((plot.h / 42.0) as usize).clamp(2, 10));
+        let target_y = ((plot.h / 42.0) as usize).clamp(2, 10);
+        // Histogram heights count observations; fractional row ticks are not meaningful.
+        let target_y = if data.kind == ChartKind::Histogram {
+            target_y.min((data.y_range.1 as usize + 1).max(2))
+        } else {
+            target_y
+        };
+        let y_axis = if matches!(data.distribution, Some(Distribution::Boxes(_))) {
+            distribution_axis(data.y_range, target_y)
+        } else {
+            ticks::linear(data.y_range.0, data.y_range.1, target_y)
+        };
         let y = Linear::new(y_axis.min, y_axis.max, plot.y + plot.h, plot.y);
-        let y_ticks = y_axis
-            .ticks
-            .iter()
-            .map(|&v| Tick { at: y.map(v), label: format_number(v, y_axis.step) })
-            .collect();
-        let baseline = y.map(0.0).clamp(plot.y, plot.y + plot.h);
+        let y_ticks =
+            y_axis.ticks.iter().map(|&v| Tick { at: y.map(v), label: axis_number(v, y_axis.step) }).collect();
+        let baseline = if matches!(data.distribution, Some(Distribution::Boxes(_))) {
+            plot.y + plot.h
+        } else {
+            y.map(0.0).clamp(plot.y, plot.y + plot.h)
+        };
 
         let target_x = ((plot.w / 90.0) as usize).clamp(2, 12);
         let (x, x_ticks) = match data.x_kind {
@@ -117,13 +130,14 @@ impl Layout {
                 (XScale::Band(band), t)
             }
             XKind::Number => {
-                let ax = ticks::linear(data.x_range.0, data.x_range.1, target_x);
+                let ax = if data.kind == ChartKind::Histogram {
+                    distribution_axis(data.x_range, target_x)
+                } else {
+                    ticks::linear(data.x_range.0, data.x_range.1, target_x)
+                };
                 let s = Linear::new(ax.min, ax.max, plot.x, plot.x + plot.w);
-                let t = ax
-                    .ticks
-                    .iter()
-                    .map(|&v| Tick { at: s.map(v), label: format_number(v, ax.step) })
-                    .collect();
+                let t =
+                    ax.ticks.iter().map(|&v| Tick { at: s.map(v), label: axis_number(v, ax.step) }).collect();
                 (XScale::Linear(s), t)
             }
             XKind::Time => {
@@ -175,6 +189,18 @@ impl Layout {
         Rect { x: x + 0.5, y: y0, w: (each - 1.0).max(1.0), h: (y1 - y0).max(1.0) }
     }
 
+    pub fn histogram_rect(&self, edges: &[f64], index: usize, p: &Point) -> Option<Rect> {
+        let XScale::Linear(x) = &self.x else { return None };
+        let (lo, hi) = (*edges.get(index)?, *edges.get(index + 1)?);
+        let (left, right) = if lo == hi {
+            (self.plot.x + self.plot.w * 0.2, self.plot.x + self.plot.w * 0.8)
+        } else {
+            (x.map(lo), x.map(hi))
+        };
+        let y = self.y.map(p.y);
+        Some(Rect { x: left, y, w: (right - left).max(0.0), h: (self.baseline - y).max(0.0) })
+    }
+
     /// What is under the pointer at `(px, py)`.
     pub fn hit(&self, data: &ChartData, px: f64, py: f64) -> Option<Target> {
         if let Some((cx, cy, r)) = self.pie {
@@ -195,16 +221,30 @@ impl Layout {
             return None;
         }
         match (data.kind, &self.x) {
+            (ChartKind::Histogram, XScale::Linear(_)) => {
+                let Distribution::Histogram(edges) = data.distribution.as_ref()? else { return None };
+                // Search in screen space: inversion of a huge numeric domain can overflow.
+                let point = (0..edges.len() - 1).find(|&i| {
+                    self.histogram_rect(edges, i, &data.series[0].points[i]).is_some_and(|r| {
+                        px >= r.x && (px < r.x + r.w || (i + 2 == edges.len() && px <= r.x + r.w))
+                    })
+                })?;
+                Some(Target { series: 0, point })
+            }
             (ChartKind::Scatter, _) => {
-                let mut flat = Vec::new();
-                let mut ids = Vec::new();
+                let mut best = None;
+                let mut limit = HIT_RADIUS * HIT_RADIUS;
                 for (si, s) in data.series.iter().enumerate() {
                     for (pi, p) in s.points.iter().enumerate() {
-                        flat.push(self.point_px(p));
-                        ids.push(Target { series: si, point: pi });
+                        let (x, y) = self.point_px(p);
+                        let distance = (x - px).powi(2) + (y - py).powi(2);
+                        if distance <= limit && (best.is_none() || distance < limit) {
+                            limit = distance;
+                            best = Some(Target { series: si, point: pi });
+                        }
                     }
                 }
-                nearest_xy(&flat, px, py, HIT_RADIUS).map(|i| ids[i])
+                best
             }
             (_, XScale::Band(b)) => {
                 let slot = b.index_at(px)? as f64;
@@ -246,6 +286,52 @@ impl Layout {
     /// The text of the readout for a target: the x, and the value of every series at that x.
     pub fn readout(&self, data: &ChartData, t: Target) -> Option<Readout> {
         let p = *data.series.get(t.series)?.points.get(t.point)?;
+        match &data.distribution {
+            Some(Distribution::Histogram(edges)) => {
+                let lo = edges[t.point];
+                let hi = edges[t.point + 1];
+                let title = if lo == hi {
+                    format!("{} = {}", data.x_title, distribution_number(lo))
+                } else {
+                    let end = if t.point + 2 == edges.len() { ']' } else { ')' };
+                    let (lo, hi) = distribution_range(lo, hi);
+                    format!("[{lo}, {hi}{end}")
+                };
+                let total: f64 = data.series[0].points.iter().map(|v| v.y).sum();
+                let share = 100.0 * p.y / total;
+                return Some(Readout {
+                    title,
+                    rows: vec![(0, "Rows".into(), format!("{} ({share:.1}%)", format_exact(p.y)))],
+                    anchor: self.point_px(&p),
+                });
+            }
+            Some(Distribution::Boxes(boxes)) => {
+                let b = boxes.get(t.point)?;
+                let row = |key: &str, value: String| (0, key.into(), value);
+                let interval = |a, b| {
+                    let (a, b) = distribution_range(a, b);
+                    format!("{a} … {b}")
+                };
+                return Some(Readout {
+                    title: data.categories[t.point].clone(),
+                    rows: vec![
+                        row("Median", distribution_number(b.median)),
+                        row("Middle 50%", interval(b.q1, b.q3)),
+                        row("Whiskers", interval(b.lower, b.upper)),
+                        row(
+                            "Outliers",
+                            format!(
+                                "{} of {}",
+                                format_exact(b.outliers as f64),
+                                format_exact(b.count as f64)
+                            ),
+                        ),
+                    ],
+                    anchor: self.point_px(&p),
+                });
+            }
+            None => (),
+        }
         let fmt = |v: f64| format_exact(v);
         if data.kind == ChartKind::Pie {
             let total: f64 = data.series[0].points.iter().map(|q| q.y).sum();
@@ -298,6 +384,60 @@ impl Layout {
     }
 }
 
+/// Use nice axes for ordinary spans, but use bounded, finite interpolation when display-scale
+/// rounding would collapse a tiny span or overrun a large finite data range.
+fn distribution_axis(range: (f64, f64), target: usize) -> ticks::Axis {
+    let (lo, hi) = range;
+    let span = hi - lo;
+    let peak = lo.abs().max(hi.abs());
+    if span >= 1e-7 && peak <= 1e12 && span > peak * 1e-7 {
+        return ticks::linear(lo, hi, target);
+    }
+    let mut values: Vec<f64> = (0..target).map(|i| lerp(lo, hi, i as f64 / (target - 1) as f64)).collect();
+    values.dedup();
+    let step = if span.is_finite() { span / (target - 1) as f64 } else { f64::MAX };
+    ticks::Axis { min: lo, max: hi, ticks: values, step }
+}
+
+/// Readouts use a short display value; the copied JSON stores the full numeric thresholds.
+fn distribution_number(v: f64) -> String {
+    if v == 0.0 {
+        return "0".into();
+    }
+    let e = v.abs().log10().floor() as i32;
+    if !(-4..9).contains(&e) {
+        let s = format!("{v:.8e}");
+        let (mantissa, exponent) = s.split_once('e').expect("scientific notation");
+        format!("{}e{exponent}", mantissa.trim_end_matches('0').trim_end_matches('.'))
+    } else {
+        let places = (8 - e).max(0) as usize;
+        let s = format!("{v:.places$}");
+        if places == 0 { s } else { s.trim_end_matches('0').trim_end_matches('.').into() }
+    }
+}
+
+fn precise_number(v: f64) -> String {
+    if v != 0.0 && (v.abs() < 1e-4 || v.abs() >= 1e12) { format!("{v:e}") } else { v.to_string() }
+}
+
+fn distribution_range(lo: f64, hi: f64) -> (String, String) {
+    let (a, b) = (distribution_number(lo), distribution_number(hi));
+    // Do not present a non-empty narrow interval as if its boundaries were equal.
+    if lo != hi && a == b { (precise_number(lo), precise_number(hi)) } else { (a, b) }
+}
+
+fn axis_number(v: f64, step: f64) -> String {
+    if v == 0.0 {
+        "0".into()
+    } else if v.abs() > 1e12 || v.abs() < 1e-7 {
+        format!("{v:.2e}")
+    } else if step < 1e-7 {
+        precise_number(v)
+    } else {
+        format_number(v, step)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +462,18 @@ mod tests {
         };
         build(&rs, &ChartSpec { x: 0, ys: vec![1, 2], series: None, kind, aggregate: Aggregate::Sum })
             .unwrap()
+    }
+
+    #[test]
+    fn distribution_readouts_hide_float_noise_but_keep_distinct_adjacent_edges() {
+        assert_eq!(
+            distribution_range(21.34400000000001, 36.065000000000005),
+            ("21.344".into(), "36.065".into())
+        );
+        let (lo, hi) = distribution_range(2.0, 2.0_f64.next_up());
+        assert_ne!(lo, hi);
+        assert_eq!(distribution_number(100_000_000.0), "100000000");
+        assert_eq!(distribution_number(f64::MAX), "1.79769313e308");
     }
 
     #[test]
