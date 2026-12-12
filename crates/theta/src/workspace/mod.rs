@@ -68,10 +68,10 @@ use crate::panels::results::{ResultsEvent, ResultsPanel};
 use crate::sqlgen;
 use console::Console;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyView, App, AppContext as _, Context, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    AnyView, App, AppContext as _, Context, DragMoveEvent, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, PathPromptOptions, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, deferred, div, px,
 };
@@ -226,6 +226,7 @@ pub struct Workspace {
     status: StatusSlots,
     running: bool,
     modal: Option<Modal>,
+    sqlite_drop_epoch: u64,
     layout_dirty: bool,
     tabs_scroll: gpui_kit::ScrollHandle,
     /// The tab last scrolled into view, so activation reveals it once.
@@ -353,6 +354,7 @@ impl Workspace {
             status: StatusSlots::default(),
             running: false,
             modal: None,
+            sqlite_drop_epoch: 0,
             layout_dirty: false,
             tabs_scroll: gpui_kit::ScrollHandle::new(),
             revealed_tab: None,
@@ -916,6 +918,61 @@ impl Workspace {
         crate::dialogs::connection::open(self.store.clone(), edit, cx.entity().downgrade(), window, cx);
     }
 
+    fn drop_sqlite(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) || self.modal.is_some() {
+            return;
+        }
+        self.sqlite_drop_epoch += 1;
+        let epoch = self.sqlite_drop_epoch;
+        let path = match dialogs::sqlite_drop::single_path(paths.paths()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.notify(NoticeKind::Warning, error, window, cx);
+                return;
+            }
+        };
+        let task = cx.background_spawn(async move { dialogs::sqlite_drop::validate(&path) });
+        cx.spawn_in(window, async move |workspace, cx| {
+            let result = task.await;
+            workspace
+                .update_in(cx, |this, window, cx| {
+                    if this.sqlite_drop_epoch != epoch || window.has_active_dialog(cx) || this.modal.is_some()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(file) => {
+                            // Dropping the same file again should switch to its saved profile.
+                            let store = this.store.read(cx);
+                            let existing = store
+                                .configs()
+                                .iter()
+                                .find(|c| {
+                                    c.kind == theta_core::DatabaseKind::Sqlite
+                                        && c.path == file.path
+                                        && !store.is_temporary(&c.id)
+                                })
+                                .map(|c| c.id.clone());
+                            if let Some(id) = existing {
+                                this.use_connection(&id, cx);
+                            } else {
+                                dialogs::connection::open_sqlite_drop(
+                                    this.store.clone(),
+                                    file,
+                                    cx.entity().downgrade(),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(error) => this.notify(NoticeKind::Warning, error, window, cx),
+                    }
+                })
+                .ok();
+        })
+        .detach();
+    }
+
     fn confirm_delete_connection(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         use crate::dialogs::confirm::{self, Choice, Tone};
         let name = self.store.read(cx).config(&id).map(|c| c.name.clone()).unwrap_or_default();
@@ -1205,6 +1262,9 @@ impl Render for Workspace {
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(13.))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_sqlite(paths, window, cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &OpenCommandPalette, window, cx| this.open_command_palette(window, cx)),
             )

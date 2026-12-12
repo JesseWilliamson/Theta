@@ -120,6 +120,12 @@ pub fn ensure_crypto_provider() {
     });
 }
 
+/// Open an existing SQLite file or an explicit in-memory database. Unlike the generic
+/// driver entry point, this doesn't silently recreate a file that was moved or deleted.
+pub async fn connect_existing_sqlite(path: &str) -> Result<Box<dyn Connection>> {
+    sqlite::SqliteDriver.connect_file(path, false).await
+}
+
 /// Connect, opening an SSH tunnel first when `config.ssh` is set. The returned
 /// connection owns the tunnel and tears it down on close/drop.
 pub async fn connect(config: &ConnectionConfig) -> Result<Box<dyn Connection>> {
