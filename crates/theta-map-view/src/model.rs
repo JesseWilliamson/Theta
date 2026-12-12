@@ -28,7 +28,9 @@ impl MapValue {
     pub fn text(&self) -> Option<String> {
         match self {
             MapValue::Null => None,
-            MapValue::Num(x) => Some(if x.fract() == 0.0 && x.abs() < 1e15 { format!("{x:.0}") } else { x.to_string() }),
+            MapValue::Num(x) => {
+                Some(if x.fract() == 0.0 && x.abs() < 1e15 { format!("{x:.0}") } else { x.to_string() })
+            }
             MapValue::Text(t) => Some(t.to_string()),
         }
     }
@@ -51,6 +53,15 @@ pub struct MapFeature {
     pub layer: usize,
 }
 
+/// Vertical provenance of a synthetic value column, keyed by column index, not its display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GeometryHeight {
+    /// A finite geometry Z verified to mean ellipsoidal metres.
+    EllipsoidalMetres,
+    /// Raw geometry Z, with no supported ellipsoidal datum and unit interpretation.
+    RawZ,
+}
+
 /// A geometry column of the result.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MapLayer {
@@ -61,6 +72,8 @@ pub struct MapLayer {
     /// Names of the value columns that features' `values` follow.
     #[serde(default)]
     pub columns: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) geometry_heights: Vec<(usize, GeometryHeight)>,
     /// How the layer is drawn; `None` lets the panel choose (see `LayerStyle::automatic`).
     #[serde(default)]
     pub style: Option<LayerStyle>,
@@ -69,7 +82,24 @@ pub struct MapLayer {
 impl MapLayer {
     /// A visible layer with automatic styling.
     pub fn new(name: impl Into<String>, columns: Vec<String>) -> MapLayer {
-        MapLayer { name: name.into(), visible: true, columns, style: None }
+        MapLayer { name: name.into(), visible: true, columns, geometry_heights: Vec::new(), style: None }
+    }
+
+    /// Append a synthetic geometry height at the same index used by the layer's row values.
+    pub fn push_geometry_height(&mut self, name: String, kind: GeometryHeight) {
+        self.geometry_heights.push((self.columns.len(), kind));
+        self.columns.push(name);
+    }
+
+    /// The source meaning of a synthetic height, if this is not an ordinary result column.
+    pub fn geometry_height(&self, column: usize) -> Option<GeometryHeight> {
+        self.geometry_heights.iter().find_map(|&(i, kind)| (i == column).then_some(kind))
+    }
+
+    /// Whether this field may be treated as metres after an explicit choice, unless its
+    /// geometry source already establishes ellipsoidal metres.
+    pub fn permits_metric_height(&self, column: usize) -> bool {
+        column < self.columns.len() && self.geometry_height(column) != Some(GeometryHeight::RawZ)
     }
 }
 

@@ -383,6 +383,12 @@ impl Core {
             if !l.visible {
                 continue;
             }
+            if self.globe.active {
+                // The globe paints the original features in the same colour slots as
+                // the flat map, but it does not paint flat density grids or bins.
+                out.extend(self.ls.rt[i].coloring.legend.clone());
+                continue;
+            }
             let st = self.style(i);
             match st.kind {
                 LayerKind::Auto | LayerKind::Points => out.extend(self.ls.rt[i].coloring.legend.clone()),

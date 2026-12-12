@@ -70,7 +70,7 @@ pub fn clip_ring(ring: &[P], r: &Rect) -> Vec<P> {
 }
 
 /// Liang-Barsky for one segment: the visible part, if any.
-fn clip_segment(a: P, b: P, r: &Rect) -> Option<(P, P)> {
+pub(crate) fn clip_segment(a: P, b: P, r: &Rect) -> Option<(P, P)> {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     let (mut t0, mut t1) = (0.0f64, 1.0f64);
     for (p, q) in [(-dx, a[0] - r[0]), (dx, r[2] - a[0]), (-dy, a[1] - r[1]), (dy, r[3] - a[1])] {
