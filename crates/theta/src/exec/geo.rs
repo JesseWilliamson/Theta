@@ -1,7 +1,8 @@
-//! Finding geometry columns in a result and turning rows into map features.
+//! Finding geometry or latitude/longitude columns and turning result rows into map features.
 
-use theta_core::{Column, ResultSet, TypeKind, Value};
 use std::sync::Arc;
+use theta_core::{Column, ResultSet, TypeKind, Value};
+use theta_geo::{Feature, Geometry};
 use theta_map_view::{MapFeature, MapLayer, MapValue};
 
 pub const MAX_PROPERTIES: usize = 12;
@@ -12,8 +13,6 @@ const SNIFF: usize = 5;
 pub struct GeoData {
     pub layers: Vec<MapLayer>,
     pub features: Arc<Vec<MapFeature>>,
-    /// Result column index of each layer.
-    pub columns: Vec<usize>,
 }
 
 fn decode(v: &Value) -> Option<theta_geo::Feature> {
@@ -43,6 +42,77 @@ pub fn geometry_columns(result: &ResultSet) -> Vec<usize> {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct Coordinates {
+    lat: usize,
+    lon: usize,
+}
+
+impl Coordinates {
+    fn from_columns(columns: &[Column]) -> Option<Self> {
+        let mut lat = None;
+        let mut lon = None;
+        for (i, column) in columns.iter().enumerate() {
+            let name = &column.name;
+            let slot = if name.eq_ignore_ascii_case("lat") || name.eq_ignore_ascii_case("latitude") {
+                &mut lat
+            } else if name.eq_ignore_ascii_case("lon") || name.eq_ignore_ascii_case("longitude") {
+                &mut lon
+            } else {
+                continue;
+            };
+            // A join can return duplicate names. Never choose a pair by column order.
+            if slot.replace(i).is_some() {
+                return None;
+            }
+        }
+        Some(Self { lat: lat?, lon: lon? })
+    }
+
+    fn decode(self, row: &[Value]) -> Option<Feature> {
+        // Some drivers only know the type of an expression at runtime. Check the actual cells;
+        // don't parse strings or reject numbers based on the result-column metadata.
+        let lat = number(row.get(self.lat)?)?;
+        let lon = number(row.get(self.lon)?)?;
+        if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+            return None;
+        }
+        Some(Feature::new(Geometry::Point(Some([lon, lat])), Some(4326)))
+    }
+}
+
+fn number(value: &Value) -> Option<f64> {
+    match value {
+        Value::Int(n) => Some(*n as f64),
+        Value::UInt(n) => Some(*n as f64),
+        Value::Float(n) => Some(*n),
+        Value::Decimal(n) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LayerSource {
+    Geometry(usize),
+    Coordinates(Coordinates),
+}
+
+impl LayerSource {
+    fn title(self, columns: &[Column]) -> String {
+        match self {
+            Self::Geometry(i) => columns[i].name.clone(),
+            Self::Coordinates(c) => format!("{} / {}", columns[c.lat].name, columns[c.lon].name),
+        }
+    }
+
+    fn decode(self, row: &[Value]) -> Option<Feature> {
+        match self {
+            Self::Geometry(i) => row.get(i).and_then(decode),
+            Self::Coordinates(c) => c.decode(row),
+        }
+    }
+}
+
 fn label_column(columns: &[Column], geo: &[usize]) -> Option<usize> {
     let ok = |i: &usize| !geo.contains(i);
     (0..columns.len())
@@ -63,7 +133,9 @@ fn typed(v: &Value) -> MapValue {
         Value::Int(i) => MapValue::Num(*i as f64),
         Value::UInt(u) => MapValue::Num(*u as f64),
         Value::Float(f) => MapValue::Num(*f),
-        Value::Decimal(d) => d.parse::<f64>().map_or_else(|_| MapValue::Text(cap(d.clone()).into()), MapValue::Num),
+        Value::Decimal(d) => {
+            d.parse::<f64>().map_or_else(|_| MapValue::Text(cap(d.clone()).into()), MapValue::Num)
+        }
         other => MapValue::Text(cap(other.display()).into()),
     }
 }
@@ -76,25 +148,29 @@ fn cap(s: String) -> String {
     }
 }
 
-/// Build layers and features; `None` when the result has no geometry.
+/// Build layers and features; `None` when the result has no mappable cells.
 pub fn extract(result: &ResultSet) -> Option<GeoData> {
     let geo = geometry_columns(result);
-    if geo.is_empty() {
-        return None;
-    }
-    let label = label_column(&result.columns, &geo);
+    let (sources, label) = if geo.is_empty() {
+        let c = Coordinates::from_columns(&result.columns)?;
+        (vec![LayerSource::Coordinates(c)], label_column(&result.columns, &[c.lat, c.lon]))
+    } else {
+        // Keep geometry authoritative. Adding a WGS 84 layer to a planar result would switch
+        // the view to geographic mode and make its existing planar geometry disappear.
+        (geo.iter().copied().map(LayerSource::Geometry).collect(), label_column(&result.columns, &geo))
+    };
     // Typed values cover every non-geometry column (the label column too); the hover card keeps
     // showing the first few as display strings.
     let value_cols: Vec<usize> = (0..result.columns.len()).filter(|i| !geo.contains(i)).collect();
     let names: Vec<String> = value_cols.iter().map(|&i| result.columns[i].name.clone()).collect();
     let layers: Vec<MapLayer> =
-        geo.iter().map(|&i| MapLayer::new(result.columns[i].name.clone(), names.clone())).collect();
+        sources.iter().map(|source| MapLayer::new(source.title(&result.columns), names.clone())).collect();
     let prop_cols: Vec<usize> = value_cols.iter().copied().filter(|i| Some(*i) != label).collect();
     let mut features = Vec::new();
     for (row_idx, row) in result.rows.iter().enumerate() {
         let mut values: Option<Vec<MapValue>> = None;
-        for (layer, &col) in geo.iter().enumerate() {
-            let Some(feature) = row.get(col).and_then(decode) else { continue };
+        for (layer, source) in sources.iter().enumerate() {
+            let Some(feature) = source.decode(row) else { continue };
             let label = label.and_then(|i| row.get(i)).filter(|v| !v.is_null()).map(|v| cap(v.display()));
             let properties = prop_cols
                 .iter()
@@ -106,12 +182,14 @@ pub fn extract(result: &ResultSet) -> Option<GeoData> {
                 .collect();
             // One row can feed several layers; its typed values are built once.
             let values = values
-                .get_or_insert_with(|| value_cols.iter().map(|&i| row.get(i).map_or(MapValue::Null, typed)).collect())
+                .get_or_insert_with(|| {
+                    value_cols.iter().map(|&i| row.get(i).map_or(MapValue::Null, typed)).collect()
+                })
                 .clone();
             features.push(MapFeature { feature, row: row_idx, label, properties, values, layer });
         }
     }
-    (!features.is_empty()).then_some(GeoData { layers, features: Arc::new(features), columns: geo })
+    (!features.is_empty()).then_some(GeoData { layers, features: Arc::new(features) })
 }
 
 #[cfg(test)]
@@ -169,7 +247,10 @@ mod tests {
         };
         let g = extract(&r).unwrap();
         assert_eq!(g.layers[0].columns, vec!["id", "name", "w"]);
-        assert_eq!(g.features[0].values, vec![MapValue::Num(7.0), MapValue::Text("A".into()), MapValue::Num(2.5)]);
+        assert_eq!(
+            g.features[0].values,
+            vec![MapValue::Num(7.0), MapValue::Text("A".into()), MapValue::Num(2.5)]
+        );
     }
 
     #[test]
@@ -190,6 +271,107 @@ mod tests {
             truncated: false,
         };
         assert!(extract(&r).is_none());
+    }
+
+    #[test]
+    fn coordinate_columns_use_numeric_cells_in_lon_lat_order() {
+        let r = ResultSet {
+            columns: vec![
+                col("LONGITUDE", TypeKind::Other),
+                col("Latitude", TypeKind::Other),
+                col("name", TypeKind::Text),
+            ],
+            rows: vec![
+                vec![Value::Text("1".into()), Value::Int(0)],
+                vec![
+                    Value::Decimal("151.7817".into()),
+                    Value::Float(-32.9283),
+                    Value::Text("Newcastle".into()),
+                ],
+                vec![Value::UInt(180), Value::Int(-90)],
+                vec![Value::Null, Value::Int(0)],
+                vec![Value::Int(0), Value::Null],
+                vec![Value::Float(f64::NAN), Value::Int(0)],
+                vec![Value::Int(0), Value::Float(f64::INFINITY)],
+                vec![Value::Int(-181), Value::Int(0)],
+                vec![Value::Int(0), Value::Int(91)],
+                vec![Value::Int(0)],
+            ],
+            truncated: false,
+        };
+        let g = extract(&r).unwrap();
+        assert_eq!(g.layers[0].name, "Latitude / LONGITUDE");
+        assert_eq!(g.layers[0].columns, vec!["LONGITUDE", "Latitude", "name"]);
+        assert_eq!(g.features.iter().map(|f| f.row).collect::<Vec<_>>(), vec![1, 2]);
+        let f = &g.features[0];
+        assert_eq!(f.feature, Feature::new(Geometry::Point(Some([151.7817, -32.9283])), Some(4326)));
+        assert_eq!(f.label.as_deref(), Some("Newcastle"));
+        assert_eq!(f.properties[0].0, "LONGITUDE");
+        assert_eq!(f.values[1], MapValue::Num(-32.9283));
+    }
+
+    #[test]
+    fn missing_ambiguous_or_non_numeric_pairs_are_not_guessed() {
+        for names in [&["x", "y"][..], &["lat", "x"], &["lat", "lon", "longitude"], &["lat", "LAT", "lon"]] {
+            let r = ResultSet {
+                columns: names.iter().map(|name| col(name, TypeKind::Integer)).collect(),
+                rows: vec![vec![Value::Int(1); names.len()]],
+                truncated: false,
+            };
+            assert!(extract(&r).is_none(), "unexpectedly mapped {names:?}");
+        }
+        let r = ResultSet {
+            columns: vec![col("lat", TypeKind::Text), col("lon", TypeKind::Text)],
+            rows: vec![vec![Value::Text("1".into()), Value::Text("2".into())]],
+            truncated: false,
+        };
+        assert!(extract(&r).is_none());
+    }
+
+    #[test]
+    fn pair_does_not_replace_or_switch_existing_planar_geometry() {
+        let r = ResultSet {
+            columns: vec![
+                col("lat", TypeKind::Float),
+                col("lon", TypeKind::Float),
+                col("shape", TypeKind::Text),
+            ],
+            rows: vec![vec![
+                Value::Float(-32.9283),
+                Value::Float(151.7817),
+                Value::Text("SRID=9999;POINT(12345 67890)".into()),
+            ]],
+            truncated: false,
+        };
+        let g = extract(&r).unwrap();
+        assert_eq!(g.layers.len(), 1);
+        assert_eq!(g.layers[0].name, "shape");
+        assert_eq!(g.features[0].feature.srid, Some(9999));
+    }
+
+    #[tokio::test]
+    async fn sqlite_query_aliases_reach_the_map_extractor() {
+        use theta_core::{ConnectionConfig, DatabaseKind, ExecOptions};
+
+        let mut config = ConnectionConfig::new("map_test", "Map test", DatabaseKind::Sqlite);
+        config.path = ":memory:".into();
+        let connection = theta_drivers::connect(&config).await.unwrap();
+        let result = connection
+            .execute(
+                "SELECT 'Newcastle' AS name, -32.9283 AS lat, 151.7817 AS lon
+                 UNION ALL SELECT 'Skipped', NULL, 151.7817",
+                &ExecOptions::default(),
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        let map = extract(&result).unwrap();
+        assert_eq!(map.layers[0].name, "lat / lon");
+        assert_eq!(map.features.len(), 1);
+        assert_eq!(map.features[0].row, 0);
+        assert_eq!(map.features[0].label.as_deref(), Some("Newcastle"));
+        assert_eq!(map.features[0].feature.geometry, Geometry::Point(Some([151.7817, -32.9283])));
     }
 
     #[test]
