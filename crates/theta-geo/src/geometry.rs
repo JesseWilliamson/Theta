@@ -1,8 +1,22 @@
-//! The in-memory geometry model: always 2D, Z and M ordinates are dropped on decode
-//! because the map viewer and inspector never use them.
+//! Horizontal geometry remains 2D for map operations. Point height is decoded
+//! separately when requested, and is never confused with an M measure.
 
 /// A 2D coordinate: `[x, y]` = `[lon/easting, lat/northing]`.
 pub type Coord = [f64; 2];
+
+/// A finite top-level point's Z ordinate, with a deliberately conservative unit tag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointElevation {
+    pub value: f64,
+    /// True only when the source format or explicit CRS defines ellipsoidal height in metres.
+    pub metres: bool,
+}
+
+impl PointElevation {
+    pub(crate) fn new(value: f64, metres: bool) -> Option<Self> {
+        value.is_finite().then_some(Self { value, metres })
+    }
+}
 
 /// A geometry value. Mirrors the OGC simple-features model.
 #[derive(Clone, Debug, PartialEq)]
