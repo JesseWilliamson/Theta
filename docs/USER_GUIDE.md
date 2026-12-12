@@ -1298,7 +1298,11 @@ curves. Arcs can be coloured by a column (with a legend) and sized by one.
 **Labels.** *Label column* is a column of the result, or *Feature name* (the column Theta uses as the hover title).
 Labels appear from the *Minimum zoom* (default 4; a chip tells you when they are waiting for it; planar data has no
 zoom floor). Bigger features are labelled first and a label that would overlap one already placed is left out, so the
-text stays readable at every zoom.
+text stays readable at every zoom. Choose **Placement → Follow line** to curve one label along a visible
+line feature. Theta keeps labels upright and skips spans that are too short, too sharply bent,
+clipped or overlapping. Point and area labels stay horizontal. Very dense views show a bounded
+number of curved labels; zoom in for more. Curved placement is native-only; deck.gl exports
+keep the existing horizontal labels.
 
 **Arcs and labels respect the tiling budget.** They are not tiled, but the same *Point budget* limits them: at
 most an eighth of it (2,500 by default) are drawn at once and the rest are thinned evenly, with a chip saying
