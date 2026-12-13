@@ -115,6 +115,23 @@ impl Momentum {
                 (v / 1650.).clamp(0.18, 0.92)
             };
     }
+    /// Scale release speed and stopping time for a world overview. Even a
+    /// fast flick should travel at most half the visible sphere radius.
+    pub fn damp_globe_pan(&mut self, radius: f64, curvature: f64) {
+        if !self.active() {
+            return;
+        }
+        let speed = self.speed[0].hypot(self.speed[1]);
+        // With 0.3 linearity and 2500 px/s² deceleration the integrated
+        // distance is 0.3 * speed² / (2 * 2500). Cap speed before easing.
+        let limited = speed.min((radius * 2500. / 0.3).sqrt());
+        let duration = limited / 2500.;
+        let gain = 0.3 * limited / speed;
+        let blend = |flat, globe| (1. - curvature) * flat + curvature * globe;
+        self.speed = self.speed.map(|v| v * blend(1., gain));
+        self.duration = blend(self.duration, duration);
+    }
+
     // Analytic integral of a velocity that eases to zero at a finite time.
     pub fn advance(&mut self, dt: f64) -> [f64; 2] {
         if !self.active() {
@@ -143,6 +160,19 @@ mod tests {
         }
         sum
     }
+    #[test]
+    fn overview_flick_is_bounded_by_the_size_of_the_globe() {
+        for (pixels, expected) in [(100., 60.), (300., 80.)] {
+            let mut m = Momentum::default();
+            m.begin(0);
+            m.record(100, pixels, 0.);
+            m.release_pan(100, 0., 0., DEFAULT_INERTIA);
+            m.damp_globe_pan(160., 1.);
+            assert!((m.advance(2.)[0] - expected).abs() < 1e-6);
+            assert!(!m.active());
+        }
+    }
+
     #[test]
     fn release_is_frame_and_event_rate_independent() {
         let d = flick(10, 30., 0, false);

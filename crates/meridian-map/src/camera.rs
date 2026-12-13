@@ -86,12 +86,7 @@ impl Camera {
     }
     pub fn drag(&mut self, x: f64, y: f64, dx: f64, dy: f64) {
         if self.globe {
-            if let Some([u, lat]) = self.globe_at(x - dx, y - dy)
-                && self.globe_at(x, y).is_some()
-            {
-                return self.pin_globe(x, y, u, 0.5 - lat.tan().asinh() / TAU);
-            }
-            return self.spin(dx, dy);
+            return self.pan_globe([x, y], dx, dy);
         }
         let a = self.ground(x - dx, y - dy);
         let b = self.ground(x, y);
@@ -104,7 +99,7 @@ impl Camera {
     // the screen centre instead causes a speed change on a tilted map.
     pub fn glide(&mut self, [x, y]: [f64; 2], dx: f64, dy: f64) {
         if self.globe {
-            return self.spin(dx, dy);
+            return self.pan_globe([x, y], dx, dy);
         }
         let (sp, cp) = self.pitch.sin_cos();
         let x = x - self.w as f64 * 0.5;
@@ -468,6 +463,49 @@ fn world_overview_levels_the_horizon_and_restores_pitch() {
 }
 
 #[test]
+fn world_drag_keeps_direction_across_the_poles_and_rim() {
+    for sign in [-1., 1.] {
+        for z in [1., 1.6, 2., 3.] {
+            let mut c = Camera::new([179., 80. * sign], z, 0, 15);
+            (c.w, c.h) = (1600, 500);
+            let radius = c.radius();
+            // Trace horizontal drags above, through and beyond each pole.
+            for offset in [0., 0.17, 0.24, 0.8, 1.05] {
+                let y = 250. - sign * radius * offset;
+                for i in -60..=60 {
+                    let x = 800. + radius * i as f64 / 50.;
+                    let before = c.x;
+                    let mut released = c;
+                    c.drag(x, y, 2., 0.);
+                    released.glide([x, y], 2., 0.);
+                    assert_eq!(released, c);
+                    let west = (before - c.x).rem_euclid(1.) * TAU * radius;
+                    assert!((1.99..=4.01).contains(&west), "z{z} at {x},{y}: {west}");
+                    assert!((c.center()[1] - 80. * sign).abs() < 1e-8);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn world_drag_can_leave_both_polar_limits_in_one_motion() {
+    for sign in [-1., 1.] {
+        let mut c = Camera::new([20., 80. * sign], 1., 0, 15);
+        c.drag(640., 400., 0., sign * 100.);
+        assert!((c.center()[1] * sign - 85.05113).abs() < 1e-4);
+        let mut split = c;
+        c.drag(640., 400., 0., -sign * 80.);
+        for i in 0..80 {
+            split.drag(640., 400. - sign * i as f64, 0., -sign);
+        }
+        assert!((split.y - c.y).abs() < 1e-9);
+        assert!(c.center()[1].abs() < 65.);
+        assert!((c.center()[0] - 20.).abs() < 1e-8);
+    }
+}
+
+#[test]
 fn gestures() {
     for z in [2., 5.5, 12.] {
         let mut c = Camera::new([151., -32.], z, 0, 15);
@@ -477,10 +515,18 @@ fn gestures() {
         let anchor = c.at(670., 430.);
         c.drag(690., 440., 20., 10.);
         let q = c.at(690., 440.);
-        assert!((anchor[0] - q[0]).abs() < 1e-6 && (anchor[1] - q[1]).abs() < 1e-6);
+        if c.globe {
+            // On the sphere a drag rotates the view. Check the near-centre
+            // feature follows within one pixel rather than pinning its longitude.
+            let p = Camera::new(anchor, z, 0, 15);
+            let [x, y] = c.project_globe(Key(0, 0, 0), [(p.x * 512.) as f32, (p.y * 512.) as f32]).unwrap();
+            assert!((x - 690.).hypot(y - 440.) < 1., "z={z} at {x},{y}");
+        } else {
+            assert!((anchor[0] - q[0]).abs() < 1e-6 && (anchor[1] - q[1]).abs() < 1e-6);
+        }
         c.box_zoom([1010., 640.], [370., 240.]);
         assert!(c.z > z && c.z <= z + 1.);
-        assert!((anchor[0] - c.center()[0]).abs() < 1e-6);
+        assert!((q[0] - c.center()[0]).abs() < 1e-6);
     }
 }
 

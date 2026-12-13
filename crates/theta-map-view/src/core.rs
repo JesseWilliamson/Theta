@@ -53,8 +53,21 @@ pub struct Drag {
     pub box_start: Option<Coord>,
     /// Last pointer position (viewport px).
     pub last: [f64; 2],
-    /// Total pointer travel, to tell a click from a drag.
-    pub travel: f64,
+    pub moved: bool,
+}
+
+impl Drag {
+    /// Keep the down position until the pointer clears the click tolerance.
+    /// Small tremors cancel out and the first drag includes the entire displacement.
+    pub fn advance(&mut self, p: Coord) -> Option<Coord> {
+        let delta = [p[0] - self.last[0], p[1] - self.last[1]];
+        if !self.moved && delta[0].hypot(delta[1]) < 3. {
+            return None;
+        }
+        self.moved = true;
+        self.last = p;
+        Some(delta)
+    }
 }
 
 /// A hover card pinned by a click.
@@ -1178,6 +1191,25 @@ mod tests {
         assert!((s[0] - 200.).hypot(s[1] - 400.) < 1e-6);
         c.clear();
         assert_eq!(c.view(), Some(view));
+    }
+
+    #[test]
+    fn click_jitter_and_slow_drag_use_displacement_from_press() {
+        let mut drag = Drag {
+            button: gpui_kit::MouseButton::Left,
+            rotate: false,
+            additive: false,
+            box_start: None,
+            last: [10., 20.],
+            moved: false,
+        };
+        for x in [11., 9., 12., 8., 10., 11., 12.] {
+            assert!(drag.advance([x, 20.]).is_none());
+        }
+        assert_eq!(drag.advance([13., 20.]), Some([3., 0.]));
+        assert_eq!(drag.advance([12., 20.]), Some([-1., 0.]));
+        assert_eq!(drag.advance([10., 20.]), Some([-2., 0.]));
+        assert!(drag.moved);
     }
 
     #[test]

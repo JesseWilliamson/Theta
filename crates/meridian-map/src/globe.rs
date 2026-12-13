@@ -328,11 +328,45 @@ impl Camera {
             self.y = y;
         }
     }
-    pub fn spin(&mut self, dx: f64, dy: f64) {
+    /// Like Mapbox GL JS's globe pan, use screen motion in the map's
+    /// bearing frame. Solving for a pinned longitude is singular at a pole.
+    pub(crate) fn pan_globe(&mut self, [x, y]: [f64; 2], dx: f64, dy: f64) {
+        if dx == 0. && dy == 0. {
+            return;
+        }
+        let k = self.curvature();
+        let radius = self.radius();
+        let lat = latitude(self.virtual_y(self.y));
         let (s, c) = self.angle.sin_cos();
-        let scale = TAU * self.radius() * self.curvature() * latitude(self.virtual_y(self.y)).cos().max(0.2);
-        self.x = (self.x - (c * dx + s * dy) / scale).rem_euclid(1.);
-        self.y = (self.y - (c * dy - s * dx) / scale).clamp(0., 1.);
+        let east = c * dx + s * dy;
+        let south = c * dy - s * dx;
+
+        // A latitude circle shrinks towards the pole. Limit compensation
+        // to 2x and ease back to the centre scale at the silhouette.
+        let gain = |cos: f64| 1. / cos.max(0.5);
+        let mut horizontal = gain(lat.cos());
+        if let Some([a, n, up]) = self.ray(x, y) {
+            let cos = a.hypot(lat.cos() * up - lat.sin() * n);
+            let facing =
+                self.pitch.cos() * up - self.pitch.sin() * (c * n - s * a) + self.perspective() * (up - 1.);
+            horizontal += (gain(cos) - horizontal) * (facing * 3.).clamp(0., 1.);
+        }
+        // Integrate latitude in radians, including when leaving the polar
+        // limit. A coalesced vertical drag must not stick at that limit.
+        let limit = latitude(self.virtual_y(0.));
+        let next_lat = (lat + south / radius).clamp(-limit, limit);
+        let mut du = -east * horizontal / (TAU * radius * k);
+        let mut dv = (ordinate(next_lat) - self.virtual_y(self.y)) / k;
+        if k < 1. {
+            // Match the pitched Mercator camera continuously at zoom six.
+            let plane = Self { globe: false, ..*self };
+            let a = plane.ground(x - dx, y - dy);
+            let b = plane.ground(x, y);
+            du = k * du + (1. - k) * (a[0] - b[0]) / self.world();
+            dv = k * dv + (1. - k) * (a[1] - b[1]) / self.world();
+        }
+        self.x = (self.x + du).rem_euclid(1.);
+        self.y = (self.y + dv).clamp(0., 1.);
     }
 }
 #[test]

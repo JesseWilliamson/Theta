@@ -33,8 +33,6 @@ use std::time::Instant;
 use theta_geo::{Coord, Feature, Geometry, describe, to_wkt};
 use theta_ui::{CHROME_TEXT_SIZE, PANEL_HEADER_HEIGHT, Settings, data_surface, tool_button};
 
-/// Pointer travel (px) below which a press-release is a click rather than a drag.
-const CLICK_SLOP: f64 = 4.0;
 /// Pixels panned per arrow / hjkl key press.
 const KEY_PAN_PX: f64 = 90.0;
 /// Zoom levels per wheel line and per pixel of precise (trackpad) scrolling.
@@ -590,15 +588,12 @@ impl MapPanel {
             let rotate = core.prepared.mode == Mode::Geographic && (!left || additive);
             core.drag = Some(crate::core::Drag {
                 last: p,
-                travel: 0.,
+                moved: false,
                 button: ev.button,
                 rotate,
                 additive,
                 box_start,
             });
-            if ev.click_count >= 2 && left && !additive && box_start.is_none() {
-                if core.measuring { core.measure.close() } else { core.zoom_by(1., p) }
-            }
         }
         drop(core);
         cx.notify();
@@ -607,14 +602,19 @@ impl MapPanel {
     fn mouse_move(&mut self, ev: &MouseMoveEvent, origin: [f64; 2], hovered: bool, cx: &mut Context<Self>) {
         let p = [f64::from(ev.position.x) - origin[0], f64::from(ev.position.y) - origin[1]];
         let mut core = self.core.borrow_mut();
+        // A release outside the window may never reach the canvas.
+        if core.drag.is_some() && ev.pressed_button.is_none() {
+            core.drag = None;
+            core.anim.cancel();
+            cx.notify();
+        }
         if let Some(d) = core.drag.as_mut()
             && ev.pressed_button == Some(d.button)
         {
-            let delta = [p[0] - d.last[0], p[1] - d.last[1]];
-            d.last = p;
-            d.travel += delta[0].hypot(delta[1]);
             let rotate = d.rotate;
-            if d.travel > CLICK_SLOP && d.box_start.is_none() {
+            if let Some(delta) = d.advance(p)
+                && d.box_start.is_none()
+            {
                 let ms = core.clock.elapsed().as_millis() as u32;
                 core.anim.momentum.record(ms, delta[0], delta[1]);
                 core.motion(p, delta, rotate);
@@ -644,7 +644,7 @@ impl MapPanel {
         if !core.drag.as_ref().is_some_and(|d| d.button == ev.button) {
             return;
         }
-        let d = core.drag.take().unwrap();
+        let mut d = core.drag.take().unwrap();
         if let Some(start) = d.box_start {
             core.box_zoom(start, p);
             core.hover = None;
@@ -652,8 +652,7 @@ impl MapPanel {
             cx.notify();
             return;
         }
-        let delta = [p[0] - d.last[0], p[1] - d.last[1]];
-        if d.travel + delta[0].hypot(delta[1]) > CLICK_SLOP {
+        if let Some(delta) = d.advance(p) {
             let ms = core.clock.elapsed().as_millis() as u32;
             core.motion(p, delta, d.rotate);
             core.anim.anchor = p;
@@ -663,6 +662,11 @@ impl MapPanel {
                 core.anim.momentum.release(ms, true, amount);
             } else {
                 core.anim.momentum.release_pan(ms, delta[0], delta[1], amount);
+                if let crate::camera::Camera::Geo(camera) = core.camera
+                    && camera.globe
+                {
+                    core.anim.momentum.damp_globe_pan(camera.radius(), camera.curvature());
+                }
             }
             drop(core);
             cx.notify();
@@ -675,7 +679,17 @@ impl MapPanel {
             cx.notify();
             return;
         }
-        if ev.button != MouseButton::Left || (ev.click_count >= 2 && !d.additive) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        if ev.click_count >= 2 && !d.additive {
+            if core.measuring {
+                core.measure.close()
+            } else {
+                core.zoom_by(1., p)
+            }
+            drop(core);
+            cx.notify();
             return;
         }
         if core.measuring {
@@ -1599,7 +1613,7 @@ impl Render for MapPanel {
                     }
                     let cursor = if c.measuring || c.drag.as_ref().is_some_and(|d| d.box_start.is_some()) {
                         CursorStyle::Crosshair
-                    } else if c.drag.as_ref().is_some_and(|d| d.travel > CLICK_SLOP) {
+                    } else if c.drag.as_ref().is_some_and(|d| d.moved) {
                         CursorStyle::ClosedHand
                     } else if c.hover.is_some() || c.pointer.is_some_and(|p| c.cluster_under(p).is_some()) {
                         CursorStyle::PointingHand
