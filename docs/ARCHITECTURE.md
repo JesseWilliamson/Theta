@@ -331,10 +331,10 @@ The two coordinate systems have separate paths.
    kind (a point layer of more than 50,000 features starts as a Heatmap), assigns every feature a colour class
    (`layers.rs`: numeric classification by quantile, equal interval or logarithmic with `classify.rs`, or top-N
    categories; palettes in `ramp.rs`) and a marker radius, and numbers the colour *slots* the painter batches by.
-4. **Tiles (Auto and Points kinds, large layers).** `tiler.rs` builds a tippecanoe-style pyramid lazily on three
+4. **Vector tiles (Auto, Points and Lines at every layer size).** `tiler.rs` builds a tippecanoe-style pyramid lazily on three
    worker threads (`TilePool`: the queue is replaced every frame, which is how stale work is cancelled). A tile
    `(z, x, y)` holds the features touching it plus an 8 px buffer, clipped with `clip.rs` and simplified
-   (Douglas-Peucker from `theta-geo` or Visvalingam-Whyatt) with a tolerance of `detail` px of the tile; polygons under
+   with Douglas–Peucker from `theta-geo` at the configured pixel tolerance. Polygons under
    1 px² are dropped but their area accumulates so a representative survives; points above the budget are thinned
    on a coarsening grid, keeping the first feature of each cell, so a tile depends only on the data and its
    address. The deepest zoom (`max_zoom`, 14) is kept at full detail and deeper views reuse it. Geographic layers

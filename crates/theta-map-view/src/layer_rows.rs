@@ -4,9 +4,7 @@
 
 use crate::classify::Method;
 use crate::ramp::PaletteId;
-use crate::style::{
-    BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, RadiusBy, Simplify, TilingMode, WidthBy,
-};
+use crate::style::{BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, RadiusBy, WidthBy};
 use crate::style_picker::colour_spec;
 use std::rc::Rc;
 
@@ -109,10 +107,9 @@ pub(crate) struct PanelInfo {
     pub label: Option<String>,
     /// Names of the other geometry layers (arc destinations).
     pub other_layers: Vec<String>,
+    pub point_count: usize,
     pub geometry: crate::world::Kinds,
     pub has_names: bool,
-    /// The layer is drawn from tiles now.
-    pub tiled: bool,
 }
 
 /// Buttons, arrow keys and typed numbers share the same limits and unit conversions.
@@ -435,41 +432,32 @@ fn tiling_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
         }));
         return;
     }
-    let modes = ["Auto", "On", "Off"].map(String::from).to_vec();
-    let mi = [TilingMode::Auto, TilingMode::On, TilingMode::Off].iter().position(|m| *m == tl.mode);
-    let label = match tl.mode {
-        TilingMode::Auto => format!("Auto ({})", if info.tiled { "on" } else { "off" }),
-        TilingMode::On => "On".into(),
-        TilingMode::Off => "Off".into(),
-    };
-    out.push(choice(s, "Tiles", label, modes, mi, |s, i| {
-        s.tiling.mode = [TilingMode::Auto, TilingMode::On, TilingMode::Off][i]
-    }));
-    if !info.tiled {
-        out.push(note(s, "Using the full data at every zoom."));
+    let geom = info.geometry;
+    let polygons = geom.polygons && style.kind == LayerKind::Auto;
+    let paths = polygons || (geom.lines && style.kind != LayerKind::Points);
+    let points = geom.points && style.kind != LayerKind::Lines && info.point_count > 500;
+    if !paths && !points {
         return;
     }
-    out.push(step(s, "Detail", format!("{} px", tl.detail_px), |s, change| {
-        s.tiling.detail_px = change.value(s.tiling.detail_px, 0.2, 0.0, 8.0)
-    }));
-    let algos: Vec<String> = Simplify::ALL.iter().map(|a| a.label().to_string()).collect();
-    let ai = Simplify::ALL.iter().position(|a| *a == tl.simplify);
-    out.push(choice(s, "Simplify", tl.simplify.label().into(), algos, ai, |s, i| {
-        s.tiling.simplify = Simplify::ALL[i]
-    }));
-    if info.only_points() {
-        out.push(step(s, "Point budget", tl.point_budget.to_string(), |s, change| {
-            s.tiling.point_budget = change.budget(s.tiling.point_budget)
-        }));
+    if !tl.keep_every_feature {
+        if paths {
+            out.push(step(s, "Detail", format!("{} px", tl.detail_px), |s, change| {
+                s.tiling.detail_px = change.value(s.tiling.detail_px, 0.2, 0.0, 8.0)
+            }));
+        }
+        if points {
+            out.push(step(s, "Point budget", tl.point_budget.to_string(), |s, change| {
+                s.tiling.point_budget = change.budget(s.tiling.point_budget)
+            }));
+        }
+        if polygons {
+            out.push(toggle(s, "Drop tiny polygons", tl.drop_tiny_polygons, |s| {
+                s.tiling.drop_tiny_polygons = !s.tiling.drop_tiny_polygons
+            }));
+        }
     }
-    out.push(toggle(s, "Drop tiny polygons", tl.drop_tiny_polygons, |s| {
-        s.tiling.drop_tiny_polygons = !s.tiling.drop_tiny_polygons
-    }));
     out.push(toggle(s, "Keep every feature", tl.keep_every_feature, |s| {
         s.tiling.keep_every_feature = !s.tiling.keep_every_feature
-    }));
-    out.push(toggle(s, "Show tile boundaries", tl.show_boundaries, |s| {
-        s.tiling.show_boundaries = !s.tiling.show_boundaries
     }));
 }
 
@@ -767,9 +755,9 @@ mod tests {
             numeric: vec!["pop".into()],
             label: Some("name".into()),
             other_layers: vec!["dest".into()],
+            point_count: 50_000,
             geometry: crate::world::Kinds { points: true, ..Default::default() },
             has_names: false,
-            tiled: true,
         }
     }
 
@@ -1027,10 +1015,24 @@ mod tests {
     }
 
     #[test]
-    fn untiled_layers_explain_instead_of_listing_tile_options() {
-        let rows = style_rows(&style(LayerKind::Auto), &PanelInfo { tiled: false, ..info() });
-        assert!(!rows.iter().any(|r| r.label == "Detail"));
-        assert!(rows.iter().any(|r| matches!(&r.ctl, Ctl::Note(t) if t.contains("full data"))));
+    fn detail_controls_only_appear_when_they_can_affect_the_layer() {
+        let mut data = PanelInfo { point_count: 25, ..info() };
+        let mut st = style(LayerKind::Auto);
+        let controls = |s: &LayerStyle, d: &PanelInfo| {
+            style_rows(s, d)
+                .into_iter()
+                .filter(|r| r.sect == Sect::Tiling)
+                .map(|r| r.label)
+                .collect::<Vec<_>>()
+        };
+        assert!(controls(&st, &data).is_empty());
+        assert_eq!(controls(&st, &info()), ["Point budget", "Keep every feature"]);
+        data.geometry.lines = true;
+        assert_eq!(controls(&st, &data), ["Detail", "Keep every feature"]);
+        data.geometry.polygons = true;
+        assert_eq!(controls(&st, &data), ["Detail", "Drop tiny polygons", "Keep every feature"]);
+        st.tiling.keep_every_feature = true;
+        assert_eq!(controls(&st, &data), ["Keep every feature"]);
     }
 
     #[test]

@@ -1318,14 +1318,12 @@ hexagon or square to see its value and feature count. The same options are store
 (`LayerStyle` in `crates/theta-map-view/src/style.rs`).
 
 The map uses the rows that are loaded in the grid (1,000 by default, up to 500,000 with *Load all*,
-`ctrl-shift-l`). For large layers Theta builds **vector tiles** on the fly, as tippecanoe would, only for what you
-are looking at: features are clipped to the tile, lines and polygons are simplified to *Detail* px (default 0.6),
-polygons smaller than a pixel are dropped while keeping a representative share of them, and a tile that holds more
-than the *Point budget* (default 20,000) is thinned evenly, always keeping the same points. Past zoom 14 the
-deepest tiles are reused at full detail. **Tiles** is *Auto* (on above 20,000 features or 200,000 vertices),
-*On* or *Off*; *Simplify* picks Douglas-Peucker, Visvalingam-Whyatt or none; *Drop tiny polygons* and *Keep
-every feature* switch the reductions off; *Show tile boundaries* draws every tile's edges with how many features it
-kept and dropped. Hover and click still find the real rows, but only among the features you can see.
+`ctrl-shift-l`). Theta builds and caches **vector tiles** for points, lines and polygons at every result size.
+Lines and polygons use Douglas–Peucker simplification with a *Detail* tolerance of 0.6 pixels by default.
+*Drop tiny polygons* retains a representative share of subpixel polygons. Tiles over the *Point budget*
+(default 20,000) retain a stable sample of points. Layers with 500 points or fewer always fit the minimum
+budget. *Keep every feature* preserves full detail. From zoom 14 onward Theta reuses full-detail tiles.
+Hover and click identify the original rows of visible features.
 
 **More rows than are loaded.** When the result has more rows than the grid loaded, the Map says *Showing 1,000 of
 about 2,400,000 rows* (the estimate is the catalogue's, so it appears for a plain table read; otherwise it says

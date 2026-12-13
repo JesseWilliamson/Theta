@@ -17,7 +17,7 @@
 
 use crate::clip::{clip_polyline, clip_ring};
 use crate::index::GridIndex;
-use crate::style::{Simplify, TilingOptions};
+use crate::style::TilingOptions;
 use crate::world::{Part, Prepared, for_each_part};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,7 +28,7 @@ pub const TILE_PX: f64 = 256.0;
 /// Features are clipped this many px beyond the tile so strokes and markers on the edge are whole.
 pub const BUFFER_PX: f64 = 8.0;
 /// Most tiles requested for one view.
-pub const MAX_VISIBLE_TILES: usize = 48;
+pub const MAX_VISIBLE_TILES: usize = 128;
 
 /// A tile address. `x` and `y` are signed because geographic data may reach past the
 /// antimeridian (unwrapped longitudes), which simply lands in tiles outside `0..2^z`.
@@ -83,6 +83,26 @@ impl TileSpace {
         (z as u8).min(max_zoom)
     }
 
+    /// Keep a complete cover on wide or tilted views. A point on the far
+    /// edge of the dataset belongs to the next half-open tile.
+    pub fn cover(&self, mut z: u8, view: BBox, data: BBox) -> Vec<TileId> {
+        if !view.intersects(&data) {
+            return Vec::new();
+        }
+        let mut rect = view;
+        for axis in 0..2 {
+            rect.min[axis] = view.min[axis].max(data.min[axis]);
+            rect.max[axis] = view.max[axis].min(data.max[axis]).next_up();
+        }
+        loop {
+            let ids = self.tiles_for(z, &rect);
+            if !ids.is_empty() || z == 0 {
+                return ids;
+            }
+            z -= 1;
+        }
+    }
+
     /// Tiles of zoom `z` touching `rect`, nearest the middle of `rect` first, at most
     /// `MAX_VISIBLE_TILES`.
     pub fn tiles_for(&self, z: u8, rect: &BBox) -> Vec<TileId> {
@@ -94,7 +114,7 @@ impl TileSpace {
         };
         let (x0, y0) = (to(rect.min[0], 0), to(rect.min[1], 1));
         let (x1, y1) = (to_hi(rect.max[0], 0, x0), to_hi(rect.max[1], 1, y0));
-        if x1 < x0 || y1 < y0 || (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > 4096 {
+        if x1 < x0 || y1 < y0 || (x1 - x0 + 1).saturating_mul(y1 - y0 + 1) > MAX_VISIBLE_TILES as i64 {
             return Vec::new();
         }
         let (cx, cy) = ((x0 + x1) as f64 / 2.0, (y0 + y1) as f64 / 2.0);
@@ -103,7 +123,6 @@ impl TileSpace {
             let d = |t: &TileId| (t.x as f64 - cx).hypot(t.y as f64 - cy);
             d(a).total_cmp(&d(b)).then(a.cmp(b))
         });
-        v.truncate(MAX_VISIBLE_TILES);
         v
     }
 }
@@ -127,8 +146,6 @@ impl TileId {
 pub struct TileOpts {
     /// Simplification tolerance in tile px.
     pub detail_px: f64,
-    /// Algorithm.
-    pub simplify: Simplify,
     /// Points kept per tile.
     pub point_budget: usize,
     /// Drop sub-pixel polygons (accumulating their area).
@@ -144,7 +161,6 @@ impl TileOpts {
     pub fn from_style(t: &TilingOptions) -> TileOpts {
         TileOpts {
             detail_px: f64::from(t.detail_px),
-            simplify: t.simplify,
             point_budget: t.point_budget,
             drop_tiny: t.drop_tiny_polygons,
             keep_all: t.keep_every_feature,
@@ -157,7 +173,6 @@ impl TileOpts {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for v in [
             self.detail_px.to_bits(),
-            self.simplify as u64,
             self.point_budget as u64,
             u64::from(self.drop_tiny),
             u64::from(self.keep_all),
@@ -221,74 +236,17 @@ fn ring_area(r: &[Coord]) -> f64 {
     (a / 2.0).abs()
 }
 
-fn tri_area(a: Coord, b: Coord, c: Coord) -> f64 {
-    ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs() / 2.0
-}
-
-/// Visvalingam-Whyatt: repeatedly remove the vertex whose triangle with its neighbours has
-/// the smallest area, until every remaining triangle is at least `min_area`. Endpoints and
-/// at least `min_points` vertices are kept.
-pub fn visvalingam(pts: &[Coord], min_area: f64, min_points: usize) -> Vec<Coord> {
-    let n = pts.len();
-    if n <= min_points.max(2) || min_area <= 0.0 {
-        return pts.to_vec();
-    }
-    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
-    let mut next: Vec<usize> = (1..=n).collect();
-    let mut alive = vec![true; n];
-    let mut area = vec![f64::INFINITY; n];
-    // Min-heap on area by ordering the bits of the (non-negative) f64.
-    let mut heap = std::collections::BinaryHeap::new();
-    let push =
-        |heap: &mut std::collections::BinaryHeap<std::cmp::Reverse<(u64, usize)>>, a: f64, i: usize| {
-            heap.push(std::cmp::Reverse((a.to_bits(), i)));
-        };
-    for i in 1..n - 1 {
-        area[i] = tri_area(pts[i - 1], pts[i], pts[i + 1]);
-        push(&mut heap, area[i], i);
-    }
-    let mut count = n;
-    while let Some(std::cmp::Reverse((bits, i))) = heap.pop() {
-        if !alive[i] || f64::from_bits(bits) != area[i] {
-            continue; // stale entry
-        }
-        if area[i] >= min_area || count <= min_points {
-            break;
-        }
-        alive[i] = false;
-        count -= 1;
-        let (p, q) = (prev[i], next[i]);
-        next[p] = q;
-        prev[q] = p;
-        for j in [p, q] {
-            if j != 0 && j != n - 1 {
-                // Never let a neighbour's area drop below the one just removed: that keeps the
-                // removal order monotone, as in the original algorithm.
-                area[j] = tri_area(pts[prev[j]], pts[j], pts[next[j]]).max(area[i]);
-                push(&mut heap, area[j], j);
-            }
-        }
-    }
-    pts.iter().zip(alive).filter(|(_, a)| *a).map(|(p, _)| *p).collect()
-}
-
-/// Simplify one vertex list with `algo` at tolerance `tol` (world units), keeping at least
+/// Simplify one vertex list with Douglas-Peucker at tolerance `tol` (world units), keeping at least
 /// `min_points` vertices.
-pub(crate) fn simplify_path(pts: Vec<Coord>, algo: Simplify, tol: f64, min_points: usize) -> Vec<Coord> {
+pub(crate) fn simplify_path(pts: Vec<Coord>, tol: f64, min_points: usize) -> Vec<Coord> {
     if tol <= 0.0 || pts.len() <= min_points {
         return pts;
     }
-    match algo {
-        Simplify::Off => pts,
-        Simplify::Visvalingam => visvalingam(&pts, tol * tol, min_points),
-        Simplify::DouglasPeucker => {
-            let g = if min_points >= 4 { Geometry::Polygon(vec![pts]) } else { Geometry::LineString(pts) };
-            match simplify(&g, tol) {
-                Geometry::Polygon(mut r) => r.remove(0),
-                Geometry::LineString(l) => l,
-                _ => Vec::new(),
-            }
-        }
+    let g = if min_points >= 4 { Geometry::Polygon(vec![pts]) } else { Geometry::LineString(pts) };
+    match simplify(&g, tol) {
+        Geometry::Polygon(mut r) => r.remove(0),
+        Geometry::LineString(l) => l,
+        _ => Vec::new(),
     }
 }
 
@@ -371,7 +329,7 @@ pub fn build_tile(
     };
     let rect = [area.min[0], area.min[1], area.max[0], area.max[1]];
     let full_detail = o.keep_all || id.z >= o.max_zoom;
-    let tol = if full_detail || o.simplify == Simplify::Off { 0.0 } else { o.detail_px * pxw };
+    let tol = if full_detail { 0.0 } else { o.detail_px * pxw };
 
     let mut ids = Vec::new();
     index.query_into(&area, &mut ids);
@@ -379,7 +337,6 @@ pub fn build_tile(
     let mut shapes: Vec<(u32, Shape)> = Vec::new();
     let mut points: Vec<(u32, Coord)> = Vec::new();
     let mut tiny_accum = 0.0f64;
-    let mut present: Vec<u32> = Vec::new();
 
     for fid in ids {
         let f = &prep.features[fid as usize];
@@ -387,7 +344,6 @@ pub fn build_tile(
             continue;
         }
         stats.candidates += 1;
-        let before = (shapes.len(), points.len());
         // A feature that is sub-pixel and polygonal is a candidate for tiny-polygon reduction.
         let tiny_poly = o.drop_tiny
             && !full_detail
@@ -407,7 +363,7 @@ pub fn build_tile(
                 }
                 stats.vertices_in += l.len();
                 for piece in clip_polyline(l, &rect) {
-                    let piece = simplify_path(piece, o.simplify, tol, 2);
+                    let piece = simplify_path(piece, tol, 2);
                     if piece.len() >= 2 {
                         stats.vertices_out += piece.len();
                         shapes.push((fid, Shape::Line(piece)));
@@ -415,6 +371,9 @@ pub fn build_tile(
                 }
             }
             Part::Polygon(rings) => {
+                if rings.is_empty() {
+                    return;
+                }
                 if tiny_poly {
                     let a = ring_area(&rings[0]) / (pxw * pxw);
                     tiny_accum += a;
@@ -423,9 +382,6 @@ pub fn build_tile(
                         return;
                     }
                     tiny_accum -= 1.0;
-                }
-                if rings.is_empty() {
-                    return;
                 }
                 stats.vertices_in += rings.iter().map(Vec::len).sum::<usize>();
                 let mut out: Vec<Vec<Coord>> = Vec::with_capacity(rings.len());
@@ -437,7 +393,7 @@ pub fn build_tile(
                         }
                         continue;
                     }
-                    let simple = simplify_path(close(clipped), o.simplify, tol, 4);
+                    let simple = simplify_path(close(clipped), tol, 4);
                     // A hole that collapsed to a sliver is not worth drawing; a collapsed
                     // exterior is the whole polygon being sub-pixel.
                     if simple.len() < 4 || (i > 0 && tol > 0.0 && ring_area(&simple) < tol * tol) {
@@ -454,13 +410,10 @@ pub fn build_tile(
                 }
             }
         });
-        if (shapes.len(), points.len()) != before {
-            present.push(fid);
-        }
     }
 
     let n_points = points.len();
-    if !o.keep_all {
+    if !full_detail {
         points = thin_points(&points, &area, o.point_budget);
     }
     stats.dropped_thinned = n_points - points.len();
@@ -469,7 +422,6 @@ pub fn build_tile(
     kept.sort_unstable();
     kept.dedup();
     stats.kept = kept.len();
-    let _ = present;
     let bytes = 128
         + points.len() * 24
         + kept.len() * 4
@@ -606,7 +558,7 @@ pub struct TileDone {
 
 struct Queue {
     wanted: Vec<TileJob>,
-    in_flight: HashSet<TileKey>,
+    in_flight: HashSet<(u64, TileKey)>,
     shutdown: bool,
 }
 
@@ -655,7 +607,8 @@ impl TilePool {
             }
         }
         let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        q.wanted = jobs.into_iter().filter(|j| !q.in_flight.contains(&j.key)).collect();
+        q.wanted =
+            jobs.into_iter().filter(|j| !q.in_flight.contains(&(j.source.generation, j.key))).collect();
         drop(q);
         self.shared.wake.notify_all();
     }
@@ -685,10 +638,10 @@ fn worker(shared: Arc<Shared>) {
                 if q.shutdown {
                     return;
                 }
-                let pos = q.wanted.iter().position(|j| !q.in_flight.contains(&j.key));
+                let pos = q.wanted.iter().position(|j| !q.in_flight.contains(&(j.source.generation, j.key)));
                 if let Some(pos) = pos {
                     let job = q.wanted.remove(pos);
-                    q.in_flight.insert(job.key);
+                    q.in_flight.insert((job.source.generation, job.key));
                     break job;
                 }
                 q = shared.wake.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -697,7 +650,7 @@ fn worker(shared: Arc<Shared>) {
         let s = &job.source;
         let tile = build_tile(&s.prepared, &s.index, job.key.layer, &s.space, job.key.id, &job.opts);
         if let Ok(mut q) = shared.queue.lock() {
-            q.in_flight.remove(&job.key);
+            q.in_flight.remove(&(s.generation, job.key));
         }
         let done = TileDone { key: job.key, generation: s.generation, tile: Arc::new(tile) };
         if shared.results.send_blocking(done).is_err() {
@@ -736,6 +689,25 @@ mod tests {
 
     fn lonlat_poly(x0: f64, y0: f64, x1: f64, y1: f64) -> Geometry {
         Geometry::Polygon(vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]])
+    }
+
+    #[test]
+    fn wide_cover_coarsens_without_cutting_off_edges() {
+        let space = TileSpace::geographic();
+        let b = BBox { min: [0., 0.], max: [0.75, 0.5] };
+        let ids = space.cover(15, b, b);
+        assert!(ids.len() <= MAX_VISIBLE_TILES);
+        for p in [b.min, b.max, b.center()] {
+            assert_eq!(
+                ids.iter()
+                    .filter(|&&id| {
+                        let t = space.bounds(id);
+                        (0..2).all(|i| p[i] >= t.min[i] && p[i] < t.max[i])
+                    })
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -834,15 +806,13 @@ mod tests {
         let s = TileSpace::geographic();
         let id = TileId { z: 5, x: 16, y: 10 };
         let simple = build_tile(&p, &idx, 0, &s, id, &opts());
-        let full = build_tile(&p, &idx, 0, &s, id, &TileOpts { simplify: Simplify::Off, ..opts() });
+        let full = build_tile(&p, &idx, 0, &s, id, &TileOpts { detail_px: 0., ..opts() });
         assert!(
             simple.stats.vertices_out < full.stats.vertices_out / 10,
             "{:?} vs {:?}",
             simple.stats,
             full.stats
         );
-        let vw = build_tile(&p, &idx, 0, &s, id, &TileOpts { simplify: Simplify::Visvalingam, ..opts() });
-        assert!(vw.stats.vertices_out < full.stats.vertices_out / 10);
     }
 
     #[test]
@@ -898,6 +868,8 @@ mod tests {
         assert!(a.points.len() > 500, "thinning must not be absurdly aggressive: {}", a.points.len());
         assert_eq!(a.points, b.points);
         assert_eq!(a.stats.dropped_thinned + a.points.len(), a.stats.candidates);
+        let deep = build_tile(&p, &idx, 0, &s, id, &TileOpts { max_zoom: id.z, ..o.clone() });
+        assert_eq!(deep.points.len(), deep.stats.candidates);
         let all = build_tile(&p, &idx, 0, &s, id, &TileOpts { keep_all: true, ..o });
         assert_eq!(all.points.len(), all.stats.candidates);
     }
@@ -943,18 +915,6 @@ mod tests {
     }
 
     #[test]
-    fn visvalingam_keeps_endpoints_and_sharp_corners() {
-        let pts = vec![[0.0, 0.0], [1.0, 0.001], [2.0, 0.0], [3.0, 5.0], [4.0, 0.0]];
-        let v = visvalingam(&pts, 0.1, 2);
-        assert_eq!(v.first(), Some(&[0.0, 0.0]));
-        assert_eq!(v.last(), Some(&[4.0, 0.0]));
-        assert!(v.contains(&[3.0, 5.0]));
-        assert!(!v.contains(&[1.0, 0.001]));
-        assert_eq!(visvalingam(&pts, 0.0, 2), pts);
-        assert_eq!(visvalingam(&pts, 1e9, 4).len(), 4, "min_points is honoured");
-    }
-
-    #[test]
     fn thin_points_unit() {
         let area = BBox { min: [0.0, 0.0], max: [1.0, 1.0] };
         let pts: Vec<(u32, Coord)> =
@@ -995,7 +955,7 @@ mod tests {
         let a = opts();
         for b in [
             TileOpts { detail_px: 1.0, ..opts() },
-            TileOpts { simplify: Simplify::Off, ..opts() },
+            TileOpts { detail_px: 0., ..opts() },
             TileOpts { point_budget: 5, ..opts() },
             TileOpts { drop_tiny: false, ..opts() },
             TileOpts { keep_all: true, ..opts() },

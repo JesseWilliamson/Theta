@@ -6,12 +6,12 @@
 //! to dots, and rings are clipped to the viewport so `f32` tessellation stays accurate.
 
 use crate::camera::Transform;
-use crate::clip::{P, Rect, all_inside, all_outside, clip_polyline, clip_ring, earclip};
+use crate::clip::{P, Rect, all_inside, all_outside, clip_polyline, clip_ring};
 use crate::core::{Core, grid_spec};
 use crate::palette::{Hsl, layer_color};
 use crate::style::LayerKind;
 
-use crate::world::{Mode, Part, WorldFeature, for_each_part};
+use crate::world::{Mode, Part, for_each_part};
 use gpui_kit::{
     App, Background, BorderStyle, Bounds, ContentMask, Corners, Hsla, Path, PathBuilder, Pixels, Point,
     SharedString, TextAlign, TextRun, Window, fill, hsla, point, px, quad, size,
@@ -42,12 +42,8 @@ const STROKE_BATCH: usize = 1_500;
 const FILL_LIMIT: usize = 20_000;
 /// Clip margin in pixels around the viewport.
 pub(crate) const MARGIN: f64 = 24.0;
-/// Polygons whose extent is below this many pixels are drawn compactly (fill only).
-const COMPACT_PX: f64 = 12.0;
 /// Half the side of the smallest marker a polygon is drawn as, in pixels.
 pub(crate) const MIN_POLY_HALF: f64 = 3.0;
-/// Up to this many collapsed polygons get an outlined marker each; more are merged into one mesh.
-const OUTLINED_SMALL_LIMIT: usize = 2_000;
 
 pub(crate) fn to_hsla(c: Hsl, a: f32) -> Hsla {
     hsla(c.h, c.s, c.l, a)
@@ -301,14 +297,12 @@ pub fn paint_map(
         let mut markers = std::mem::take(&mut core.drawn_markers);
         markers.clear();
         crate::scene_layers::paint_aggregates(core, &cx, sz, window, app, &mut markers);
-        crate::scene_layers::paint_tiled(core, &cx, sz, window, app, &mut markers);
-        paint_features(core, &cx, sz, window, &mut markers);
+        crate::scene_layers::paint_tiled(core, &cx, sz, window, &mut markers);
         sort_markers(&mut markers);
         paint_markers(core, &cx, &markers, window);
         core.drawn_markers = markers;
         crate::scene_extra::paint_arcs(core, &cx, sz, window);
         crate::scene_extra::paint_labels(core, &cx, sz, window, app);
-        crate::scene_layers::paint_boundaries(core, &cx, window, app);
         paint_measure(core, &cx, window);
         core.camera = next;
     });
@@ -445,7 +439,7 @@ impl Meshes {
     }
 }
 
-/// Screen-space de-duplication of dense points: at most one square per `CELL` px cell per
+/// Screen-space de-duplication of dense points: at most one square per grid cell per
 /// layer, since squares closer than that are indistinguishable anyway.
 pub(crate) struct CellGrid {
     w: usize,
@@ -454,13 +448,7 @@ pub(crate) struct CellGrid {
     layers: Vec<Vec<u8>>,
 }
 
-const CELL: f64 = 2.0;
-
 impl CellGrid {
-    pub(crate) fn new(sz: [f64; 2], layers: usize) -> Self {
-        Self::with_cell(sz, layers, CELL)
-    }
-
     /// A grid of `cell` px cells (coarser when there are very many points to draw).
     pub(crate) fn with_cell(sz: [f64; 2], layers: usize, cell: f64) -> Self {
         let (w, h) = ((sz[0] / cell).ceil() as usize + 1, (sz[1] / cell).ceil() as usize + 1);
@@ -521,303 +509,6 @@ fn paint_markers(core: &Core, cx: &Cx, markers: &[(usize, Coord)], window: &mut 
     }
 }
 
-fn paint_features(
-    core: &mut Core,
-    cx: &Cx,
-    sz: [f64; 2],
-    window: &mut Window,
-    markers: &mut Vec<(usize, Coord)>,
-) {
-    let dark = cx.colors.dark;
-    let layers = core.ls.n_slots.max(1);
-    let level = cx.t.lod_level();
-    let queries = core.copy_queries(&cx.t, sz, MARGIN);
-    let info = SlotInfo::new(core);
-    let slot_col = |s: usize| info.color(s);
-    // Layers drawn by the tiler or as aggregates are not painted here.
-    let legacy: Vec<bool> = (0..core.layers.len())
-        .map(|l| !core.is_tiled(l) && !core.kind(l).is_aggregate() && !core.kind(l).is_overlay())
-        .collect();
-    let is_legacy = |l: usize| legacy.get(l).copied().unwrap_or(true);
-    // Nothing to do (and no 500,000-id index walk to throw away) when every visible layer is
-    // drawn by the tiler or as an aggregate.
-    if !core.layers.iter().enumerate().any(|(l, ly)| ly.visible && is_legacy(l)) {
-        return;
-    }
-    let mut buf: Vec<P> = Vec::new();
-    let mut ids: Vec<u32> = Vec::new();
-    let scale = cx.t.scale[0].abs();
-    // Features collapse to a dot below this on-screen size: nothing else would be visible.
-    let tiny =
-        |f: &WorldFeature| f.bbox.width() * scale < 2.0 && f.bbox.height() * scale < 2.0 && !f.kinds.points;
-    // Polygons this small show no shape: a filled box of their extent is enough and skips
-    // tessellation, which is the dominant per-polygon cost.
-    let small_poly = |f: &WorldFeature| f.bbox.width() * scale < 4.0 && f.bbox.height() * scale < 4.0;
-
-    // Cull every world copy first so the circle-vs-square decision sees the whole picture
-    // (otherwise a sparse edge copy would draw circles beside a dense squares-only centre).
-    let mut copies: Vec<(f64, Vec<usize>)> = Vec::new();
-    for (k, q) in &queries {
-        let k = *k;
-        core.index.query_into(q, &mut ids);
-        let visible: Vec<usize> = ids
-            .iter()
-            .map(|i| *i as usize)
-            .filter(|i| {
-                let f = &core.prepared.features[*i];
-                core.layer_visible(f) && is_legacy(f.layer)
-            })
-            .collect();
-        if !visible.is_empty() {
-            copies.push((k, visible));
-        }
-    }
-    let n_points: usize = copies
-        .iter()
-        .flat_map(|(_, v)| v.iter())
-        .map(|i| &core.prepared.features[*i])
-        .filter(|f| f.kinds.points || core.kind(f.layer) == LayerKind::Points)
-        .map(|f| if f.kinds.points { f.vertices } else { 1 })
-        .sum();
-    let squares = n_points > CIRCLE_LIMIT;
-    let few_small = copies
-        .iter()
-        .flat_map(|(_, v)| v.iter())
-        .map(|i| &core.prepared.features[*i])
-        .filter(|f| f.kinds.polygons && core.kind(f.layer) == LayerKind::Auto && small_poly(f))
-        .count()
-        <= OUTLINED_SMALL_LIMIT;
-    let mut cells = squares.then(|| CellGrid::new(sz, layers));
-    let mut dot_cells = CellGrid::new(sz, layers);
-
-    for (k, visible) in &copies {
-        let k = *k;
-        let mut dots: Vec<(P, usize)> = Vec::new();
-
-        // Pass 1: polygons.
-        let mut outlines = Strokes::new(info.widths(core, 0.0));
-        let mut fills = Meshes::new(layers);
-        let mut box_mesh = Meshes::new(layers);
-        for &id in visible {
-            let f = &core.prepared.features[id];
-            if !f.kinds.polygons || core.kind(f.layer) != LayerKind::Auto {
-                continue;
-            }
-            let slot = core.slot(id);
-            let (fill_a, op) = info.fill_alpha(core, f.layer);
-            if small_poly(f) {
-                let Some(c) = cx.project([f.bbox.center()[0] + k, f.bbox.center()[1]]) else { continue };
-                if c[0] > -8.0 && c[0] < sz[0] + 8.0 && c[1] > -8.0 && c[1] < sz[1] + 8.0 {
-                    // Never smaller than a point marker: at the zoom that fits a world-wide result a
-                    // 10 km zone is a fraction of a pixel and must still be seen and told from the sea.
-                    let (hw, hh) = (
-                        (f.bbox.width() * scale / 2.0).max(MIN_POLY_HALF) as f32,
-                        (f.bbox.height() * scale / 2.0).max(MIN_POLY_HALF) as f32,
-                    );
-                    if few_small {
-                        let b = Bounds {
-                            origin: cx.pt([c[0] - hw as f64, c[1] - hh as f64]),
-                            size: size(px(hw * 2.0), px(hh * 2.0)),
-                        };
-                        let r = Corners::all(px(1.5));
-                        let rim = hsla(0.0, 0.0, 1.0, 0.9);
-                        window.paint_quad(quad(
-                            b,
-                            r,
-                            slot_col(slot).opacity(0.85 * op),
-                            px(1.0),
-                            rim,
-                            BorderStyle::default(),
-                        ));
-                    } else {
-                        box_mesh.slot(slot).rect(cx.pt(c), hw, hh, slot_col(slot).opacity(0.85 * op), window);
-                    }
-                }
-                continue;
-            }
-            let vertices = f.vertices;
-            let compact = f.bbox.width() * scale < COMPACT_PX && f.bbox.height() * scale < COMPACT_PX;
-            let geom = core.lod.pick(level, id, &core.prepared.features[id].geom, vertices);
-            let color = slot_col(slot);
-            for_each_part(&geom, &mut |part| {
-                if let Part::Polygon(rings) = part {
-                    let rings = polygon_rings(cx, k, rings, &mut buf);
-                    if compact
-                        && let Some(ext) = rings.first()
-                        && let Some(tris) = earclip(ext)
-                    {
-                        // Small polygon: triangulate ourselves, no outline (it would cover
-                        // most of the shape) and skip the general tessellator.
-                        let m = box_mesh.slot(slot);
-                        let c = color.opacity(0.6 * op);
-                        for t in tris {
-                            m.triangle(cx.pt(ext[t[0]]), cx.pt(ext[t[1]]), cx.pt(ext[t[2]]), c, window);
-                        }
-                        return;
-                    }
-                    if fill_a > 0.0
-                        && let Some(path) = fill_path(cx, &rings)
-                    {
-                        fills.slot(slot).append(path, color.opacity(fill_a), window);
-                    }
-                    for r in &rings {
-                        outlines.add(cx, slot, r, true, color.opacity(op.max(0.3)), window);
-                    }
-                }
-            });
-        }
-        fills.flush(|s| slot_col(s).opacity(info.fill_alpha_slot(core, s)), window);
-        box_mesh.flush(|s| slot_col(s).opacity(0.85 * info.opacity_slot(core, s)), window);
-        outlines.flush(|s| slot_col(s).opacity(info.opacity_slot(core, s).max(0.3)), window);
-
-        // Pass 2: lines.
-        let mut lines = Strokes::new(info.widths(core, 0.5));
-        for &id in visible {
-            let f = &core.prepared.features[id];
-            if !f.kinds.lines || !matches!(core.kind(f.layer), LayerKind::Auto | LayerKind::Lines) {
-                continue;
-            }
-            let slot = core.slot(id);
-            if tiny(f) {
-                if let Some(p) = cx.project([f.bbox.center()[0] + k, f.bbox.center()[1]]) {
-                    dots.push((p, slot));
-                }
-                continue;
-            }
-            let vertices = f.vertices;
-            let op = core.style(f.layer).opacity;
-            let geom = core.lod.pick(level, id, &core.prepared.features[id].geom, vertices);
-            // A width-by-column line is stroked on its own: the batches share one width per colour.
-            let own_width = (core.kind(f.layer) == LayerKind::Lines
-                && core.style(f.layer).lines.width_by.is_some())
-            .then(|| core.ls.width_of[id]);
-            for_each_part(&geom, &mut |part| {
-                if let Part::Line(l) = part {
-                    for piece in line_pieces(cx, k, l, &mut buf) {
-                        match own_width {
-                            Some(w) => stroke_path(cx, &piece, false, w, slot_col(slot).opacity(op), window),
-                            None => lines.add(cx, slot, &piece, false, slot_col(slot).opacity(op), window),
-                        }
-                    }
-                }
-            });
-        }
-        lines.flush(|s| slot_col(s).opacity(info.opacity_slot(core, s)), window);
-
-        // Pass 3: points and collapsed features.
-        let outline = hsla(0.0, 0.0, 1.0, 0.95);
-        let inside = |c: P| c[0] >= -8.0 && c[0] <= sz[0] + 8.0 && c[1] >= -8.0 && c[1] <= sz[1] + 8.0;
-        let mut squares_mesh = Meshes::new(layers);
-        for &id in visible {
-            let f = &core.prepared.features[id];
-            let scatter = core.kind(f.layer) == LayerKind::Points;
-            if (!f.kinds.points && !scatter) || core.kind(f.layer) == LayerKind::Lines {
-                continue;
-            }
-            let slot = core.slot(id);
-            let op = core.style(f.layer).opacity;
-            let color = slot_col(slot).opacity(op);
-            let r = core.ls.radius_of[id];
-            let sized = core.style(f.layer).points.radius_by.is_some();
-            let mut draw = |c: Coord| {
-                let Some(s) = cx.project([c[0] + k, c[1]]) else { return };
-                if !inside(s) {
-                    return;
-                }
-                match cells.as_mut() {
-                    Some(cells) => {
-                        if cells.claim(f.layer, s) {
-                            squares_mesh.slot(slot).square(
-                                cx.pt(s),
-                                square_half(r, sized, cells.cell()),
-                                color,
-                                window,
-                            );
-                        }
-                    }
-                    None => markers.push((id, s)),
-                }
-            };
-            if f.kinds.points && !f.kinds.lines && !f.kinds.polygons {
-                for_each_part(&f.geom, &mut |part| {
-                    if let Part::Point(c) = part {
-                        draw(c);
-                    }
-                });
-            } else if scatter {
-                draw(f.bbox.center());
-            } else {
-                for_each_part(&f.geom, &mut |part| {
-                    if let Part::Point(c) = part {
-                        draw(c);
-                    }
-                });
-            }
-        }
-        // At world scale a short route can be smaller than a pixel.
-        // Keep sparse results visible without expanding dense batches.
-        let sparse = dots.len() <= OUTLINED_SMALL_LIMIT;
-        for (s, slot) in dots {
-            if inside(s) && dot_cells.claim(slot, s) {
-                if sparse {
-                    circle(
-                        cx,
-                        s,
-                        3.5,
-                        slot_col(slot).opacity(info.opacity_slot(core, slot)),
-                        1.,
-                        outline,
-                        window,
-                    );
-                } else {
-                    squares_mesh.slot(slot).square(cx.pt(s), 1.5, slot_col(slot), window);
-                }
-            }
-        }
-        squares_mesh.flush(|s| slot_col(s).opacity(info.opacity_slot(core, s)), window);
-
-        // Highlights go on top of everything of this copy.
-        for &id in visible {
-            let f = &core.prepared.features[id];
-            let (hover, selected) = is_highlight(core, id);
-            if !(hover || selected)
-                || ((f.kinds.points || core.kind(f.layer) == LayerKind::Points) && !squares)
-            {
-                continue;
-            }
-            let style = if selected {
-                Style {
-                    color: cx.colors.accent,
-                    fill_alpha: 0.3,
-                    outline: 2.5,
-                    line: 3.5,
-                    radius: 7.5,
-                    halo: Some(cx.colors.accent.opacity(0.4)),
-                }
-            } else {
-                Style {
-                    color: to_hsla(layer_color(f.layer, dark).brighter(), 1.0),
-                    fill_alpha: 0.38,
-                    outline: 2.5,
-                    line: 3.5,
-                    radius: 6.5,
-                    halo: None,
-                }
-            };
-            if tiny(f) && core.kind(f.layer) != LayerKind::Points {
-                let [x, y] = f.bbox.center();
-                if let Some(p) = cx.project([x + k, y]) {
-                    circle(cx, p, style.radius, style.color, 1.5, outline, window);
-                }
-                continue;
-            }
-            let vertices = f.vertices;
-            let geom = core.lod.pick(level, id, &core.prepared.features[id].geom, vertices);
-            paint_single(cx, k, &geom, &style, sz, &mut buf, window);
-        }
-    }
-}
-
 /// Colours and per-layer drawing parameters of every slot, captured once per frame.
 pub(crate) struct SlotInfo {
     rgb: Vec<[u8; 3]>,
@@ -849,16 +540,6 @@ impl SlotInfo {
 
     pub(crate) fn layer_of(&self, slot: usize) -> usize {
         self.layer[slot.min(self.layer.len() - 1)]
-    }
-
-    pub(crate) fn opacity_slot(&self, core: &Core, slot: usize) -> f32 {
-        core.style(self.layer_of(slot)).opacity
-    }
-
-    /// Fill alpha of a slot: translucent by default, stronger when colour carries data.
-    pub(crate) fn fill_alpha_slot(&self, core: &Core, slot: usize) -> f32 {
-        let l = self.layer_of(slot);
-        fill_alpha(core, l)
     }
 
     /// `(fill alpha, opacity)` of layer `l`.

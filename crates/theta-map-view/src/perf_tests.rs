@@ -198,20 +198,7 @@ fn perf_complex_polygons() {
     let space = TileSpace::geographic();
     for (name, o) in [
         ("simplification on (Douglas-Peucker 0.6 px)", TileOpts::from_style(&TilingOptions::default())),
-        (
-            "simplification on (Visvalingam 0.6 px)",
-            TileOpts {
-                simplify: crate::style::Simplify::Visvalingam,
-                ..TileOpts::from_style(&TilingOptions::default())
-            },
-        ),
-        (
-            "simplification off",
-            TileOpts {
-                simplify: crate::style::Simplify::Off,
-                ..TileOpts::from_style(&TilingOptions::default())
-            },
-        ),
+        ("simplification off", TileOpts { detail_px: 0., ..TileOpts::from_style(&TilingOptions::default()) }),
     ] {
         for z in [2u8, 5] {
             let ids = space.tiles_for(z, &crate::style::tests_rect());

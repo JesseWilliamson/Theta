@@ -950,6 +950,17 @@ mod tests {
         c.set_features(vec![MapLayer::new("geom", vec![])], features);
         c.camera.set_size(size);
         c.camera = Camera::fit(c.prepared.mode, c.prepared.bbox, size);
+        // Hit testing uses membership of the tiles painted in the previous frame.
+        if let (Some(src), Some(b)) = (&c.ls.tile_source, c.prepared.bbox) {
+            let opts = crate::tiler::TileOpts {
+                keep_all: true,
+                ..crate::tiler::TileOpts::from_style(&c.style(0).tiling)
+            };
+            for id in src.space.cover(0, b, b) {
+                let tile = crate::tiler::build_tile(&src.prepared, &src.index, 0, &src.space, id, &opts);
+                c.ls.drawn.push((0, Arc::new(tile)));
+            }
+        }
         c
     }
 

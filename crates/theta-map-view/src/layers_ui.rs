@@ -9,7 +9,7 @@ use crate::layer_rows::{
     Adjust, Change, Ctl, Layout, PanelInfo, Row, SWATCHES, Sect, cycle, move_cursor, style_rows, thousands,
 };
 use crate::panel::{MapPanel, Theme, muted_text};
-use crate::style::{ColorSpec, LayerKind, LayerStyle, tiling_enabled};
+use crate::style::{ColorSpec, LayerKind, LayerStyle};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, IndentInline, Input, InputEvent, InputState, OutdentInline};
@@ -206,9 +206,9 @@ impl MapPanel {
                 .filter(|(i, _)| *i != sel)
                 .map(|(_, l)| l.name.clone())
                 .collect(),
+            point_count: rt.map_or(0, |r| r.point_count),
             geometry: rt.map(|r| r.kinds).unwrap_or_default(),
             has_names: rt.is_some_and(|r| r.has_names),
-            tiled: rt.is_some_and(|r| tiling_enabled(&style.tiling, r.features, r.vertices)),
         };
         (style_rows(style, &info), sel, n)
     }

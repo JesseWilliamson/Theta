@@ -7,7 +7,7 @@ use crate::agg::{
 use crate::camera::Transform;
 use crate::core::Core;
 use crate::layers::{ColStat, Coloring, Legend, bins_legend, color_layer, default_rgb, heat_legend, radii};
-use crate::style::{LayerKind, LayerStyle, MapDefaults, tiling_enabled};
+use crate::style::{LayerKind, LayerStyle, MapDefaults};
 use crate::tiler::{CACHE_BYTES, Tile, TileCache, TileDone, TileKey, TilePool, TileSource, TileSpace};
 use crate::world::Mode;
 use gpui_kit::RenderImage;
@@ -20,20 +20,15 @@ static DEFAULT_STYLE: LazyLock<LayerStyle> = LazyLock::new(LayerStyle::default);
 /// Per-layer facts derived from the data and the style.
 #[derive(Clone, Debug, Default)]
 pub struct LayerRt {
-    /// Features in the layer.
-    pub features: usize,
-    /// Vertices in the layer.
-    pub vertices: usize,
     /// Only point geometry.
     pub only_points: bool,
+    pub point_count: usize,
     pub kinds: crate::world::Kinds,
     pub has_names: bool,
     /// The colour classes.
     pub coloring: Coloring,
     /// First slot of the layer (slot = base + class).
     pub base_slot: usize,
-    /// Drawn from the tile pyramid.
-    pub tiled: bool,
 }
 
 /// The latest aggregation result of a layer and what it was computed for.
@@ -113,8 +108,6 @@ pub struct LayerState {
     pub retired: Vec<Arc<RenderImage>>,
     /// Counters.
     pub perf: Perf,
-    /// Debug overlay: screen rectangle `[x0, y0, x1, y1]` and label of each exact tile drawn.
-    pub overlay: Vec<([f64; 4], String)>,
     /// Tiles requested but not yet built for the current view.
     pub tiles_missing: usize,
     /// Stroke width per prepared feature (Lines and Arcs).
@@ -154,7 +147,6 @@ impl Default for LayerState {
             dark: true,
             retired: Vec::new(),
             perf: Perf::default(),
-            overlay: Vec::new(),
             tiles_missing: 0,
             width_of: Vec::new(),
             arcs: HashMap::new(),
@@ -179,7 +171,7 @@ impl Core {
 
     /// Whether `layer` is drawn from the tile pyramid.
     pub fn is_tiled(&self, layer: usize) -> bool {
-        self.ls.rt.get(layer).is_some_and(|r| r.tiled)
+        self.kind(layer).can_tile()
     }
 
     /// The colour slot of prepared feature `id`.
@@ -276,14 +268,16 @@ impl Core {
     pub fn apply_styles(&mut self) {
         let n = self.prepared.features.len();
         let nl = self.layers.len();
+        let mut point_counts = vec![0; nl];
         let mut feats = vec![0usize; nl];
-        let mut verts = vec![0usize; nl];
         let mut geometry = vec![crate::world::Kinds::default(); nl];
         let mut names = vec![false; nl];
         for f in self.prepared.features.iter() {
             if f.layer < nl {
                 feats[f.layer] += 1;
-                verts[f.layer] += f.vertices;
+                if f.kinds.points {
+                    point_counts[f.layer] += f.vertices;
+                }
                 let k = &mut geometry[f.layer];
                 k.points |= f.kinds.points;
                 k.lines |= f.kinds.lines;
@@ -327,16 +321,13 @@ impl Core {
                 &mut self.ls.width_of,
             );
             let slots = coloring.colors.len().max(1);
-            let tiled = st.kind.can_tile() && tiling_enabled(&st.tiling, feats[li], verts[li]);
             rt.push(LayerRt {
-                features: feats[li],
-                vertices: verts[li],
+                point_count: point_counts[li],
                 only_points,
                 kinds,
                 has_names: names[li],
                 coloring,
                 base_slot: base,
-                tiled,
             });
             base += slots;
         }
@@ -379,6 +370,7 @@ impl Core {
         if d.generation != self.ls.generation {
             return false;
         }
+        debug_assert_eq!(d.tile.stats.kept, d.tile.ids.len());
         self.ls.perf.tiles_built += 1;
         self.ls.tiles.insert(d.key, d.tile);
         true

@@ -1,5 +1,5 @@
 //! Painting of the layer kinds beyond Auto: tiled geometry, heatmaps, hexagon/grid bins,
-//! clusters and the tile-boundary debug overlay.
+//! and clusters.
 
 use crate::agg::{AggView, HeatTarget, cluster_radius, hex_corners};
 use crate::core::Core;
@@ -10,9 +10,7 @@ use crate::scene::{
 };
 use crate::style::LayerKind;
 use crate::tiler::{Shape, Tile, TileId, TileJob, TileKey, TileOpts};
-use gpui_kit::{
-    App, BorderStyle, Bounds, ContentMask, Corners, Hsla, Window, fill, hsla, point, px, quad, size,
-};
+use gpui_kit::{App, Bounds, ContentMask, Corners, Hsla, Window, hsla, px, size};
 use std::collections::HashSet;
 use std::sync::Arc;
 use theta_geo::{BBox, Coord};
@@ -206,11 +204,9 @@ pub fn paint_tiled(
     cx: &Cx,
     sz: [f64; 2],
     window: &mut Window,
-    app: &mut App,
     markers: &mut Vec<(usize, Coord)>,
 ) {
     core.ls.drawn.clear();
-    core.ls.overlay.clear();
     let Some(src) = core.ls.tile_source.clone() else { return };
     let queries = core.copy_queries(&cx.t, sz, MARGIN);
     let info = SlotInfo::new(core);
@@ -229,22 +225,17 @@ pub fn paint_tiled(
         }
         let st = core.style(layer);
         let opts = TileOpts::from_style(&st.tiling);
-        let mut z = src.space.zoom_for(cx.t.scale[0].abs(), opts.max_zoom);
-        if projected(cx) {
-            let b = cx.surface.map_or_else(|| cx.t.world_rect(sz, MARGIN), |s| s.bounds());
-            while z > 0 && b.width() * b.height() * 4f64.powi(i32::from(z)) > 128.0 {
-                z -= 1;
-            }
-        }
-        let mut vis: Vec<(f64, TileId)> = Vec::new();
-        for (k, rect) in &queries {
-            // The query rectangle is in data space of that copy already (see `copy_queries`).
-            for id in src.space.tiles_for(z, rect) {
-                if cx.surface.is_none() || !vis.iter().any(|(_, seen)| *seen == id) {
-                    vis.push((*k, id));
-                }
-            }
-        }
+        let Some(data) = src.prepared.bbox else { continue };
+        let z = src.space.zoom_for(core.camera.transform().scale[0], opts.max_zoom);
+        let vis: Vec<_> = if cx.surface.is_some() {
+            // Globe projection wraps longitude itself, so each tile has one owner.
+            src.space.cover(z, data, data).into_iter().map(|id| (0., id)).collect()
+        } else {
+            queries
+                .iter()
+                .flat_map(|&(k, rect)| src.space.cover(z, rect, data).into_iter().map(move |id| (k, id)))
+                .collect()
+        };
         let opts_key = opts.key();
         for (_, id) in &vis {
             let key = TileKey { layer, opts: opts_key, id: *id };
@@ -266,13 +257,14 @@ pub fn paint_tiled(
                             })
                             .count();
                     }
-                    for up in [3u8, 2] {
-                        if let Some((a, _)) = id.ancestor(up) {
-                            let ak = TileKey { layer, opts: opts_key, id: a };
-                            if !core.ls.tiles.contains(&ak) && queued.insert(ak) {
-                                coarse.push(TileJob { key: ak, source: src.clone(), opts: opts.clone() });
-                                plan.push(ak);
-                            }
+                    if src.prepared.features.len() > 20_000
+                        && vis.len() > 4
+                        && let Some((a, _)) = id.ancestor(2)
+                    {
+                        let ak = TileKey { layer, opts: opts_key, id: a };
+                        if !core.ls.tiles.contains(&ak) && queued.insert(ak) {
+                            coarse.push(TileJob { key: ak, source: src.clone(), opts: opts.clone() });
+                            plan.push(ak);
                         }
                     }
                     if queued.insert(key) {
@@ -297,7 +289,6 @@ pub fn paint_tiled(
     let mut cells = CellGrid::with_cell(sz, core.ls.n_slots.max(1), cell);
     let mut buf: Vec<[f64; 2]> = Vec::new();
     for (layer, opts, vis) in layer_tiles {
-        let st = core.style(layer).clone();
         let opts_key = opts.key();
         for (k, id) in vis {
             let b = src.space.bounds(id);
@@ -316,22 +307,6 @@ pub fn paint_tiled(
             };
             let Some(tile) = tile else { continue };
             core.ls.drawn.push((layer, tile.clone()));
-            if st.tiling.show_boundaries {
-                let s = tile.stats;
-                let label = if exact {
-                    format!(
-                        "{}/{}/{}  kept {}  dropped {}",
-                        id.z,
-                        id.x,
-                        id.y,
-                        s.kept,
-                        s.dropped_tiny + s.dropped_thinned
-                    )
-                } else {
-                    format!("{}/{}/{}  building\u{2026}", id.z, id.x, id.y)
-                };
-                core.ls.overlay.push((rect, label));
-            }
             let mask = Bounds {
                 origin: cx.pt([rect[0], rect[1]]),
                 size: size(px((rect[2] - rect[0]) as f32), px((rect[3] - rect[1]) as f32)),
@@ -368,7 +343,6 @@ pub fn paint_tiled(
         }
     }
     crate::scene::paint_tiled_highlights(core, cx, sz, squares, window);
-    let _ = app;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -406,7 +380,8 @@ fn draw_tile(
             let col = info.color(slot);
             match shape {
                 Shape::Poly(_) if st.kind == LayerKind::Lines => {}
-                Shape::Poly(rings) => {
+                Shape::Poly(original) => {
+                    let rings = original;
                     let clipped;
                     let rings = if projected(cx) {
                         let rect = [own.min[0], own.min[1], own.max[0], own.max[1]];
@@ -428,13 +403,39 @@ fn draw_tile(
                         boxes.slot(slot).square(cx.pt(c), half, col.opacity(0.85 * op), window);
                         continue;
                     }
-                    if fill_a > 0.0
-                        && let Some(path) = fill_path(cx, &rings)
-                    {
-                        fills.slot(slot).append(path, col.opacity(fill_a), window);
+                    if fill_a > 0.0 {
+                        let color = col.opacity(fill_a);
+                        if rings.len() == 1
+                            && let Some(tris) = crate::clip::earclip(ext)
+                        {
+                            for [a, b, c] in tris {
+                                fills.slot(slot).triangle(
+                                    cx.pt(ext[a]),
+                                    cx.pt(ext[b]),
+                                    cx.pt(ext[c]),
+                                    color,
+                                    window,
+                                );
+                            }
+                        } else if let Some(path) = fill_path(cx, &rings) {
+                            fills.slot(slot).append(path, color, window);
+                        }
                     }
-                    for r in &rings {
-                        outlines.add(cx, slot, r, true, col.opacity(op.max(0.3)), window);
+                    let edge = col.opacity(op.max(0.3));
+                    if projected(cx) {
+                        // Clip strokes as lines so closing a fill never creates a tile-border stroke.
+                        let rect = [own.min[0], own.min[1], own.max[0], own.max[1]];
+                        for ring in original {
+                            for path in crate::clip::clip_polyline(ring, &rect) {
+                                for piece in line_pieces(cx, k, &path, buf) {
+                                    outlines.add(cx, slot, &piece, false, edge, window);
+                                }
+                            }
+                        }
+                    } else {
+                        for r in &rings {
+                            outlines.add(cx, slot, r, true, edge, window);
+                        }
                     }
                 }
                 Shape::Line(l) => {
@@ -554,44 +555,4 @@ fn marker(
     } else {
         markers.push((id, s));
     }
-}
-
-/// The tile-boundary debug overlay: an outline and a label for each tile drawn.
-pub fn paint_boundaries(core: &Core, cx: &Cx, window: &mut Window, app: &mut App) {
-    if core.ls.overlay.is_empty() {
-        return;
-    }
-    let line = cx.colors.accent.opacity(0.85);
-    let ink = cx.colors.fg;
-    let halo = cx.colors.bg.opacity(0.8);
-    for (r, label) in &core.ls.overlay {
-        if projected(cx) {
-            let ring = vec![[r[0], r[1]], [r[2], r[1]], [r[2], r[3]], [r[0], r[3]], [r[0], r[1]]];
-            for piece in line_pieces(cx, 0.0, &ring, &mut Vec::new()) {
-                stroke_path(cx, &piece, false, 1.0, line, window);
-            }
-            if let Some(p) = cx.project([(r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5]) {
-                paint_text(window, app, label, cx.pt(p), 10.0, ink, true);
-            }
-            continue;
-        }
-        let (w, h) = (r[2] - r[0], r[3] - r[1]);
-        let edge = |x: f64, y: f64, w: f64, h: f64, window: &mut Window| {
-            let b = Bounds { origin: cx.pt([x, y]), size: size(px(w as f32), px(h as f32)) };
-            window.paint_quad(fill(b, line));
-        };
-        edge(r[0], r[1], w, 1.0, window);
-        edge(r[0], r[3] - 1.0, w, 1.0, window);
-        edge(r[0], r[1], 1.0, h, window);
-        edge(r[2] - 1.0, r[1], 1.0, h, window);
-        if w > 90.0 && h > 24.0 {
-            let b = Bounds {
-                origin: cx.pt([r[0] + 4.0, r[1] + 4.0]),
-                size: size(px((label.chars().count() as f32 * 6.0 + 8.0).min(w as f32 - 8.0)), px(16.0)),
-            };
-            window.paint_quad(quad(b, Corners::all(px(3.0)), halo, px(0.0), halo, BorderStyle::default()));
-            paint_text(window, app, label, cx.pt([r[0] + 8.0, r[1] + 5.0]), 10.0, ink, false);
-        }
-    }
-    let _ = point(px(0.0), px(0.0));
 }

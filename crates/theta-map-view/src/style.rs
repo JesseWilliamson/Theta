@@ -78,7 +78,7 @@ impl LayerKind {
         }
     }
 
-    /// Kinds painted on top of the features by their own pass (not by the legacy painter or the tiles).
+    /// Kinds painted on top of the features by their own pass.
     pub fn is_overlay(self) -> bool {
         matches!(self, LayerKind::Arcs | LayerKind::Labels)
     }
@@ -277,58 +277,11 @@ pub struct ClusterOptions {
     pub radius_px: f32,
 }
 
-/// Which simplification the tiler applies to lines and polygons.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Simplify {
-    /// Keep every vertex.
-    Off,
-    /// Douglas-Peucker: keeps the shape within the tolerance of the original.
-    #[default]
-    DouglasPeucker,
-    /// Visvalingam-Whyatt: removes the least significant corners first; smoother.
-    Visvalingam,
-}
-
-impl Simplify {
-    /// Every choice, in menu order.
-    pub const ALL: [Simplify; 3] = [Simplify::DouglasPeucker, Simplify::Visvalingam, Simplify::Off];
-
-    /// Menu label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Simplify::Off => "Off",
-            Simplify::DouglasPeucker => "Douglas-Peucker",
-            Simplify::Visvalingam => "Visvalingam-Whyatt",
-        }
-    }
-}
-
-/// Whether a layer is drawn from a tile pyramid.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TilingMode {
-    /// Tiles when the layer is large (see [`LARGE_FEATURES`] and [`LARGE_VERTICES`]).
-    #[default]
-    Auto,
-    /// Always tiles.
-    On,
-    /// Never tiles: every visible feature is drawn from the full-detail data.
-    Off,
-}
-
-/// Auto tiling starts above this many features in the layer...
-pub const LARGE_FEATURES: usize = 20_000;
-/// ...or this many vertices.
-pub const LARGE_VERTICES: usize = 200_000;
-
 /// Tippecanoe-style tiling options.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TilingOptions {
-    /// Whether to tile.
-    pub mode: TilingMode,
     /// Simplification tolerance in px of the tile (0.6 keeps lines within a pixel).
     pub detail_px: f32,
-    /// Simplification algorithm.
-    pub simplify: Simplify,
     /// Most points kept in one tile.
     pub point_budget: usize,
     /// Drop polygons under a pixel, keeping representative ones.
@@ -337,21 +290,16 @@ pub struct TilingOptions {
     pub keep_every_feature: bool,
     /// Deepest zoom with its own tiles; deeper views reuse it.
     pub max_zoom: u8,
-    /// Debug overlay: tile edges with kept and dropped counts.
-    pub show_boundaries: bool,
 }
 
 impl Default for TilingOptions {
     fn default() -> Self {
         TilingOptions {
-            mode: TilingMode::Auto,
             detail_px: 0.6,
-            simplify: Simplify::DouglasPeucker,
             point_budget: 20_000,
             drop_tiny_polygons: true,
             keep_every_feature: false,
             max_zoom: 14,
-            show_boundaries: false,
         }
     }
 }
@@ -557,15 +505,6 @@ impl LayerStyle {
     }
 }
 
-/// Whether tiling applies to a layer of `features` features and `vertices` vertices.
-pub fn tiling_enabled(t: &TilingOptions, features: usize, vertices: usize) -> bool {
-    match t.mode {
-        TilingMode::On => true,
-        TilingMode::Off => false,
-        TilingMode::Auto => features > LARGE_FEATURES || vertices > LARGE_VERTICES || t.show_boundaries,
-    }
-}
-
 /// A viewport-sized world rectangle used by the timing tests.
 #[cfg(test)]
 pub fn tests_rect() -> theta_geo::BBox {
@@ -591,7 +530,6 @@ mod tests {
         assert_eq!(s.tiling.detail_px, 0.6);
         assert_eq!(s.tiling.point_budget, 20_000);
         assert!(s.tiling.drop_tiny_polygons && !s.tiling.keep_every_feature);
-        assert_eq!(s.tiling.simplify, Simplify::DouglasPeucker);
         assert_eq!(s.bins.classes, 5);
         assert_eq!(s.labels.size_px, 11.0);
     }
@@ -655,14 +593,12 @@ mod tests {
     }
 
     #[test]
-    fn tiling_switches_on_for_large_layers_only() {
-        let t = TilingOptions::default();
-        assert!(!tiling_enabled(&t, 100, 5_000));
-        assert!(tiling_enabled(&t, LARGE_FEATURES + 1, 0));
-        assert!(tiling_enabled(&t, 10, LARGE_VERTICES + 1));
-        let off = TilingOptions { mode: TilingMode::Off, ..t.clone() };
-        assert!(!tiling_enabled(&off, 1_000_000, 0));
-        let on = TilingOptions { mode: TilingMode::On, ..t };
-        assert!(tiling_enabled(&on, 1, 1));
+    fn legacy_tile_switch_is_ignored() {
+        let mut old = serde_json::to_value(TilingOptions::default()).unwrap();
+        old["mode"] = "Off".into();
+        old["max_zoom"] = 10.into();
+        let migrated: TilingOptions = serde_json::from_value(old).unwrap();
+        assert_eq!(migrated.max_zoom, 10);
+        assert!(serde_json::to_value(migrated).unwrap().get("mode").is_none());
     }
 }

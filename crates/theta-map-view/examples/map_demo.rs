@@ -2,8 +2,8 @@
 //!
 //!     cargo run -p theta-map-view --example map_demo -- [--theme "Theta Light"]
 //!         [--empty | --cities | --planar | --utm | --mixed | --stress N | --points N | --polys N] [--select ROW]
-//!         [--kind auto|points|heatmap|hexagons|grid|clusters] [--color-by COLUMN] [--tiles on|off]
-//!         [--boundaries] [--bin-value sum|mean|count] [--simplify off|vw]
+//!         [--kind auto|points|heatmap|hexagons|grid|clusters] [--color-by COLUMN]
+//!         [--bin-value sum|mean|count]
 //!
 //! `THETA_WINDOW_SIZE=WxH` sets the window size, like the app. `THETA_TILE_URL_OVERRIDE`
 //! selects a local or HTTPS vector PMTiles archive.
@@ -18,7 +18,7 @@ use theta_geo::{Feature, Geometry, lon_lat_to_utm};
 use std::sync::Arc;
 use theta_map_view::{
     ClassMethod, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, MapEvent, MapFeature, MapLayer, MapPanel,
-    MapValue, PaletteId, TilingMode,
+    MapValue, PaletteId,
 };
 
 struct Demo {
@@ -481,9 +481,8 @@ fn main() {
     let mut which = "cities".to_string();
     let mut stress_n = 50_000usize;
     let mut select: Option<usize> = None;
-    let (mut kind, mut color_by, mut tiles, mut boundaries) = (None::<String>, None::<String>, None::<String>, false);
+    let (mut kind, mut color_by) = (None::<String>, None::<String>);
     let mut bin_value: Option<String> = None;
-    let mut simplify: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -511,10 +510,7 @@ fn main() {
             }
             "--kind" => kind = args.next(),
             "--color-by" => color_by = args.next(),
-            "--tiles" => tiles = args.next(),
             "--bin-value" => bin_value = args.next(),
-            "--simplify" => simplify = args.next(),
-            "--boundaries" => boundaries = true,
             "--select" => select = args.next().and_then(|v| v.parse().ok()),
             _ => {}
         }
@@ -547,10 +543,7 @@ fn main() {
                 for l in &mut layers {
                     if kind.is_none()
                         && color_by.is_none()
-                        && tiles.is_none()
-                        && !boundaries
                         && bin_value.is_none()
-                        && simplify.is_none()
                     {
                         break;
                     }
@@ -585,17 +578,6 @@ fn main() {
                         st.bins.column = l.columns.first().cloned();
                         st.heatmap.weight = l.columns.first().cloned();
                     }
-                    st.tiling.mode = match tiles.as_deref() {
-                        Some("on") => TilingMode::On,
-                        Some("off") => TilingMode::Off,
-                        _ => TilingMode::Auto,
-                    };
-                    st.tiling.show_boundaries = boundaries;
-                    st.tiling.simplify = match simplify.as_deref() {
-                        Some("off") => theta_map_view::Simplify::Off,
-                        Some("vw") => theta_map_view::Simplify::Visvalingam,
-                        _ => theta_map_view::Simplify::DouglasPeucker,
-                    };
                     l.style = Some(st);
                 }
                 map.update(cx, |m, cx| m.set_features(layers, Arc::new(features), window, cx));

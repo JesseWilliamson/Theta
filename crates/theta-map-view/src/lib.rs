@@ -45,6 +45,4 @@ pub use deckgl::{
 pub use model::{GeometryHeight, MapEvent, MapFeature, MapLayer, MapValue, RowInfo};
 pub use panel::{LayerPerf, MapPanel};
 pub use ramp::PaletteId;
-pub use style::{
-    BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, MapDefaults, Simplify, TilingMode,
-};
+pub use style::{BinValue, ColorBy, ColorScheme, ColorSpec, LayerKind, LayerStyle, MapDefaults};
