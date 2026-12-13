@@ -240,37 +240,6 @@ struct Style {
     line: f32,
     radius: f32,
     halo: Option<Hsla>,
-    pins: bool,
-}
-
-/// The tip is the data position, even at high pitch. Use the same offset in picking.
-pub(crate) fn pin(win: &mut Window, tip: Point<Pixels>, radius: f32, color: Hsla, rim: Hsla) {
-    let r = radius + 1.5;
-    let pos = |x: f32, y: f32| point(tip.x + px(r * x), tip.y + px(r * y));
-    let mut shape = PathBuilder::fill();
-    shape.move_to(tip);
-    shape.curve_to(pos(-1., -1.65), pos(-1., -1.04));
-    shape.curve_to(pos(0., -2.65), pos(-1., -2.65));
-    shape.curve_to(pos(1., -1.65), pos(1., -2.65));
-    shape.curve_to(tip, pos(1., -1.04));
-    shape.close();
-    if let Ok(path) = shape.build() {
-        win.paint_path(path, color);
-    }
-    let inner = r * 0.37;
-    let centre = pos(0., -1.65);
-    let b = Bounds {
-        origin: point(centre.x - px(inner), centre.y - px(inner)),
-        size: size(px(inner * 2.), px(inner * 2.)),
-    };
-    win.paint_quad(quad(
-        b,
-        Corners::all(px(inner)),
-        rim.opacity(color.a),
-        px(0.),
-        rim,
-        BorderStyle::default(),
-    ));
 }
 
 /// Paint all content of one frame into `bounds`.
@@ -498,12 +467,6 @@ impl CellGrid {
         CellGrid { w, h, cell, layers: (0..layers.max(1)).map(|_| vec![0u8; w * h]).collect() }
     }
 
-    /// Bound pin tessellation even when an entire dataset fits in the viewport.
-    pub(crate) fn pins(sz: P, layers: usize) -> Self {
-        let cell = (sz[0] * sz[1] / CIRCLE_LIMIT as f64).sqrt().max(12.);
-        Self::with_cell(sz, layers, cell)
-    }
-
     /// Cell side in px.
     pub(crate) fn cell(&self) -> f64 {
         self.cell
@@ -551,14 +514,10 @@ fn paint_markers(core: &Core, cx: &Cx, markers: &[(usize, Coord)], window: &mut 
             } else {
                 0.
             };
-        if st.points.pins {
-            pin(window, cx.pt(p), r, color, rim);
-        } else {
-            if selected {
-                circle(cx, p, r + 5., color.opacity(0.4), 0., rim, window);
-            }
-            circle(cx, p, r, color, 1.5, rim, window);
+        if selected {
+            circle(cx, p, r + 5., color.opacity(0.4), 0., rim, window);
         }
+        circle(cx, p, r, color, 1.5, rim, window);
     }
 }
 
@@ -630,7 +589,6 @@ fn paint_features(
         <= OUTLINED_SMALL_LIMIT;
     let mut cells = squares.then(|| CellGrid::new(sz, layers));
     let mut dot_cells = CellGrid::new(sz, layers);
-    let mut pin_cells = squares.then(|| CellGrid::pins(sz, layers));
 
     for (k, visible) in &copies {
         let k = *k;
@@ -766,12 +724,6 @@ fn paint_features(
                 if !inside(s) {
                     return;
                 }
-                if core.style(f.layer).points.pins {
-                    if pin_cells.as_mut().is_none_or(|grid| grid.claim(f.layer, s)) {
-                        markers.push((id, s));
-                    }
-                    return;
-                }
                 match cells.as_mut() {
                     Some(cells) => {
                         if cells.claim(f.layer, s) {
@@ -829,30 +781,26 @@ fn paint_features(
             let f = &core.prepared.features[id];
             let (hover, selected) = is_highlight(core, id);
             if !(hover || selected)
-                || ((f.kinds.points || core.kind(f.layer) == LayerKind::Points)
-                    && (!squares || core.style(f.layer).points.pins))
+                || ((f.kinds.points || core.kind(f.layer) == LayerKind::Points) && !squares)
             {
                 continue;
             }
-            let pins = core.style(core.prepared.features[id].layer).points.pins;
             let style = if selected {
                 Style {
-                    pins,
                     color: cx.colors.accent,
                     fill_alpha: 0.3,
                     outline: 2.5,
                     line: 3.5,
-                    radius: if pins { core.ls.radius_of[id] + 2. } else { 7.5 },
+                    radius: 7.5,
                     halo: Some(cx.colors.accent.opacity(0.4)),
                 }
             } else {
                 Style {
-                    pins,
                     color: to_hsla(layer_color(f.layer, dark).brighter(), 1.0),
                     fill_alpha: 0.38,
                     outline: 2.5,
                     line: 3.5,
-                    radius: if pins { core.ls.radius_of[id] + 1. } else { 6.5 },
+                    radius: 6.5,
                     halo: None,
                 }
             };
@@ -951,8 +899,7 @@ pub(crate) fn paint_tiled_highlights(
         let l = core.prepared.features[*i].layer;
         core.is_tiled(l)
             && core.layers.get(l).is_some_and(|l| l.visible)
-            && !((core.prepared.features[*i].kinds.points || core.kind(l) == LayerKind::Points)
-                && (!squares || core.style(l).points.pins))
+            && !((core.prepared.features[*i].kinds.points || core.kind(l) == LayerKind::Points) && !squares)
     });
     if ids.is_empty() {
         return;
@@ -963,25 +910,22 @@ pub(crate) fn paint_tiled_highlights(
     for (k, _) in core.copy_queries(&cx.t, sz, MARGIN) {
         for &(id, selected) in &ids {
             let (layer, vertices) = (core.prepared.features[id].layer, core.prepared.features[id].vertices);
-            let pins = core.style(core.prepared.features[id].layer).points.pins;
             let style = if selected {
                 Style {
-                    pins,
                     color: cx.colors.accent,
                     fill_alpha: 0.3,
                     outline: 2.5,
                     line: 3.5,
-                    radius: if pins { core.ls.radius_of[id] + 2. } else { 7.5 },
+                    radius: 7.5,
                     halo: Some(cx.colors.accent.opacity(0.4)),
                 }
             } else {
                 Style {
-                    pins,
                     color: to_hsla(layer_color(layer, dark).brighter(), 1.0),
                     fill_alpha: 0.38,
                     outline: 2.5,
                     line: 3.5,
-                    radius: if pins { core.ls.radius_of[id] + 1. } else { 6.5 },
+                    radius: 6.5,
                     halo: None,
                 }
             };
@@ -1050,10 +994,6 @@ fn paint_single(
         Part::Point(c) => {
             let Some(s) = cx.project([c[0] + k, c[1]]) else { return };
             if inside(s) {
-                if st.pins {
-                    pin(window, cx.pt(s), st.radius, st.color, white);
-                    return;
-                }
                 if let Some(h) = st.halo {
                     circle(cx, s, st.radius + 6.0, h, 0.0, h, window);
                 }

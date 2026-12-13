@@ -530,7 +530,6 @@ fn label_overlay(out: &mut String, inp: &DeckIn, layer: &DeckLayerIn, li: usize)
         num(out, lat);
         out.push(',');
         json_str(out, &text);
-        // The exported point symbol is a circle even for a native pin.
         if st.kind == LayerKind::Points || (st.kind == LayerKind::Auto && f.kinds.points) {
             out.push(',');
             num(out, f64::from(inp.radius_of.get(id).copied().unwrap_or(st.points.radius_px)));

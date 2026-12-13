@@ -136,8 +136,6 @@ pub struct Core {
     pub size_known: bool,
     /// Fit the data on the next paint.
     pub pending_fit: bool,
-    fitted_view: Option<Transform>,
-    sidebar_open: bool,
     /// Simplification cache.
     pub lod: LodCache,
     /// Animation targets.
@@ -214,8 +212,6 @@ impl Core {
             flat: false,
             size_known: false,
             pending_fit: false,
-            fitted_view: None,
-            sidebar_open: false,
             lod: LodCache::default(),
             anim: Anim::default(),
             hover: None,
@@ -261,22 +257,17 @@ impl Core {
         self.measuring = false;
         let size = self.camera.size();
         // A query without geometry must not take the user back to the home view.
-        self.fitted_view = None;
         self.pending_fit = !self.is_empty();
         if self.pending_fit || self.camera.mode() != self.prepared.mode {
             self.camera = self.fit_camera(false, size);
         }
     }
 
-    pub fn resize_map(&mut self, size: Coord, sidebar_open: bool) {
-        let toggled = self.sidebar_open != sidebar_open;
-        self.sidebar_open = sidebar_open;
-        let refit = toggled && self.fitted_view == Some(self.camera.transform()) && !self.anim.active();
+    pub fn resize_map(&mut self, size: Coord) {
         self.camera.set_size(size);
-        if self.pending_fit || refit {
+        if self.pending_fit {
             self.pending_fit = false;
             self.camera = self.fit_camera(false, size);
-            self.fitted_view = Some(self.camera.transform());
         }
         self.size_known = true;
     }
@@ -345,12 +336,7 @@ impl Core {
         let r = f64::from(self.ls.radius_of[id]);
         let dx = p[0] - at[0];
         let dy = p[1] - at[1];
-        if self.style(self.prepared.features[id].layer).points.pins {
-            let r = r + 1.5;
-            dx.hypot(dy + r * 1.65) <= r + 2. || (dy <= 3. && dy >= -1.65 * r && dx.abs() <= 3. - dy * 0.6)
-        } else {
-            dx.hypot(dy) <= r.max(7.)
-        }
+        dx.hypot(dy) <= r.max(7.)
     }
 
     fn pick_margin(&self) -> f64 {
@@ -358,10 +344,7 @@ impl Core {
             .iter()
             .filter_map(|l| l.style.as_ref())
             .filter(|s| s.kind.can_tile())
-            .map(|s| {
-                let r = f64::from(s.points.radius_by.as_ref().map_or(s.points.radius_px, |by| by.max_px));
-                if s.points.pins { (r + 1.5) * 2.65 + 2. } else { r }
-            })
+            .map(|s| f64::from(s.points.radius_by.as_ref().map_or(s.points.radius_px, |by| by.max_px)))
             .fold(10., f64::max)
     }
 
@@ -412,16 +395,10 @@ impl Core {
             return None;
         }
         let camera = self.displayed();
-        let mut p = Self::card_projection(camera, pinned.world)?;
+        let p = Self::card_projection(camera, pinned.world)?;
         let [w, h] = camera.size();
         if !(0.0..w).contains(&p[0]) || !(0.0..h).contains(&p[1]) {
             return None;
-        }
-        if self.style(f.layer).points.pins
-            && f.kinds.points
-            && (self.kind(f.layer).can_tile() || self.kind(f.layer) == crate::LayerKind::Clusters)
-        {
-            p[1] -= 1.65 * (f64::from(self.ls.radius_of[pinned.feature]) + 1.5);
         }
         Some(p)
     }
@@ -695,7 +672,7 @@ impl Core {
     }
     fn hit_displayed(&mut self, p: Coord) -> Option<usize> {
         // Query the same projected tips that were painted, including MultiPoints,
-        // cluster singles and pins crossing tile boundaries.
+        // cluster singles and dots crossing tile boundaries.
         if let Some(&(id, _)) = self.drawn_markers.iter().rev().find(|&&(id, tip)| {
             (tip[0] - p[0]).abs() <= 44.
                 && self.layer_visible(&self.prepared.features[id])
@@ -977,23 +954,20 @@ mod tests {
     }
 
     #[test]
-    fn docking_refits_the_initial_bounds_and_preserves_manual_views() {
+    fn resize_preserves_initial_and_manual_views() {
         let mut c = core_with(vec![pt(10., 50., 0), pt(10.5, 50., 1)]);
         let wide = [1200., 600.];
         let narrow = [810., 600.];
-        c.resize_map(wide, false);
+        c.resize_map(wide);
         let initial = c.camera.transform();
-        c.resize_map(narrow, true);
-        assert!(c.camera.transform().scale[0] < initial.scale[0]);
-        for lon in [10., 10.5] {
-            let x = c.camera.project([lon, 50.])[0];
-            assert!((39.9..=narrow[0] - 39.9).contains(&x));
-        }
-        c.resize_map(wide, false);
+        c.resize_map(narrow);
+        assert_eq!(c.camera.transform().scale, initial.scale);
+        assert_eq!(c.camera.transform().center, initial.center);
+        c.resize_map(wide);
         assert_eq!(c.camera.transform(), initial);
         c.nudge(100., 60.);
         let manual = c.camera.transform();
-        c.resize_map(narrow, true);
+        c.resize_map(narrow);
         assert_eq!(c.camera.transform().center, manual.center);
         assert_eq!(c.camera.transform().scale, manual.scale);
     }
@@ -1007,29 +981,27 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_pins_pick_the_front_tip_even_with_reversed_input_order() {
+    fn overlapping_dots_pick_the_front_marker_even_with_reversed_input_order() {
         let mut c = core_with(vec![pt(0., -1., 0), pt(0., 1., 1)]);
         c.update_style(0, |s| {
-            s.points.pins = true;
             s.points.radius_px = 9.;
         });
         c.drawn_markers = vec![(0, [400., 308.]), (1, [400., 300.])];
         crate::scene::sort_markers(&mut c.drawn_markers);
-        assert_eq!(c.hit_at([400., 286.]), Some(0));
+        assert_eq!(c.hit_at([400., 304.]), Some(0));
         c.drawn_markers.reverse();
-        assert_eq!(c.hit_at([400., 286.]), Some(1));
+        assert_eq!(c.hit_at([400., 304.]), Some(1));
     }
 
     #[test]
-    fn pin_head_is_pickable_and_popup_follows_the_displayed_globe() {
+    fn dot_is_pickable_and_popup_follows_the_displayed_globe() {
         let mut c = core_with(vec![pt(0., 0., 0)]);
         c.update_style(0, |s| {
-            s.points.pins = true;
             s.points.radius_px = 10.;
         });
         for zoom in [10., 2.] {
             c.camera = Camera::geo([0., 0.], zoom, [800., 600.]);
-            let head = [400., 281.];
+            let head = [400., 295.];
             assert_eq!(c.hit_at(head), Some(0));
             assert_eq!(c.hit_at([400., 318.]), None);
             c.pinned = c.card_anchor(0, head);

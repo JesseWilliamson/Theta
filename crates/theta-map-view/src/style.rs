@@ -196,9 +196,6 @@ impl Default for LabelOptions {
 /// Options of the Points kind (and the marker size of Auto).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointsOptions {
-    /// Draw a teardrop with its tip at the coordinate.
-    #[serde(default)]
-    pub pins: bool,
     /// Radius in px.
     pub radius_px: f32,
     /// Optional radius-by-column.
@@ -439,7 +436,7 @@ impl Default for LayerStyle {
             opacity: 1.0,
             stroke_width: 1.5,
             fill: true,
-            points: PointsOptions { pins: false, radius_px: 5.0, radius_by: None },
+            points: PointsOptions { radius_px: 5.0, radius_by: None },
             heatmap: HeatmapOptions {
                 radius_px: 36.0,
                 intensity: 1.0,

@@ -822,7 +822,7 @@ fn haloed(t: &Theme, text: String, color: Hsla) -> AnyElement {
 
 /// The scale bar: label over a 1px rule with a small tick at each end, bottom-right, `above`
 /// px up from the bottom edge (clear of the attribution).
-fn scale_bar(t: &Theme, bar_px: f32, label: String, above: f32) -> AnyElement {
+fn scale_bar(t: &Theme, bar_px: f32, label: String, above: f32, inset: f32) -> AnyElement {
     let ink = t.fg.opacity(0.8);
     let rule = |w: f32, h: f32, x: f32, y: f32, c: Hsla| {
         div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h)).bg(c)
@@ -830,7 +830,7 @@ fn scale_bar(t: &Theme, bar_px: f32, label: String, above: f32) -> AnyElement {
     let halo = t.bg.opacity(0.55);
     v_flex()
         .absolute()
-        .right(px(8.))
+        .right(px(inset + 8.))
         .bottom(px(above))
         .items_end()
         .gap(px(1.))
@@ -885,7 +885,6 @@ impl MapPanel {
         let globe = !core.flat;
         let measuring = core.measuring;
         let basemap_name = core.basemap_info.name.clone();
-        let tilted = matches!(core.camera,crate::camera::Camera::Geo(v) if v.tilt>0. || v.angle!=0.);
         let n_visible = core
             .layer_counts
             .iter()
@@ -936,15 +935,6 @@ impl MapPanel {
                     })
                     .disabled(!geographic)
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_globe(cx))),
-            )
-            .child(
-                Button::new("map-tilt")
-                    .ghost()
-                    .xsmall()
-                    .label(if tilted { "Reset view" } else { "Tilt" })
-                    .tooltip("Ctrl-drag to tilt and rotate · Shift-drag to zoom · T to toggle")
-                    .disabled(!geographic)
-                    .on_click(cx.listener(|this, _, _, cx| this.tilt(cx))),
             )
             .child(
                 tool_button("map-fit", IconName::Maximize, "Fit data or show world (0)")
@@ -1081,6 +1071,59 @@ impl MapPanel {
     fn overlays(&self, t: &Theme, size: [f64; 2], cx: &mut Context<Self>) -> Vec<AnyElement> {
         let core = self.core.borrow();
         let mut out: Vec<AnyElement> = Vec::new();
+        let inset = if self.layers_open { (size[0] as f32 * 0.32).clamp(300., 408.) } else { 0. };
+        if let crate::camera::Camera::Geo(v) = core.displayed() {
+            let south = t.muted_fg;
+            let (s, c) = (v.angle as f32).sin_cos();
+            out.push(
+                div()
+                    .id("map-compass")
+                    .absolute()
+                    .right(px(inset + 12.))
+                    .top(px(12.))
+                    .size(px(34.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.popover)
+                    .occlude()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut core = this.core.borrow_mut();
+                        core.anim.cancel();
+                        if let crate::camera::Camera::Geo(c) = &mut core.camera {
+                            c.tilt = 0.;
+                            c.angle = 0.;
+                            c.update_projection();
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let centre = bounds.center();
+                                let pos = |a: f32, b: f32| {
+                                    point(centre.x + px(c * a - s * b), centre.y + px(s * a + c * b))
+                                };
+                                for (dir, color) in [(-1., hsla(0.99, 0.8, 0.57, 1.)), (1., south)] {
+                                    let mut path = gpui_kit::PathBuilder::fill();
+                                    path.move_to(pos(0., dir * 12.));
+                                    path.line_to(pos(4., 0.));
+                                    path.line_to(pos(0., dir * 2.));
+                                    path.line_to(pos(-4., 0.));
+                                    path.close();
+                                    if let Ok(p) = path.build() {
+                                        window.paint_path(p, color);
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         if let Some(d) = &core.drag
             && let Some([x, y]) = d.box_start
@@ -1236,16 +1279,16 @@ impl MapPanel {
             let (bar_px, label) = theta_geo::nice_scale_bar(mpp, 100.0);
             if bar_px > 1.0 {
                 let above = if attribution.is_some() { 20. } else { 6. };
-                out.push(scale_bar(t, bar_px as f32, label, above));
+                out.push(scale_bar(t, bar_px as f32, label, above, inset));
             }
         }
         if let Some(text) = attribution {
             out.push(
                 div()
                     .absolute()
-                    .right(px(0.))
+                    .right(px(inset))
                     .bottom(px(0.))
-                    .max_w(px((size[0] - 8.0).max(80.0) as f32))
+                    .max_w(px((size[0] - f64::from(inset) - 8.0).max(80.0) as f32))
                     .px_1p5()
                     .py(px(1.))
                     .rounded_tl(px(4.))
@@ -1583,7 +1626,7 @@ impl Render for MapPanel {
 
         let core = self.core.clone();
         let entity = cx.entity().downgrade();
-        let sidebar_open = self.layers_open;
+
         let surface = canvas(
             move |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, cx| {
@@ -1592,7 +1635,7 @@ impl Render for MapPanel {
                 {
                     let mut c = core.borrow_mut();
                     if sz[0] > 1.0 && sz[1] > 1.0 {
-                        c.resize_map(sz, sidebar_open);
+                        c.resize_map(sz);
                     }
                     let more = c.step_anim(Instant::now());
                     let grid_before = c.grid_shown;
@@ -1670,6 +1713,7 @@ impl Render for MapPanel {
             .children(overlays);
         root.child(
             h_flex()
+                .relative()
                 .w_full()
                 .flex_1()
                 .min_h_0()

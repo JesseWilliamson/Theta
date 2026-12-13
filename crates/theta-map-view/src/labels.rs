@@ -39,10 +39,8 @@ fn single_line(s: &str) -> Option<String> {
     Some(text)
 }
 
-/// A pin is anchored at the tip. Its head is 1.65 outer radii above it.
-pub fn marker_offset(radius: f32, pin: bool) -> [f64; 2] {
-    let r = f64::from(radius);
-    if pin { [r + 4.5, -1.65 * (r + 1.5)] } else { [r + 3., 0.] }
+pub fn marker_offset(radius: f32) -> [f64; 2] {
+    [f64::from(radius) + 3., 0.]
 }
 
 /// Flip to the left when the right margin is tight, keeping the text beside its marker.
@@ -139,11 +137,11 @@ mod tests {
     }
 
     #[test]
-    fn pin_labels_follow_head_and_flip_at_right_edge() {
-        let offset = marker_offset(8.5, true);
-        assert_eq!(offset, [13., -16.5]);
-        assert_eq!(position([50., 60.], offset, [40., 14.], [200., 100.]), [63., 36.5]);
-        assert_eq!(position([190., 60.], offset, [40., 14.], [200., 100.]), [137., 36.5]);
+    fn dot_labels_follow_marker_and_flip_at_right_edge() {
+        let offset = marker_offset(10.);
+        assert_eq!(offset, [13., 0.]);
+        assert_eq!(position([50., 60.], offset, [40., 14.], [200., 100.]), [63., 53.]);
+        assert_eq!(position([190., 60.], offset, [40., 14.], [200., 100.]), [137., 53.]);
     }
 
     #[test]

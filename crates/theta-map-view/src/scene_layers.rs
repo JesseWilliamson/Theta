@@ -302,7 +302,6 @@ pub fn paint_tiled(
     for (layer, opts, vis) in layer_tiles {
         let st = core.style(layer).clone();
         let opts_key = opts.key();
-        let mut pin_cells = (squares && st.points.pins).then(|| CellGrid::pins(sz, 1));
         for (k, id) in vis {
             let b = src.space.bounds(id);
             let a = cx.t.apply([b.min[0] + k, b.min[1]]);
@@ -340,7 +339,7 @@ pub fn paint_tiled(
                 origin: cx.pt([rect[0], rect[1]]),
                 size: size(px((rect[2] - rect[0]) as f32), px((rect[3] - rect[1]) as f32)),
             };
-            let mask = if projected(cx) || st.points.pins {
+            let mask = if projected(cx) {
                 Bounds { origin: cx.origin, size: size(px(sz[0] as f32), px(sz[1] as f32)) }
             } else {
                 mask
@@ -363,7 +362,7 @@ pub fn paint_tiled(
                     src.space.bounds(id),
                     cull,
                     squares,
-                    pin_cells.as_mut().unwrap_or(&mut cells),
+                    &mut cells,
                     &mut buf,
                     markers,
                     window,
@@ -483,7 +482,6 @@ fn draw_tile(
                     info.color(slot).opacity(op),
                     squares,
                     sized,
-                    st.points.pins,
                     markers,
                     *fid as usize,
                     &inside,
@@ -497,7 +495,7 @@ fn draw_tile(
     outlines.flush(|s| info.color(s).opacity(op.max(0.3)), window);
     lines.flush(|s| info.color(s).opacity(op), window);
     for (fid, c) in tile.points.iter().filter(|_| st.kind != LayerKind::Lines) {
-        if (!squares || projected(cx) || st.points.pins)
+        if (!squares || projected(cx))
             && (c[0] < own.min[0] || c[0] >= own.max[0] || c[1] < own.min[1] || c[1] >= own.max[1])
         {
             continue;
@@ -521,7 +519,6 @@ fn draw_tile(
             info.color(slot).opacity(op),
             squares,
             sized,
-            st.points.pins,
             markers,
             *fid as usize,
             &inside,
@@ -543,7 +540,6 @@ fn marker(
     color: Hsla,
     squares: bool,
     sized: bool,
-    pins: bool,
     markers: &mut Vec<(usize, Coord)>,
     id: usize,
     inside: &dyn Fn([f64; 2]) -> bool,
@@ -552,11 +548,7 @@ fn marker(
     if !inside(s) {
         return;
     }
-    if pins {
-        if !squares || cells.claim(layer, s) {
-            markers.push((id, s));
-        }
-    } else if squares {
+    if squares {
         // One marker per screen cell and layer, whatever its colour class, so dense areas are not
         // painted class by class on top of each other.
         if cells.claim(layer, s) {

@@ -770,6 +770,10 @@ impl MapPanel {
         let reset_focused = reset_row.is_some_and(|r| focused(Target::Row(r)));
         v_flex()
             .id("map-layers-sidebar")
+            .absolute()
+            .top(px(0.))
+            .right(px(0.))
+            .occlude()
             .w(gpui_kit::relative(0.32))
             .min_w(px(300.))
             .max_w(px(408.))

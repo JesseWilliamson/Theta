@@ -201,8 +201,7 @@ pub fn paint_labels(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window,
             let f = &core.prepared.features[id];
             let Some(text) = labels::text(&core.source[f.src], col) else { continue };
             let w = labels::text_width(&text, size_px);
-            let offset =
-                if marker { labels::marker_offset(core.ls.radius_of[id], st.points.pins) } else { [0., 0.] };
+            let offset = if marker { labels::marker_offset(core.ls.radius_of[id]) } else { [0., 0.] };
             let [x, y] = labels::position(screen, offset, [w, h], sz);
             boxes.push(Candidate { id: texts.len(), x, y, w, h });
             texts.push((text, size_px, st.opacity));

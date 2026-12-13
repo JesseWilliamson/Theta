@@ -536,16 +536,6 @@ fn label_field(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
     }));
 }
 
-fn set_pins(s: &mut LayerStyle, pins: bool) {
-    if s.points.pins != pins {
-        let (from, to) = if pins { (5., 9.) } else { (9., 5.) };
-        if s.points.radius_px == from {
-            s.points.radius_px = to;
-        }
-        s.points.pins = pins;
-    }
-}
-
 /// The rows for a layer with `style`, in display order. The last row is always Reset.
 pub(crate) fn style_rows(style: &LayerStyle, info: &PanelInfo) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
@@ -566,7 +556,6 @@ pub(crate) fn style_rows(style: &LayerStyle, info: &PanelInfo) -> Vec<Row> {
     );
     match drawing {
         LayerKind::Points => {
-            out.push(shape_choice("Marker", ["Circles", "Pins"], style.points.pins, set_pins));
             let clustered = style.kind == LayerKind::Clusters;
             out.push(toggle(Sect::Type, "Cluster nearby markers", clustered, |s| {
                 s.kind = if s.kind == LayerKind::Clusters { LayerKind::Points } else { LayerKind::Clusters };
@@ -862,15 +851,7 @@ mod tests {
         let info = info();
         let mut s = LayerStyle { color: colour_spec("pop", true), ..Default::default() };
         s.points.radius_by = Some(RadiusBy { column: "pop".into(), min_px: 2., max_px: 10. });
-        let mut expected = s.clone();
-        expected.points.pins = true;
-        expected.points.radius_px = 9.;
-        let rows = style_rows(&s, &info);
-        let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == "Marker").unwrap().ctl else {
-            panic!()
-        };
-        apply(&mut s, 1);
-        assert_eq!(s, expected);
+        assert!(style_rows(&s, &info).iter().all(|r| r.label != "Marker"));
         assert_eq!(info.drawing(s.kind), LayerKind::Points);
 
         s.kind = LayerKind::Hexagons;
@@ -889,17 +870,11 @@ mod tests {
     }
 
     #[test]
-    fn marker_switch_adapts_defaults_and_keeps_manual_radii() {
-        let mut s = LayerStyle::default();
-        set_pins(&mut s, true);
-        assert_eq!(s.points.radius_px, 9.);
-        set_pins(&mut s, false);
-        assert_eq!(s.points.radius_px, 5.);
-        s.points.radius_px = 12.;
-        set_pins(&mut s, true);
-        assert_eq!(s.points.radius_px, 12.);
-        set_pins(&mut s, false);
-        assert_eq!(s.points.radius_px, 12.);
+    fn legacy_pin_settings_keep_the_marker_radius() {
+        let dots: crate::style::PointsOptions =
+            serde_json::from_str(r#"{"pins":true,"radius_px":9,"radius_by":null}"#).unwrap();
+        assert_eq!(dots.radius_px, 9.);
+        assert!(serde_json::to_value(dots).unwrap().get("pins").is_none());
     }
 
     #[test]
@@ -927,11 +902,11 @@ mod tests {
     }
 
     #[test]
-    fn clustering_keeps_marker_shape_and_all_field_controls() {
+    fn clustering_keeps_all_field_controls() {
         let mut s = style(LayerKind::Points);
         let data = info();
         let rows = style_rows(&s, &data);
-        for (label, index) in [("Marker", 1), ("Colour by", 2), ("Size by", 1), ("Label by", 1)] {
+        for (label, index) in [("Colour by", 2), ("Size by", 1), ("Label by", 1)] {
             let Ctl::Choice { apply, .. } = &rows.iter().find(|r| r.label == label).unwrap().ctl else {
                 panic!()
             };
@@ -946,7 +921,7 @@ mod tests {
         flip(&mut s);
         assert_eq!(s.kind, LayerKind::Clusters);
         let clustered = style_rows(&s, &data);
-        for label in ["Marker", "Colour by", "Size by", "Label by", "Cluster radius"] {
+        for label in ["Colour by", "Size by", "Label by", "Cluster radius"] {
             assert!(clustered.iter().any(|r| r.label == label));
         }
         flip(&mut s);
