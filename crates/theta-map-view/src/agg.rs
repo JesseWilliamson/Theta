@@ -407,14 +407,18 @@ fn screen_density(
     const LAST: usize = 4095;
     let ramp = (0..=LAST).map(|i| heat_color(i as f32 / LAST as f32, o, opacity)).collect();
     let unit = index.unit();
-    let transfer = |d: f32| LAST as f32 * o.intensity * d / (2.5 * unit + d);
+    // Give dense layers more range at overview zooms. As the kernel
+    // narrows, smoothly restore sensitivity to individual observations.
+    let scale = source.surface.map_or(source.transform.scale[0], |s| s.camera.world());
+    let sigma = sigma_screen / scale;
+    let overview = if source.transform.scale[1] > 0. { (sigma * 128.).min(1.) as f32 } else { 0. };
+    let reference = unit * (2.5_f32.max(0.5 * (index.points.len() as f32).sqrt() * overview));
+    let transfer = |d: f32| LAST as f32 * o.intensity * d / (reference + d);
     if source.transform.scale[1] > 0. {
         // Sample the same geographic kernel all the way to the horizon.
         // Projecting point centres before convolution squeezes unrelated
         // observations together at the rim and drops those just behind it.
         let globe = source.surface.map(|s| s.camera.globe_sampler());
-        let scale = source.surface.map_or(source.transform.scale[0], |s| s.camera.world());
-        let sigma = sigma_screen / scale;
         let mut field = if live {
             index
                 .preview
@@ -1302,6 +1306,23 @@ mod tests {
         };
         assert!(sample(0.)[3] > 0);
         assert_eq!(sample(0.), sample(-1.));
+    }
+
+    #[test]
+    fn dense_overviews_preserve_contrast_between_neighbourhoods() {
+        let mut coords = vec![[0.5, 0.5]; 3000];
+        coords[..20].fill([0.4, 0.5]);
+        coords[20..120].fill([0.6, 0.5]);
+        let index = HeatIndex::new(&set(&coords), None);
+        let camera = crate::camera::Camera::geo([0., 0.], 2., [800., 600.]);
+        let transform = camera.transform();
+        let target = HeatTarget { transform, surface: None, size: camera.size(), scale_factor: 1. };
+        let view = AggView { transform, size: camera.size(), copies: vec![] };
+        let field =
+            screen_density(&index, &view, target, &LayerStyle::default().heatmap, 1., false, &never).unwrap();
+        let at = |x| field.sample(transform.apply([x, 0.5]));
+        assert!(at(0.4)[0] > at(0.6)[0] + 50);
+        assert!(at(0.4)[3] > 180);
     }
 
     #[test]
