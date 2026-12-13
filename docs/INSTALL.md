@@ -44,6 +44,14 @@ installs if they shadow the package in your PATH. A working Vulkan driver (e.g. 
 distribution’s Mesa Vulkan package), fontconfig and the system X11/Wayland libraries are
 required. See [troubleshooting](USER_GUIDE.md#troubleshooting).
 
+## Native map graphics
+
+The vector map and Globe in alpha.13 require EGL 1.5 with desktop OpenGL 3.3. On Linux the DEB
+declares the EGL loader and recommends Mesa's drivers. Windows and macOS installers do not bundle
+a desktop-capable EGL implementation. On a system without one the database/editor features are
+still available, but the native basemap cannot render. Keep alpha.12 available if you rely on its
+older raster map on those platforms.
+
 ## Updates and verification
 
 Open **Check for Updates…** from the command palette or **Settings → About**. It makes one

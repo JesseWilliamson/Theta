@@ -6,6 +6,20 @@ All notable changes to Theta (called Quarry before 0.1.0-alpha.4) are documented
 
 ## [Unreleased]
 
+## [0.1.0-alpha.13] - 2026-12-14
+
+Linux x86_64 preview. Windows and macOS installers remain at alpha.12.
+
+- Added a native 3D globe with radial bars and numeric height mapping. Open a geographic query
+  result in Map, then choose Globe. The bundled world overview is available offline.
+- Replaced raster basemaps with Meridian's vector renderer. The map follows the editor theme by
+  default, with explicit light and dark options; higher-zoom detail needs network or a local PMTiles file.
+- Refined globe dragging, tile transitions, heatmaps, marker clustering, and geometry overlays.
+- Fixed a seam in multisampled map tiles when crossing the globe-to-flat transition.
+- Added delivery routes, stops, and daily metrics to the bundled SQLite demo.
+- The new renderer requires EGL 1.5 with desktop OpenGL 3.3. Windows/macOS packages don't bundle
+  an EGL implementation and the native map has not been verified on standard installs there.
+
 ## [0.1.0-alpha.12] - 2026-12-11
 
 ### Added
@@ -817,7 +831,8 @@ Packaging and docs
 - The AppImage does not bundle the Vulkan or Wayland libraries.
 - The map basemap needs network access (cached tiles still draw offline).
 
-[Unreleased]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.12...HEAD
+[Unreleased]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.13...HEAD
+[0.1.0-alpha.13]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
 [0.1.0-alpha.12]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.11...v0.1.0-alpha.12
 [0.1.0-alpha.11]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.10...v0.1.0-alpha.11
 [0.1.0-alpha.10]: https://github.com/JesseWilliamson/Theta/compare/v0.1.0-alpha.9...v0.1.0-alpha.10
