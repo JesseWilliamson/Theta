@@ -4,6 +4,7 @@
   "layers": [
     {
       "id": "sea",
+      "meridian-night": ["#12243b", "#12243b"],
       "type": "background",
       "paint": {
         "background-color": "#9cdaff"
@@ -11,6 +12,7 @@
     },
     {
       "id": "land",
+      "meridian-night": ["#404654", "#252e3d"],
       "type": "fill",
       "source-layer": "earth",
       "paint": {
@@ -19,6 +21,7 @@
     },
     {
       "id": "ground",
+      "meridian-night": ["#3d554d", "#273e40"],
       "type": "fill",
       "source-layer": "landcover",
       "paint": {
@@ -27,6 +30,7 @@
     },
     {
       "id": "fields",
+      "meridian-night": ["#3a404f", "#293241"],
       "type": "fill",
       "source-layer": "landuse",
       "paint": {
@@ -35,6 +39,7 @@
     },
     {
       "id": "gardens",
+      "meridian-night": ["#384e47", "#284b44"],
       "type": "fill",
       "source-layer": "landuse",
       "filter": [
@@ -62,6 +67,7 @@
     },
     {
       "id": "beach",
+      "meridian-night": ["#373d4b", "#484338"],
       "type": "fill",
       "filter": [
         "in",
@@ -76,6 +82,7 @@
     },
     {
       "id": "campus",
+      "meridian-night": ["#353c4a", "#363542"],
       "type": "fill",
       "filter": [
         "in",
@@ -90,6 +97,7 @@
     },
     {
       "id": "hospital",
+      "meridian-night": ["#393f4d", "#413442"],
       "type": "fill",
       "filter": [
         "in",
@@ -103,6 +111,7 @@
     },
     {
       "id": "meadow",
+      "meridian-night": ["#3d554d", "#29443f"],
       "type": "fill",
       "filter": [
         "in",
@@ -119,6 +128,7 @@
     },
     {
       "id": "natural",
+      "meridian-night": ["#374d46", "#24433d"],
       "type": "fill",
       "source-layer": "natural",
       "paint": {
@@ -127,6 +137,7 @@
     },
     {
       "id": "rivers",
+      "meridian-night": ["#12243b", "#12243b"],
       "type": "line",
       "source-layer": "physical_line",
       "paint": {
@@ -136,6 +147,7 @@
     },
     {
       "id": "water",
+      "meridian-night": ["#12243b", "#12243b"],
       "type": "fill",
       "source-layer": "water",
       "paint": {
@@ -144,6 +156,7 @@
     },
     {
       "id": "pier",
+      "meridian-night": ["#393f4d", "#313c4a"],
       "type": "fill",
       "source-layer": "landuse",
       "filter": [
@@ -157,6 +170,8 @@
     },
     {
       "id": "houses",
+      "meridian-night": ["#202837", "#394352"],
+      "meridian-fade": [13.7, 15.2],
       "type": "fill",
       "source-layer": "buildings",
       "paint": {
@@ -165,6 +180,8 @@
     },
     {
       "id": "footpaths",
+      "meridian-night": ["#495463", "#495463"],
+      "meridian-fade": [14, 16],
       "type": "line",
       "source-layer": "roads",
       "filter": [
@@ -180,6 +197,8 @@
     },
     {
       "id": "railways",
+      "meridian-night": ["#535e70", "#535e70"],
+      "meridian-fade": [11, 13],
       "type": "line",
       "source-layer": "roads",
       "filter": [
@@ -195,6 +214,8 @@
     },
     {
       "id": "streets",
+      "meridian-night": ["#374355", "#374355"],
+      "meridian-fade": [10, 12.5],
       "type": "line",
       "source-layer": "roads",
       "paint": {
@@ -212,6 +233,8 @@
     },
     {
       "id": "casing",
+      "meridian-night": ["#293444", "#293444"],
+      "meridian-fade": [9, 11],
       "type": "line",
       "source-layer": "roads",
       "filter": [
@@ -227,6 +250,8 @@
     },
     {
       "id": "main",
+      "meridian-night": ["#46556b", "#46556b"],
+      "meridian-fade": [7.5, 10],
       "type": "line",
       "source-layer": "roads",
       "filter": [
@@ -242,6 +267,8 @@
     },
     {
       "id": "expressways",
+      "meridian-night": ["#556781", "#556781"],
+      "meridian-fade": [6, 8],
       "type": "line",
       "source-layer": "roads",
       "filter": [
@@ -256,6 +283,7 @@
     },
     {
       "id": "borders",
+      "meridian-night": ["#2b303b", "#2b303b"],
       "type": "line",
       "source-layer": "boundaries",
       "maxzoom": 6,

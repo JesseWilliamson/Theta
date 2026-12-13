@@ -303,7 +303,7 @@ fn run(
                     &c,
                     scene.iter().filter_map(tiles),
                     underlay.iter().filter_map(tiles),
-                    style.bg,
+                    &style,
                     view.theme,
                     size,
                     view.background,

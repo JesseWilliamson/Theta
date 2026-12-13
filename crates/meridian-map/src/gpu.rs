@@ -66,7 +66,7 @@ impl Tile {
         g.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 20, 0);
         g.enable_vertex_attrib_array(2);
         g.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, 20, 12);
-        g.vertex_attrib_pointer_f32(1, 4, glow::UNSIGNED_BYTE, true, 20, 8);
+        g.vertex_attrib_pointer_i32(1, 1, glow::UNSIGNED_INT, 20, 8);
         Self {
             vao,
             v,
@@ -106,6 +106,7 @@ impl Surface {
 }
 pub struct Renderer {
     map_dark: glow::UniformLocation,
+    palette: glow::UniformLocation,
     pass: glow::UniformLocation,
     base: glow::VertexArray,
     globe: Option<crate::globe::Globe>,
@@ -181,6 +182,7 @@ impl Renderer {
             scratch: None,
             pass: g.get_uniform_location(map, "passKind").unwrap(),
             base: g.create_vertex_array().unwrap(),
+            palette: g.get_uniform_location(map, "paints[0]").unwrap(),
             map_dark: g.get_uniform_location(map, "dark").unwrap(),
             theme: crate::Theme::Default,
             text_dark: g.get_uniform_location(text, "dark").unwrap(),
@@ -329,7 +331,14 @@ impl Renderer {
             true
         }
     }
-    unsafe fn draw_routes(&self, g: &Gl, w: f32, h: f32, (color, width, dash): (u32, f32, [f32; 2])) {
+    unsafe fn draw_routes(
+        &self,
+        g: &Gl,
+        w: f32,
+        h: f32,
+        palette: &crate::mesh::Palette,
+        (color, width, dash): (u32, f32, [f32; 2]),
+    ) {
         if self.strips.is_empty() {
             return;
         }
@@ -343,8 +352,8 @@ impl Renderer {
         g.use_program(Some(self.text));
         g.uniform_2_f32(Some(&self.screen), 2. / w, -2. / h);
         g.uniform_3_f32(Some(&self.route_paint), width * 0.5, dash[0], dash[0] + dash[1]);
-        let [red, green, blue, _] = color.to_ne_bytes().map(|v| f32::from(v) / 255.);
-        g.uniform_3_f32(Some(&self.route_ink), red, green, blue);
+        let [red, green, blue, opacity] = palette[color as usize];
+        g.uniform_4_f32(Some(&self.route_ink), red, green, blue, opacity);
         g.bind_vertex_array(Some(self.vao));
         g.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
         g.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck::cast_slice(&self.strips), glow::STREAM_DRAW);
@@ -375,7 +384,7 @@ impl Renderer {
         c: &Camera,
         tiles: impl Iterator<Item = (Instance, &'a Tile)> + Clone,
         underlay: impl Iterator<Item = (Instance, &'a Tile)>,
-        water: [f32; 3],
+        style: &crate::mesh::Style,
         theme: crate::Theme,
         size: [i32; 2],
         backing: [f32; 3],
@@ -391,7 +400,10 @@ impl Renderer {
                 o.free(g);
             }
         }
-        let bg = if theme.dark() { [18., 36., 59.].map(|v| v / 255.) } else { water };
+        let z = c.z as f32;
+        let [red, green, blue, _] = style.bg.at(z, theme.dark());
+        let bg = [red, green, blue];
+        let palette = style.palette(z, theme.dark());
         g.use_program(Some(self.text));
         g.uniform_1_i32(Some(&self.text_dark), i32::from(theme.dark()));
         g.bind_framebuffer(glow::FRAMEBUFFER, target);
@@ -403,6 +415,7 @@ impl Renderer {
         g.use_program(Some(self.map));
         g.clear_color(bg[0], bg[1], bg[2], 1.);
         g.uniform_1_i32(Some(&self.pass), 0);
+        g.uniform_4_f32_slice(Some(&self.palette), palette.as_flattened());
         g.uniform_1_i32(Some(&self.map_dark), i32::from(theme.dark()));
         g.uniform_3_f32(Some(&self.water), bg[0], bg[1], bg[2]);
         g.uniform_1_f32(Some(&self.stroke), 0.);
@@ -530,6 +543,16 @@ impl Renderer {
                 self.points(points, c);
             }
         } else {
+            let fading = palette.iter().any(|p| p[3] > 0. && p[3] < 1.);
+            if fading {
+                g.enable(glow::BLEND);
+                g.blend_func_separate(
+                    glow::SRC_ALPHA,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                );
+            }
             for (t, tile) in underlay.chain(tiles) {
                 self.draw_ground(g, c, t, tile);
                 if labels && t.key.0 == level {
@@ -549,6 +572,9 @@ impl Renderer {
                         }
                     }
                 }
+            }
+            if fading {
+                g.disable(glow::BLEND);
             }
             if labels {
                 self.points(points, c);
@@ -644,14 +670,14 @@ impl Renderer {
                         continue;
                     }
                     for r in &tile.routes {
-                        if r.kind != kind {
+                        if r.kind != kind || palette[r.color as usize][3] == 0. {
                             continue;
                         }
                         let next = r.paint(c.z);
                         if let Some(old) = paint
                             && old != next
                         {
-                            self.draw_routes(g, w, h, old);
+                            self.draw_routes(g, w, h, &palette, old);
                             self.strips.clear();
                         }
                         crate::routes::append(&mut self.strips, c, t, r);
@@ -659,7 +685,7 @@ impl Renderer {
                     }
                 }
                 if let Some(p) = paint {
-                    self.draw_routes(g, w, h, p);
+                    self.draw_routes(g, w, h, &palette, p);
                 }
             }
             if atmosphere {
@@ -706,11 +732,13 @@ fn offscreen_projections_and_theme_switch() -> Result<()> {
     let g = &context.gl;
     let out = Output::new(g, [192, 128])?;
     let mut renderer = unsafe { Renderer::new(g)? };
+    let style = crate::mesh::Style::parse(include_str!("../assets/style.json"))?;
+    let green = style.palette(2., false).iter().position(|[r, g, b, _]| g > r && g > b).unwrap() as u32;
     let mut mesh = Mesh::default();
     // One green tile covering the left half of the world. An edge at the
     // prime meridian checks the shader and CPU camera agree in both views.
     for [x, y] in [[0f32, 0.], [256., 0.], [256., 512.], [0., 512.]] {
-        mesh.buf.vertices.push([x.to_bits(), y.to_bits(), u32::from_ne_bytes([118, 210, 110, 255]), 0, 0]);
+        mesh.buf.vertices.push([x.to_bits(), y.to_bits(), green, 0, 0]);
     }
     mesh.buf.indices.extend([0, 1, 2, 0, 2, 3]);
     let tile = unsafe { Tile::upload(g, mesh) };
@@ -727,7 +755,7 @@ fn offscreen_projections_and_theme_switch() -> Result<()> {
                     &c,
                     visible.iter().map(|t| (*t, &tile)),
                     std::iter::empty(),
-                    [0.4, 0.7, 1.],
+                    &style,
                     if dark { crate::Theme::Dark } else { crate::Theme::Default },
                     out.size,
                     [0.2, 0.4, 0.6],
@@ -758,7 +786,7 @@ fn offscreen_projections_and_theme_switch() -> Result<()> {
     // old and new meshes must both agree with picking to within one pixel.
     let mut land = Mesh::default();
     for [x, y] in [[0f32, 0.], [512., 0.], [512., 512.], [0., 512.]] {
-        land.buf.vertices.push([x.to_bits(), y.to_bits(), u32::from_ne_bytes([118, 210, 110, 255]), 0, 0]);
+        land.buf.vertices.push([x.to_bits(), y.to_bits(), green, 0, 0]);
     }
     land.buf.indices.extend([0, 1, 2, 0, 2, 3]);
     let solid = unsafe { Tile::upload(g, land) };
@@ -793,7 +821,7 @@ fn offscreen_projections_and_theme_switch() -> Result<()> {
                     &c,
                     visible.iter().map(|t| (*t, at(t.key))),
                     std::iter::empty(),
-                    [0.4, 0.7, 1.],
+                    &style,
                     theme,
                     out.size,
                     [0.2, 0.4, 0.6],
@@ -831,7 +859,7 @@ fn offscreen_projections_and_theme_switch() -> Result<()> {
                 (Instance { key, x: 0., y: 0., scale: 1. }, if key.1 == 0 { &blank } else { &solid })
             }),
             std::iter::empty(),
-            [0.4, 0.7, 1.],
+            &style,
             crate::Theme::Default,
             out.size,
             [0.2, 0.4, 0.6],

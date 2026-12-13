@@ -1,7 +1,8 @@
 #version 330 core
 uniform sampler2D fontAtlas;
 uniform bool dark;
-uniform vec3 routePaint,routeInk;
+uniform vec3 routePaint;
+uniform vec4 routeInk;
 in vec2 uv;in float invDepth;
 flat in int kind;
 out vec4 frag;
@@ -38,7 +39,7 @@ float symbol(int i,vec2 p){
 flat in float alpha;
 void drawSymbol(){
 
- vec3 pathInk=dark?vec3(.31,.34,.40):routeInk;
+ vec3 pathInk=routeInk.rgb;
  if(kind==41){
  frag=vec4(pathInk,clamp(.5+routePaint.x-abs(uv.y),0.,1.));return;
  }
@@ -65,7 +66,7 @@ void drawSymbol(){
  float line=clamp(1.05-x,0.,1.);
  float coverage=mix(line,max(rails,sleepers),smoothstep(.42,1.35,h));
  // Keep rail corridors quiet, especially where several tracks converge.
- vec3 ink=dark?vec3(.33,.36,.425):routeInk;
+ vec3 ink=routeInk.rgb;
  frag=vec4(ink,coverage*mix(.40,.62,smoothstep(.5,2.,h)));return;
  }
  if(kind==40){
@@ -80,7 +81,7 @@ void drawSymbol(){
  float reveal=smoothstep(1.18,1.90,spacing/routePaint.z);
  float dash=max(clamp(.5+routePaint.y*.5-centre,0.,1.),reveal*clamp(.5+routePaint.y*.5-middle,0.,1.));
  float d=abs(uv.y)-routePaint.x;
- vec3 ink=dark?vec3(.21,.38,.55):routeInk;
+ vec3 ink=routeInk.rgb;
  frag=vec4(ink,.88*dash*clamp(.5-d,0.,1.));return;
  }
  if(kind>=20){int i=kind-20;
@@ -99,4 +100,4 @@ void drawSymbol(){
 }
 
 void main(){drawSymbol();
- frag.a*=alpha;}
+ frag.a*=kind>=40?routeInk.a:alpha;}

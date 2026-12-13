@@ -71,10 +71,55 @@ impl Layer {
 }
 pub struct Style {
     pub language: String,
-    pub bg: [f32; 3],
+    pub bg: Paint,
     rules: Vec<Rule>,
 }
+// One palette entry per style layer. Tiles carry the layer index, so
+// themes and fractional zoom changes never require new tile geometry.
+pub type Palette = [[f32; 4]; 32];
+pub struct Paint {
+    day: [f32; 3],
+    overview: [f32; 3],
+    night: [f32; 3],
+    fade: Option<[f32; 2]>,
+}
+fn colour(hex: &str) -> Result<[f32; 3]> {
+    ensure!(hex.len() == 7 && hex.starts_with('#'), "use #rrggbb colours");
+    let [_, r, g, b] = u32::from_str_radix(&hex[1..], 16)?.to_be_bytes();
+    Ok([r, g, b].map(|v| f32::from(v) / 255.))
+}
+
+impl Paint {
+    fn parse(layer: &Json, day: [f32; 3]) -> Result<Self> {
+        let night = &layer["meridian-night"];
+        let read = |i: usize| night[i].as_str().map(colour).transpose().map(|c| c.unwrap_or(day));
+        let fade = if let Some(f) = layer["meridian-fade"].as_array() {
+            ensure!(f.len() == 2, "expected a zoom interval");
+            let lo = f[0].as_f64().context("fade start")? as f32;
+            let hi = f[1].as_f64().context("fade end")? as f32;
+            ensure!(lo >= 6. && hi > lo, "fades must follow the cached globe levels");
+            Some([lo, hi])
+        } else {
+            None
+        };
+        Ok(Self { day, overview: read(0)?, night: read(1)?, fade })
+    }
+    pub fn at(&self, z: f32, dark: bool) -> [f32; 4] {
+        let smooth = |[lo, hi]: [f32; 2]| {
+            let t = ((z - lo) / (hi - lo)).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        };
+        let t = smooth([6., 10.]);
+        let [r, g, b] = if dark {
+            std::array::from_fn(|i| self.overview[i] + t * (self.night[i] - self.overview[i]))
+        } else {
+            self.day
+        };
+        [r, g, b, self.fade.map_or(1., smooth)]
+    }
+}
 struct Rule {
+    paint: Paint,
     screen: Option<crate::routes::Kind>,
     dash: Option<[f32; 2]>,
     road: bool,
@@ -88,10 +133,18 @@ struct Rule {
     field: String,
 }
 impl Style {
+    pub fn palette(&self, z: f32, dark: bool) -> Palette {
+        let mut p = [[0.; 4]; 32];
+        for (color, rule) in p.iter_mut().zip(&self.rules) {
+            *color = rule.paint.at(z, dark);
+        }
+        p
+    }
+
     pub fn parse(s: &str) -> Result<Self> {
         let j: Json = serde_json::from_str(s)?;
         ensure!(j["version"] == 8);
-        let mut out = Self { language: "en".into(), bg: [1.; 3], rules: vec![] };
+        let mut out = Self { language: "en".into(), bg: Paint::parse(&Json::Null, [1.; 3])?, rules: vec![] };
         for r in j["layers"].as_array().context("layers")? {
             if r["layout"]["visibility"] == "none" {
                 continue;
@@ -99,11 +152,10 @@ impl Style {
             let typ = r["type"].as_str().context("type")?;
             let paint = &r["paint"];
             let hex = paint[format!("{typ}-color")].as_str().unwrap_or("#202020");
-            ensure!(hex.len() == 7 && hex.starts_with('#'), "use #rrggbb colours");
-            let [_, a, b, c] = u32::from_str_radix(&hex[1..], 16)?.to_be_bytes();
+            let ink = Paint::parse(r, colour(hex)?)?;
             let kind = match typ {
                 "background" => {
-                    out.bg = [a, b, c].map(|v| v as f32 / 255.);
+                    out.bg = ink;
                     continue;
                 }
                 "symbol" => 1,
@@ -128,7 +180,9 @@ impl Style {
                     Ok([(part(0)? * w) as f32, (part(1)? * w) as f32])
                 })
                 .transpose()?;
+            ensure!(out.rules.len() < 32, "too many style layers");
             out.rules.push(Rule {
+                paint: ink,
                 screen: if kind != 2 {
                     None
                 } else {
@@ -145,7 +199,7 @@ impl Style {
                 road: typ == "symbol" && r["layout"]["symbol-placement"] == "line",
                 kind,
                 source: r["source-layer"].as_str().context("source-layer")?.into(),
-                color: u32::from_ne_bytes([a, b, c, 255]),
+                color: out.rules.len() as u32,
                 width: paint["line-width"].as_f64().unwrap_or(1.) as f32,
                 min: r["minzoom"].as_f64().unwrap_or(0.),
                 max: r["maxzoom"].as_f64().unwrap_or(31.),
@@ -458,6 +512,24 @@ fn convex_only() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn detail_fades_follow_display_zoom_and_keep_the_globe_palette_stable() {
+        let style = Style::parse(include_str!("../assets/style.json")).unwrap();
+        for dark in [false, true] {
+            assert_eq!(style.palette(2., dark), style.palette(6., dark));
+            let buildings = style.rules.iter().find(|r| r.source == "buildings").unwrap();
+            let alpha = |z| buildings.paint.at(z, dark)[3];
+            assert_eq!(alpha(13.), 0.);
+            assert!(alpha(14.) > 0. && alpha(14.) < alpha(15.));
+            assert_eq!(alpha(16.), 1.);
+            let water = style.rules.iter().find(|r| r.source == "water").unwrap();
+            assert_eq!(style.bg.at(17., dark), water.paint.at(17., dark));
+        }
+        let land = style.rules.iter().find(|r| r.source == "earth").unwrap();
+        assert_eq!(land.paint.at(3., false), land.paint.at(16., false));
+        assert!(land.paint.at(3., true)[0] > land.paint.at(16., true)[0]);
+    }
+
     #[test]
     fn only_crossings_get_zebra_markings() {
         use crate::routes::Kind;

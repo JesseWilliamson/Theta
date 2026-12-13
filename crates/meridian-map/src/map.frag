@@ -1,5 +1,5 @@
 #version 330 core
-in vec3 color;
+flat in vec4 color;
 // Clip buffered features at a covered sample along tilted tile edges.
 centroid in vec2 local;
 out vec4 frag;
@@ -17,5 +17,5 @@ void main(){
         return;
     }
     if (any(lessThan(local,vec2(0))) || any(greaterThanEqual(local,vec2(512)))) discard;
-    frag=vec4(color,1.);
+    frag=color;
 }
