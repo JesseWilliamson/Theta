@@ -5,13 +5,14 @@ use crate::{archive::Key, camera::Camera};
 use anyhow::Result;
 use glow::{Context as Gl, HasContext};
 use std::f64::consts::{PI, TAU};
+pub(crate) const DETAIL_PAGES: usize = 24;
 pub struct Globe {
     pub fb: glow::Framebuffer,
     tex: glow::Texture,
     p: glow::Program,
     pub detail: glow::Texture,
     pub detail_fb: glow::Framebuffer,
-    pub pages: [Option<Key>; 24],
+    pub pages: [Option<Key>; DETAIL_PAGES],
     pub lookup: [i32; 128],
     pub loaded: u64,
     pub z: u8,
@@ -58,7 +59,7 @@ impl Globe {
             glow::RGBA8 as i32,
             1024,
             1024,
-            24,
+            DETAIL_PAGES as i32,
             0,
             glow::RGBA,
             glow::UNSIGNED_BYTE,
@@ -68,7 +69,17 @@ impl Globe {
             g.tex_parameter_i32(target, param, glow::CLAMP_TO_EDGE as i32);
         }
         g.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
-        Ok(Self { detail, detail_fb, pages: [None; 24], lookup: [-1; 128], p, tex, fb, loaded: 0, z })
+        Ok(Self {
+            detail,
+            detail_fb,
+            pages: [None; DETAIL_PAGES],
+            lookup: [-1; 128],
+            p,
+            tex,
+            fb,
+            loaded: 0,
+            z,
+        })
     }
     pub unsafe fn display(
         &self,
@@ -201,6 +212,29 @@ impl Camera {
         let k = self.curvature();
         self.radius() * t * t * (3. - 2. * t) * (k / (1.5 * self.h.max(1) as f64) + (1. - k) * self.lens())
     }
+    /// Coverage for a screen-space overlay. Fade inside the tangent ray
+    /// over one filter footprint so a scaled preview cannot paint the sky.
+    pub fn globe_mask(&self, feather: f64) -> impl Fn([f64; 2]) -> f64 + use<> {
+        let (cx, cy) = (self.w as f64 * 0.5, self.h as f64 * 0.5);
+        let radius = self.radius();
+        let (sp, cp) = self.pitch.sin_cos();
+        let b = self.perspective();
+        // Expanded ray discriminant, quadratic in screen coordinates.
+        let xx = 1. + 2. * b * cp;
+        let yy = xx - (b * sp).powi(2);
+        let y1 = sp * (1. + b * cp);
+        move |[x, y]| {
+            let (x, y) = ((x - cx) / radius, (cy - y) / radius);
+            let disc = cp * cp - xx * x * x - y * (2. * y1 + yy * y);
+            if disc <= 0. || cp <= b * (x * x + y * y + sp * y) {
+                return 0.;
+            }
+            // Divide by the gradient to keep the edge the same width at any pitch.
+            let grad = 2. * ((xx * x).powi(2) + (yy * y + y1).powi(2)).sqrt();
+            (disc * radius / (grad * feather)).min(1.)
+        }
+    }
+
     // Ray intersection in coordinates centred on the camera target.
     fn ray(&self, x: f64, y: f64) -> Option<[f64; 3]> {
         let x = (x - self.w as f64 * 0.5) / self.radius();
@@ -318,6 +352,23 @@ fn zoom_across_either_pole_keeps_the_nearby_camera_branch() {
                 assert!(c.center()[1] * sign > 60.);
             }
         }
+    }
+}
+
+#[test]
+fn overlay_mask_tracks_the_pitched_horizon() {
+    for (z, pitch) in [(2., 0.), (3.6, 1.1), (4., 1.3)] {
+        let mut c = Camera::new([0., 20.], z, 0, 15);
+        c.tilt = pitch;
+        c.update_projection();
+        let coverage = c.globe_mask(2.);
+        for y in (0..c.h).step_by(7) {
+            for x in (0..c.w).step_by(7) {
+                let p = [x as f64 + 0.5, y as f64 + 0.5];
+                assert_eq!(coverage(p) > 0., c.ray(p[0], p[1]).is_some());
+            }
+        }
+        assert_eq!(coverage([640., 400.]), 1.);
     }
 }
 

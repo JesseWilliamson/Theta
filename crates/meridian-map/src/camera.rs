@@ -246,16 +246,18 @@ impl Camera {
             // Request the next vector level early so both are ready for the dissolve.
             let (lo, hi, _) = self.globe_levels();
             if hi > z {
-                let mut detail = Vec::with_capacity(24);
-                let mut seen = std::collections::HashSet::new();
+                let mut nearest = std::collections::HashMap::new();
                 for j in 0i32..=12 {
                     for i in 0i32..=20 {
-                        let Some([u, lat]) =
-                            self.globe_at(self.w as f64 * i as f64 / 20., self.h as f64 * j as f64 / 12.)
+                        let Some([u, v]) = self
+                            .world_at_globe(self.w as f64 * i as f64 / 20., self.h as f64 * j as f64 / 12.)
                         else {
                             continue;
                         };
-                        let v = 0.5 - lat.tan().asinh() / TAU;
+                        if !(0.0..=1.).contains(&v) {
+                            continue;
+                        }
+                        let d = (i - 10).pow(2) + (j - 6).pow(2);
                         for level in lo.max(3)..=hi {
                             let n = (1u32 << level) as f64;
                             let key = Key(
@@ -263,18 +265,20 @@ impl Camera {
                                 (u * n).floor() as u32,
                                 ((v * n).floor() as u32).min(n as u32 - 1),
                             );
-                            if seen.insert(key) {
-                                let d = (i - 10i32).pow(2) + (j - 6i32).pow(2);
-                                detail.push((d, key));
-                            }
+                            let best = nearest.entry(key).or_insert(d);
+                            *best = d.min(*best);
                         }
                     }
                 }
-                detail.sort_by_key(|(d, key)| (*d, std::cmp::Reverse(key.0)));
+                // A finer tile only contributes during the dissolve. Fill the
+                // current level first, then spend spare pages on finer detail.
+                // Rank by the closest sample, independent of scan direction.
+                let mut detail: Vec<_> = nearest.into_iter().collect();
+                detail.sort_unstable_by_key(|&(Key(z, x, y), d)| (z, d, x, y));
                 let mut selected: Vec<_> = detail
                     .into_iter()
-                    .take(24)
-                    .map(|(_, key)| Instance {
+                    .take(crate::globe::DETAIL_PAGES)
+                    .map(|(key, _)| Instance {
                         key,
                         x: 0.,
                         y: 0.,
@@ -330,6 +334,28 @@ impl Camera {
         v
     }
 }
+#[test]
+fn globe_prefetch_preserves_visible_coverage() {
+    // A wide view of Australia used to omit the Northern Territory even
+    // after every requested tile had arrived.
+    let mut c = Camera::new([137., -23.4], 4.6, 0, 15);
+    for (w, h) in [(2279, 917), (3419, 1375)] {
+        (c.w, c.h) = (w, h);
+        for z in [4.48, 4.6, 4.72, 4.9] {
+            c.z = z;
+            let active = Camera { max: 4, ..c }.visible();
+            let tiles = c.visible();
+            assert_eq!(tiles[0].key, Key(4, 14, 9));
+            assert!(tiles.iter().any(|t| t.key == Key(4, 13, 8)));
+            assert!(tiles.iter().any(|t| t.key.0 == 5));
+            assert!(tiles.iter().filter(|t| t.key.0 > 2).count() <= crate::globe::DETAIL_PAGES);
+            for tile in active {
+                assert!(tiles.iter().any(|t| t.key == tile.key), "missing {:?} at {w}, z{z}", tile.key);
+            }
+        }
+    }
+}
+
 #[test]
 fn anchor() {
     let mut c = Camera::new([151.78, -32.93], 13., 0, 15);

@@ -273,6 +273,7 @@ impl HeatTarget {
         let mut bgra = vec![0; width as usize * height as usize * 4];
         let dx = w / f64::from(width);
         let dy = h / f64::from(height);
+        let mask = self.surface.map(|s| s.camera.globe_mask(2. * dx.max(dy)));
         for (y, row) in bgra.chunks_exact_mut(width as usize * 4).enumerate() {
             if y % 16 == 0 && cancel() {
                 return None;
@@ -283,15 +284,14 @@ impl HeatTarget {
                 for (j, pixel) in chunk.iter_mut().enumerate() {
                     *pixel = field.sample(p(j));
                 }
-                // Only test the globe silhouette where a kernel can
-                // cross the horizon. Interior spans need no inverse map.
-                if let Some(s) = self.surface
-                    && chunk.iter().any(|v| v[3] > 0)
-                    && (s.unproject(p(0)).is_none() || s.unproject(p(chunk.len() - 1)).is_none())
+                // Interior spans need no per-pixel clipping.
+                if let Some(coverage) = &mask
+                    && chunk.iter().any(|p| p[3] > 0)
+                    && (coverage(p(0)) < 1. || coverage(p(chunk.len() - 1)) < 1.)
                 {
                     for (j, pixel) in chunk.iter_mut().enumerate() {
-                        if pixel[3] > 0 && s.unproject(p(j)).is_none() {
-                            *pixel = [0; 4];
+                        if pixel[3] > 0 {
+                            pixel[3] = (f64::from(pixel[3]) * coverage(p(j))).round() as u8;
                         }
                     }
                 }
@@ -1037,6 +1037,39 @@ mod tests {
         // interpolating the two endpoint colours in BGRA space.
         assert_eq!(output.bgra[12..16], [0, 255, 0, 255]);
         assert!(source.project(&field, 100., &|| true).is_none());
+    }
+
+    #[test]
+    fn globe_heat_softens_the_rim_without_dimming_the_interior() {
+        let mut camera = meridian_map::Camera::new([0., 0.], 2., 0, 15);
+        (camera.w, camera.h) = (128, 100);
+        let surface = Surface::new(camera);
+        let target = HeatTarget {
+            transform: surface.transform(),
+            surface: Some(surface),
+            size: [128., 100.],
+            scale_factor: 2.,
+        };
+        // Constant density isolates coverage from the heat kernel and palette.
+        let field = HeatRaster {
+            w: 1,
+            h: 1,
+            density: vec![0.],
+            ramp: vec![[24, 66, 180, 220]],
+            step: 128.,
+            max_density: 1.,
+        };
+        for budget in [3_200., 51_200.] {
+            let image = target.project(&field, budget, &never).unwrap();
+            let width = image.width as usize;
+            let y = image.height as usize / 2;
+            let row = &image.bgra.as_chunks::<4>().0[y * width..(y + 1) * width];
+            assert_eq!(row[width / 2], [24, 66, 180, 220]);
+            for half in row.chunks_exact(width / 2) {
+                assert!(half.iter().any(|p| p[3] == 0));
+                assert!(half.iter().any(|p| p[..3] == [24, 66, 180] && (1..220).contains(&p[3])));
+            }
+        }
     }
 
     #[test]

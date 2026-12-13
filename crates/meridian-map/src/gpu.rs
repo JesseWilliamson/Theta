@@ -439,7 +439,7 @@ impl Renderer {
             g.uniform_4_f32(Some(&self.view), 1. / 256., 1. / 256., 1., 0.);
             g.uniform_3_f32(Some(&self.lens), 0., 1., 0.);
             g.uniform_3_f32(Some(&self.origin), -256., -256., 1.);
-            let mut reserved = [false; 24];
+            let mut reserved = [false; crate::globe::DETAIL_PAGES];
             globe.lookup.fill(-1);
             for (t, _) in tiles.clone() {
                 if let Some(i) = globe.pages.iter().position(|k| *k == Some(t.key)) {
@@ -449,9 +449,11 @@ impl Renderer {
             for (t, tile) in tiles.clone() {
                 let Key(z, x, y) = t.key;
                 let (dest, dx, dy) = if z >= 3 {
-                    let idx = ((x & 7) + 8 * (y & 7) + 64 * u32::from(z & 1)) as usize;
-                    if globe.lookup[idx] >= 0 {
-                        continue;
+                    // Wide and polar views can contain tiles eight columns
+                    // apart. Probe in the same order as sampleLevel in GLSL.
+                    let mut idx = ((x & 7) + 8 * (y & 7) + 64 * u32::from(z & 1)) as usize;
+                    while globe.lookup[idx] >= 0 {
+                        idx = (idx + 1) % globe.lookup.len();
                     }
                     let tag = ((x + 64 * y + 4096 * u32::from(z)) << 5) as i32;
                     if let Some(i) = globe.pages.iter().position(|k| *k == Some(t.key)) {
@@ -816,6 +818,29 @@ fn offscreen_projections_and_theme_switch() -> Result<()> {
             assert_eq!(unsafe { g.get_error() }, glow::NO_ERROR);
         }
     }
+    // The second page shares a lookup slot with a distant tile. A collision
+    // must not replace the land under the camera with the overview.
+    let mut c = Camera::new([10., -10.], 4., 0, 15);
+    (c.w, c.h) = (192, 128);
+    let pages = [crate::Key(4, 0, 8), crate::Key(4, 8, 8)];
+    unsafe {
+        renderer.draw(
+            g,
+            &c,
+            pages.into_iter().map(|key| {
+                (Instance { key, x: 0., y: 0., scale: 1. }, if key.1 == 0 { &blank } else { &solid })
+            }),
+            std::iter::empty(),
+            [0.4, 0.7, 1.],
+            crate::Theme::Default,
+            out.size,
+            [0.2, 0.4, 0.6],
+            Some(out.draw),
+        );
+    }
+    let pixels = out.read(g, out.size);
+    let [blue, green, red, _] = pixels.as_chunks::<4>().0[64 * 192 + 96];
+    assert!(green > blue && green > red, "missing globe page after collision");
     unsafe {
         solid.delete(g);
         blank.delete(g);

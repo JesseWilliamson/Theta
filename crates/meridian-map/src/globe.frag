@@ -14,8 +14,13 @@ vec3 sampleLevel(int level,vec2 uv,vec3 fallback){
  vec2 tile=vec2(fract(uv.x),uv.y)*float(1<<level);
  ivec2 cell=ivec2(floor(tile));
  int index=(cell.x&7)+8*(cell.y&7)+64*(level&1);
+ int tag=cell.x+64*cell.y+4096*level;
  int page=pages[index];
- if(page<0 || (page>>5)!=(cell.x+64*cell.y+4096*level))return fallback;
+ while(page>=0 && (page>>5)!=tag){
+   index=(index+1)&127;
+   page=pages[index];
+ }
+ if(page<0)return fallback;
  return textureLod(detail,vec3(fract(tile),float(page&31)),0.).rgb;
 }
 out vec4 frag;
