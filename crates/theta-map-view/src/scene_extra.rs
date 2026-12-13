@@ -121,24 +121,13 @@ fn anchors(
     } else if kind == LayerKind::Clusters {
         let Some(state) = core.ls.agg.get(&layer) else { return out };
         let AggOutput::Clusters(clusters) = &state.out else { return out };
-        for (k, rect) in &state.view.copies {
-            for c in clusters.iter() {
-                if c.xy[0] < rect.min[0] - 0.01 || c.xy[0] > rect.max[0] + 0.01 {
-                    continue;
-                }
-                let Some(screen) = cx.project([c.xy[0] + k, c.xy[1]]).filter(visible) else { continue };
-                if c.count == 1 {
-                    out.push(Anchor { area: 0., id: c.feature as usize, screen, marker: true });
-                } else {
-                    let r = f64::from(cluster_radius(c.count));
-                    reserved.push(Candidate {
-                        id: 0,
-                        x: screen[0] - r,
-                        y: screen[1] - r,
-                        w: r * 2.,
-                        h: r * 2.,
-                    });
-                }
+        for c in clusters.iter() {
+            let Some(screen) = cx.project(cx.t.nearest(c.xy)).filter(visible) else { continue };
+            if c.count == 1 {
+                out.push(Anchor { area: 0., id: c.feature as usize, screen, marker: true });
+            } else {
+                let r = f64::from(cluster_radius(c.count));
+                reserved.push(Candidate { id: 0, x: screen[0] - r, y: screen[1] - r, w: r * 2., h: r * 2. });
             }
         }
     } else {

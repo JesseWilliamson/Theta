@@ -21,6 +21,13 @@ impl Transform {
     pub fn linear(center: Coord, half: Coord, scale: Coord) -> Self {
         Self { center, half, scale, orientation: [0., 1., 1., 0.] }
     }
+    /// Choose the nearest copy at draw time. Planar coordinates never wrap.
+    pub fn nearest(self, mut point: Coord) -> Coord {
+        if self.scale[1] > 0. {
+            point[0] += (self.center[0] - point[0]).round();
+        }
+        point
+    }
     pub fn axis_aligned(&self) -> bool {
         self.orientation == [0., 1., 1., 0.]
     }

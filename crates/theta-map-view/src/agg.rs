@@ -71,6 +71,24 @@ pub struct AggView {
     pub copies: Vec<(f64, BBox)>,
 }
 
+impl AggView {
+    /// Group the whole layer once per half zoom. Neither the globe's apparent
+    /// radius nor the current latitude is a measure of Mercator zoom.
+    pub fn lattice(camera: crate::camera::Camera) -> Self {
+        let level = cluster_level(camera.transform().scale[0]);
+        let scale = 2f64.powf(f64::from(level) / 2.);
+        Self {
+            transform: Transform::linear(
+                [0.; 2],
+                [0.; 2],
+                [scale, scale.copysign(camera.transform().scale[1])],
+            ),
+            size: [0.; 2],
+            copies: Vec::new(),
+        }
+    }
+}
+
 // ---- heatmap -------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -583,7 +601,7 @@ pub fn hex_corners(cell_world: f64, center: Coord) -> [Coord; 6] {
     })
 }
 
-/// Bin the visible points into hexagons or squares of `o.cell_px` px at the view's scale.
+/// Bin all points into hexagons or squares of `o.cell_px` px at the view's scale.
 /// The lattice is anchored at the world origin, so panning never reshuffles membership.
 /// `w` holds the numeric column for Sum/Mean/Min/Max.
 pub fn bin(
@@ -595,40 +613,38 @@ pub fn bin(
     cancel: &dyn Fn() -> bool,
 ) -> Option<BinResult> {
     let scale = view.transform.scale[0].abs();
-    let cell_world = f64::from(o.cell_px) / scale;
-    let mw = f64::from(o.cell_px) / scale;
+    // Fit a whole number of columns around the equator so seam cells meet.
+    let columns =
+        if view.transform.scale[1] > 0. { (scale / f64::from(o.cell_px)).round().max(1.) as i32 } else { 0 };
+    let cell_world = if columns > 0 { 1. / f64::from(columns) } else { f64::from(o.cell_px) / scale };
     let mut map: HashMap<(i32, i32), BinCell> = HashMap::new();
-    for (k, r) in &view.copies {
-        for (i, c) in pts.xy.iter().enumerate() {
-            if i % 65536 == 0 && cancel() {
-                return None;
-            }
-            if c[0] < r.min[0] - mw || c[0] > r.max[0] + mw || c[1] < r.min[1] - mw || c[1] > r.max[1] + mw {
-                continue;
-            }
-            // Cells live in the world of their copy (offset `k` included).
-            let p = [c[0] + k, c[1]];
-            let key = cell_at(hex, cell_world, scale, p);
-            let cell = map.entry(key).or_insert_with(|| BinCell {
-                cx: key.0,
-                cy: key.1,
-                center: cell_center(hex, cell_world, scale, key),
-                count: 0,
-                sum: 0.0,
-                min: f64::INFINITY,
-                max: f64::NEG_INFINITY,
-                numeric: 0,
-                value: 0.0,
-                class: 0,
-            });
-            cell.count += 1;
-            if let Some(x) = w.map(|w| w[i]).filter(|x| !x.is_nan()) {
-                let x = f64::from(x);
-                cell.sum += x;
-                cell.min = cell.min.min(x);
-                cell.max = cell.max.max(x);
-                cell.numeric += 1;
-            }
+    for (i, c) in pts.xy.iter().enumerate() {
+        if i % 65536 == 0 && cancel() {
+            return None;
+        }
+        let mut key = cell_at(hex, cell_world, scale, *c);
+        if columns > 0 {
+            key.0 = key.0.rem_euclid(columns);
+        }
+        let cell = map.entry(key).or_insert_with(|| BinCell {
+            cx: key.0,
+            cy: key.1,
+            center: cell_center(hex, cell_world, scale, key),
+            count: 0,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            numeric: 0,
+            value: 0.0,
+            class: 0,
+        });
+        cell.count += 1;
+        if let Some(x) = w.map(|w| w[i]).filter(|x| !x.is_nan()) {
+            let x = f64::from(x);
+            cell.sum += x;
+            cell.min = cell.min.min(x);
+            cell.max = cell.max.max(x);
+            cell.numeric += 1;
         }
     }
     let mut cells: Vec<BinCell> = map.into_values().collect();
@@ -786,8 +802,6 @@ pub struct AggDone {
     pub layer: usize,
     /// Data set.
     pub generation: u64,
-    /// The view it was computed for.
-    pub view: AggView,
     pub version: u64,
     pub projected: Option<(HeatTarget, HeatPixels)>,
     /// The result.
@@ -926,7 +940,6 @@ fn worker_loop(shared: Arc<AggShared>) {
             projected,
             layer,
             generation: job.source.generation,
-            view: job.view,
             out,
             millis: started.elapsed().as_secs_f64() * 1000.0,
         };
@@ -1282,7 +1295,7 @@ mod tests {
     }
 
     #[test]
-    fn bins_count_every_visible_point_and_aggregate_values() {
+    fn bins_count_every_point_and_aggregate_values() {
         let pts: Vec<Coord> = (0..100).map(|i| [(i % 10) as f64 * 0.01, (i / 10) as f64 * 0.01]).collect();
         let s = set(&pts);
         let w: Vec<f32> = (0..100).map(|i| i as f32).collect();
@@ -1307,6 +1320,36 @@ mod tests {
                 assert!((c.class as usize) < sum.colors.len());
             }
         }
+    }
+
+    #[test]
+    fn rotating_the_globe_preserves_bin_classes_and_cluster_membership() {
+        let pts = set(&[[0.1, 0.2], [0.102, 0.201], [0.7, 0.6], [0.8, 0.2]]);
+        let sample = |centre, flat| {
+            let mut c = meridian_map::Camera::new(centre, 3.4, 0, 15);
+            c.flat = flat;
+            c.update_projection();
+            let v = AggView::lattice(crate::camera::Camera::Geo(c));
+            let b = bin(&pts, None, &v, true, &LayerStyle::default().bins, &never).unwrap();
+            let clusters = cluster(&pts, cluster_level(v.transform.scale[0]), 44., &never).unwrap();
+            (
+                b.cells.into_iter().map(|c| (c.center, c.class, c.count)).collect::<Vec<_>>(),
+                clusters.into_iter().map(|c| (c.xy, c.count)).collect::<Vec<_>>(),
+            )
+        };
+        let base = sample([0., 0.], false);
+        assert_eq!(base.0.iter().map(|c| c.2).sum::<u32>(), 4);
+        assert_eq!(base, sample([179., 80.], false));
+        assert_eq!(base, sample([-140., -65.], true));
+    }
+
+    #[test]
+    fn hexagons_share_one_cell_across_the_date_line() {
+        let pts = set(&[[0.999, 0.], [0.001, 0.]]);
+        let view = AggView::lattice(crate::camera::Camera::geo([0., 0.], 2., [640., 480.]));
+        let b = bin(&pts, None, &view, true, &LayerStyle::default().bins, &never).unwrap();
+        assert_eq!(b.cells.len(), 1);
+        assert_eq!(b.cells[0].count, 2);
     }
 
     #[test]

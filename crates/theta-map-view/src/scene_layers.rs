@@ -38,7 +38,11 @@ pub fn paint_aggregates(
         if !core.layers[layer].visible || !kind.is_aggregate() {
             continue;
         }
-        let mut request = AggView { transform: cx.t, size: sz, copies: copies.clone() };
+        let mut request = if kind == LayerKind::Heatmap {
+            AggView { transform: cx.t, size: sz, copies: copies.clone() }
+        } else {
+            AggView::lattice(core.camera)
+        };
         let target = (kind == LayerKind::Heatmap).then(|| {
             if cx.surface.is_some() {
                 // Surface::project wraps around the date line. Query each
@@ -54,8 +58,7 @@ pub fn paint_aggregates(
         });
         core.request_agg(layer, request.clone(), target);
         let st = core.style(layer).clone();
-        let Some(AggState { kind: k2, out, image_target, image, view, .. }) = core.ls.agg.get_mut(&layer)
-        else {
+        let Some(AggState { kind: k2, out, image_target, image, .. }) = core.ls.agg.get_mut(&layer) else {
             continue;
         };
         if *k2 != kind {
@@ -84,8 +87,13 @@ pub fn paint_aggregates(
                 let lim = MARGIN + f64::from(st.bins.cell_px);
                 {
                     for c in &b.cells {
-                        let Some(s) = cx.project(c.center) else { continue };
-                        if s[0] < -lim || s[0] > sz[0] + lim || s[1] < -lim || s[1] > sz[1] + lim {
+                        let center = cx.t.nearest(c.center);
+                        let screen = cx.project(center);
+                        // The horizon may cut through a cell even when its centre is behind it.
+                        let s = screen.unwrap_or_default();
+                        if screen.is_some()
+                            && (s[0] < -lim || s[0] > sz[0] + lim || s[1] < -lim || s[1] > sz[1] + lim)
+                        {
                             continue;
                         }
                         let slot = usize::from(c.class).min(b.colors.len().saturating_sub(1));
@@ -94,15 +102,18 @@ pub fn paint_aggregates(
                         if projected(cx) {
                             let h = b.cell_world * 0.48;
                             let ring = if b.hex {
-                                hex_corners(b.cell_world * 0.96, c.center).to_vec()
+                                hex_corners(b.cell_world * 0.96, center).to_vec()
                             } else {
                                 vec![
-                                    [c.center[0] - h, c.center[1] - h],
-                                    [c.center[0] + h, c.center[1] - h],
-                                    [c.center[0] + h, c.center[1] + h],
-                                    [c.center[0] - h, c.center[1] + h],
+                                    [center[0] - h, center[1] - h],
+                                    [center[0] + h, center[1] - h],
+                                    [center[0] + h, center[1] + h],
+                                    [center[0] - h, center[1] + h],
                                 ]
                             };
+                            if screen.is_none() && !ring.iter().any(|&p| cx.project(p).is_some()) {
+                                continue;
+                            }
                             let rings = polygon_rings(cx, 0.0, &[ring], &mut Vec::new());
                             if cx.surface.is_some() {
                                 if let Some(path) = fill_path(cx, &rings) {
@@ -115,7 +126,7 @@ pub fn paint_aggregates(
                             }
                         } else if b.hex {
                             // A 4% gap shows the cells as separate hexagons.
-                            let ring = hex_corners(b.cell_world * 0.96, c.center);
+                            let ring = hex_corners(b.cell_world * 0.96, center);
                             let pts: Vec<_> = ring.iter().map(|p| cx.pt(cx.t.apply(*p))).collect();
                             for i in 0..6 {
                                 m.triangle(cx.pt(s), pts[i], pts[(i + 1) % 6], col, window);
@@ -142,29 +153,23 @@ pub fn paint_aggregates(
                 };
                 let rim = hsla(0.0, 0.0, 1.0, 0.9);
                 let mut labels: Vec<(Coord, String)> = Vec::new();
-                for (k, rect) in &view.copies {
-                    let k = *k;
-                    for c in cl.iter() {
-                        if c.xy[0] < rect.min[0] - 0.01 || c.xy[0] > rect.max[0] + 0.01 {
-                            continue;
-                        }
-                        let Some(s) = cx.project([c.xy[0] + k, c.xy[1]]) else { continue };
-                        if c.count == 1 {
-                            markers.push((c.feature as usize, s));
-                            continue;
-                        }
-                        let r = cluster_radius(c.count);
-                        if s[0] < -f64::from(r)
-                            || s[0] > sz[0] + f64::from(r)
-                            || s[1] < -f64::from(r)
-                            || s[1] > sz[1] + f64::from(r)
-                        {
-                            continue;
-                        }
-                        circle(cx, s, r, base, 1.5, rim, window);
-                        if c.count > 1 {
-                            labels.push((s, crate::classify::short_number(f64::from(c.count))));
-                        }
+                for c in cl.iter() {
+                    let Some(s) = cx.project(cx.t.nearest(c.xy)) else { continue };
+                    if c.count == 1 {
+                        markers.push((c.feature as usize, s));
+                        continue;
+                    }
+                    let r = cluster_radius(c.count);
+                    if s[0] < -f64::from(r)
+                        || s[0] > sz[0] + f64::from(r)
+                        || s[1] < -f64::from(r)
+                        || s[1] > sz[1] + f64::from(r)
+                    {
+                        continue;
+                    }
+                    circle(cx, s, r, base, 1.5, rim, window);
+                    if c.count > 1 {
+                        labels.push((s, crate::classify::short_number(f64::from(c.count))));
                     }
                 }
                 for (s, text) in labels {

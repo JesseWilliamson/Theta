@@ -40,8 +40,6 @@ pub struct LayerRt {
 pub struct AggState {
     /// The kind it belongs to (a result for another kind is not shown).
     pub kind: LayerKind,
-    /// The view it was computed for; painting maps it onto the current one.
-    pub view: AggView,
     /// The result.
     pub out: AggOutput,
     pub image_target: Option<HeatTarget>,
@@ -399,10 +397,8 @@ impl Core {
             (None, None)
         };
         let bin_column = self.style(d.layer).bins.column.clone();
-        if let Some(old) = self
-            .ls
-            .agg
-            .insert(d.layer, AggState { kind, view: d.view, out: d.out, image_target, image, bin_column })
+        if let Some(old) =
+            self.ls.agg.insert(d.layer, AggState { kind, out: d.out, image_target, image, bin_column })
             && let Some(img) = old.image
         {
             self.ls.retired.push(img);
@@ -480,14 +476,20 @@ impl Core {
 
     /// A line describing the hexagon or grid cell under `p`, e.g. "Sum 1,234 · 56 features".
     pub fn bin_hover(&self, p: [f64; 2]) -> Option<String> {
-        let w = self.pointer_world(p)?;
+        let mut w = self.pointer_world(p)?;
+        if self.prepared.mode == Mode::Geographic {
+            w[0] = w[0].rem_euclid(1.);
+        }
         for (i, l) in self.layers.iter().enumerate().rev() {
             if !l.visible || !matches!(self.kind(i), LayerKind::Hexagons | LayerKind::Grid) {
                 continue;
             }
             let Some(b) = self.bins_of(i) else { continue };
             {
-                let key = crate::agg::cell_at(b.hex, b.cell_world, b.scale, w);
+                let mut key = crate::agg::cell_at(b.hex, b.cell_world, b.scale, w);
+                if self.prepared.mode == Mode::Geographic {
+                    key.0 = key.0.rem_euclid((1. / b.cell_world).round() as i32);
+                }
                 if let Some(&ci) = b.lookup.get(&key) {
                     let c = &b.cells[ci];
                     let v = crate::classify::short_number(c.value);
@@ -509,28 +511,22 @@ impl Core {
             if !l.visible || self.kind(i) != LayerKind::Clusters {
                 continue;
             }
-            let Some(AggState { out: AggOutput::Clusters(cl), kind: LayerKind::Clusters, view, .. }) =
+            let Some(AggState { out: AggOutput::Clusters(cl), kind: LayerKind::Clusters, .. }) =
                 self.ls.agg.get(&i)
             else {
                 continue;
             };
             let mut best: Option<(f64, &Cluster)> = None;
-            for (k, rect) in &view.copies {
-                let k = *k;
-                for c in cl.iter() {
-                    if c.xy[0] < rect.min[0] - 0.01 || c.xy[0] > rect.max[0] + 0.01 {
-                        continue;
-                    }
-                    let Some(s) = self.project_world([c.xy[0] + k, c.xy[1]]) else { continue };
-                    let hit = if c.count == 1 {
-                        self.on_marker(c.feature as usize, s, p)
-                    } else {
-                        (s[0] - p[0]).hypot(s[1] - p[1])
-                            <= f64::from(crate::agg::cluster_radius(c.count)) + 2.
-                    };
-                    if hit && best.is_none_or(|(y, prev)| (s[1], c.feature) > (y, prev.feature)) {
-                        best = Some((s[1], c));
-                    }
+            let t = self.camera.transform();
+            for c in cl.iter() {
+                let Some(s) = self.project_world(t.nearest(c.xy)) else { continue };
+                let hit = if c.count == 1 {
+                    self.on_marker(c.feature as usize, s, p)
+                } else {
+                    (s[0] - p[0]).hypot(s[1] - p[1]) <= f64::from(crate::agg::cluster_radius(c.count)) + 2.
+                };
+                if hit && best.is_none_or(|(y, prev)| (s[1], c.feature) > (y, prev.feature)) {
+                    best = Some((s[1], c));
                 }
             }
             if let Some((_, c)) = best {
