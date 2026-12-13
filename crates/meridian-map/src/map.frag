@@ -1,7 +1,6 @@
 #version 330 core
 flat in vec4 color;
-// Clip buffered features at a covered sample along tilted tile edges.
-centroid in vec2 local;
+in vec2 local;
 out vec4 frag;
 uniform int passKind;
 uniform bool dark;
@@ -16,6 +15,5 @@ void main(){
         frag=vec4(mix(horizon,sky,falloff),1.-smoothstep(.095,.228,ray));
         return;
     }
-    if (any(lessThan(local,vec2(0))) || any(greaterThanEqual(local,vec2(512)))) discard;
     frag=color;
 }

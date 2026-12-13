@@ -23,8 +23,8 @@ Section: devel
 Priority: optional
 Architecture: amd64
 Maintainer: Jesse Williamson
-Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libvulkan1
-Recommends: mesa-vulkan-drivers
+Depends: libc6 (>= 2.35), libgcc-s1, libstdc++6, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libxcb1, libvulkan1, libegl1
+Recommends: mesa-vulkan-drivers, libegl-mesa0, libgl1-mesa-dri
 Homepage: https://github.com/JesseWilliamson/Theta
 Description: Keyboard-first database IDE with a SQL editor and map view
 CONTROL

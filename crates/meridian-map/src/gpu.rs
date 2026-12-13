@@ -459,6 +459,9 @@ impl Renderer {
                     reserved[i] = true;
                 }
             }
+            for i in 0..4 {
+                g.enable(glow::CLIP_DISTANCE0 + i);
+            }
             for (t, tile) in tiles.clone() {
                 let Key(z, x, y) = t.key;
                 let (dest, dx, dy) = if z >= 3 {
@@ -519,6 +522,9 @@ impl Renderer {
                     glow::NEAREST,
                 );
             }
+            for i in 0..4 {
+                g.disable(glow::CLIP_DISTANCE0 + i);
+            }
             g.bind_vertex_array(Some(self.vao));
             globe.display(g, c, prev != globe.loaded, backing, target, size);
             if labels {
@@ -553,6 +559,9 @@ impl Renderer {
                     glow::ONE_MINUS_SRC_ALPHA,
                 );
             }
+            for i in 0..4 {
+                g.enable(glow::CLIP_DISTANCE0 + i);
+            }
             for (t, tile) in underlay.chain(tiles) {
                 self.draw_ground(g, c, t, tile);
                 if labels && t.key.0 == level {
@@ -572,6 +581,9 @@ impl Renderer {
                         }
                     }
                 }
+            }
+            for i in 0..4 {
+                g.disable(glow::CLIP_DISTANCE0 + i);
             }
             if fading {
                 g.disable(glow::BLEND);
