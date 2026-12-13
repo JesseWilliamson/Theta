@@ -103,6 +103,8 @@ struct Sample {
 pub struct HeatIndex {
     points: Vec<Sample>,
     nodes: Vec<HeatNode>,
+    // Only the live pass uses this cache. The worker never blocks drawing.
+    preview: Mutex<Option<(f64, MercatorField)>>,
 }
 
 struct HeatNode {
@@ -123,7 +125,7 @@ impl HeatIndex {
                 (weight.is_finite() && weight > 0.).then_some(Sample { xy, weight })
             })
             .collect();
-        let mut index = Self { points, nodes: Vec::new() };
+        let mut index = Self { points, nodes: Vec::new(), preview: Mutex::default() };
         if !index.points.is_empty() {
             index.build(0, index.points.len());
         }
@@ -155,6 +157,12 @@ impl HeatIndex {
         };
         self.nodes.push(HeatNode { bounds, centre, points: start..end, children });
         self.nodes.len() - 1
+    }
+
+    /// A fixed transfer curve in units of one average observation. A single
+    /// point stays cool and a hot neighbourhood elsewhere cannot recolour it.
+    fn unit(&self) -> f32 {
+        self.nodes.last().map_or(1., |root| root.centre.weight / self.points.len() as f32)
     }
 
     fn visit(
@@ -250,27 +258,6 @@ pub struct HeatPixels {
 }
 
 impl HeatTarget {
-    fn screen(self, world: Coord) -> Option<Coord> {
-        self.surface.map_or_else(|| Some(self.transform.apply(world)), |s| s.project(world))
-    }
-
-    /// Zoomed into a small patch of the globe, restrict preview work to
-    /// nearby branches. A view that includes sky falls back to the globe.
-    fn globe_patch(self, padding: f64) -> Option<BBox> {
-        let s = self.surface?;
-        let center = self.transform.center;
-        let mut b = BBox { min: center, max: center };
-        for i in 0..=4 {
-            for j in 0..=4 {
-                let point = |axis: usize, t| (self.size[axis] + 2. * padding) * f64::from(t) / 4. - padding;
-                let mut xy = s.unproject([point(0, i), point(1, j)])?;
-                xy[0] += (center[0] - xy[0]).round();
-                b = b.union(BBox { min: xy, max: xy });
-            }
-        }
-        Some(b)
-    }
-
     pub fn render(
         self,
         index: &HeatIndex,
@@ -397,9 +384,7 @@ pub fn kde(
     screen_density(index, view, target, o, opacity, false, cancel)
 }
 
-/// Project centres first so the radius stays in screen pixels through pitch,
-/// rotation and changes in globe curvature. The separable Gaussian runs on
-/// a finer lattice for narrow kernels. Colour is evaluated at display scale.
+/// Only the display sampling rate changes between preview and final render.
 fn screen_density(
     index: &HeatIndex,
     view: &AggView,
@@ -419,79 +404,78 @@ fn screen_density(
     let (rw, rh) =
         ((view.size[0] / step).ceil().max(1.0) as usize, (view.size[1] / step).ceil().max(1.0) as usize);
     let sigma_screen = f64::from(o.radius_px) / 2.0;
-    let sigma = (sigma_screen / step).max(0.5);
-    // Include the kernel outside the viewport so panning past a point
-    // gradually reveals its influence before the point itself enters.
-    let kernel = gaussian_kernel(sigma);
-    let pad = kernel.len() / 2;
-    let (w, h) = (rw + 2 * pad, rh + 2 * pad);
-    let margin = (pad + 1) as f64 * step;
-    let mut acc = vec![0f32; w * h];
-    let scale = view.transform.scale[0].abs().max(1e-300);
-    let mw = margin / scale;
-    let tolerance = if live { (sigma_screen * 0.25).min(6.) } else { 0.5 } / scale;
-    let budget = if !live {
-        usize::MAX
-    } else if source.surface.is_some() {
-        16_384
-    } else {
-        65_536
-    };
-    let patch = if live { source.globe_patch(margin) } else { None };
-    for &(k, mut area) in &view.copies {
-        if cancel() {
-            return None;
-        }
-        area.min = area.min.map(|v| v - mw);
-        area.max = area.max.map(|v| v + mw);
-        let visible = |mut b: BBox| {
-            if let Some(patch) = patch {
-                let shift = (patch.center()[0] - b.center()[0]).round();
-                b.min[0] += shift;
-                b.max[0] += shift;
-                return patch.intersects(&b);
-            }
-            area.intersects(&b)
-        };
-        index.visit(visible, tolerance, budget, cancel, |p| {
-            let Some(s) = source.screen([p.xy[0] + k, p.xy[1]]) else { return };
-            if s[0] < -margin
-                || s[1] < -margin
-                || s[0] > view.size[0] + margin
-                || s[1] > view.size[1] + margin
-            {
-                return;
-            }
-            let (fx, fy) = (s[0] / step + pad as f64 - 0.5, s[1] / step + pad as f64 - 0.5);
-            let (ix, iy) = (fx.floor(), fy.floor());
-            let (ax, ay) = ((fx - ix) as f32, (fy - iy) as f32);
-            for (dx, dy, wt) in [
-                (0, 0, (1.0 - ax) * (1.0 - ay)),
-                (1, 0, ax * (1.0 - ay)),
-                (0, 1, (1.0 - ax) * ay),
-                (1, 1, ax * ay),
-            ] {
-                let (px, py) = (ix as isize + dx, iy as isize + dy);
-                if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
-                    acc[py as usize * w + px as usize] += p.weight * wt;
-                }
-            }
-        })?;
-    }
-    let dens = blur(&acc, w, h, &kernel, cancel)?;
-    let rows = dens.chunks_exact(w).skip(pad).take(rh).map(|r| &r[pad..pad + rw]);
-    let max = rows.clone().flatten().copied().fold(0f32, f32::max);
-    // An isolated, unweighted observation stays cool even when there are
-    // no denser neighbourhoods in view. Keep values above 1 until sampling
-    // so interpolation can recover the true edge of a saturated hotspot.
-    let unit_peak = kernel[pad].powi(2);
-    let scale = if o.weight.is_none() { max.max(3.5 * unit_peak) } else { max };
     const LAST: usize = 4095;
     let ramp = (0..=LAST).map(|i| heat_color(i as f32 / LAST as f32, o, opacity)).collect();
-    let gain = if scale > 0. { LAST as f32 * o.intensity / scale } else { 0. };
-    let mut density = Vec::with_capacity(rw * rh);
-    for row in rows {
-        density.extend(row.iter().map(|d| d * gain));
+    let unit = index.unit();
+    let transfer = |d: f32| LAST as f32 * o.intensity * d / (2.5 * unit + d);
+    if source.transform.scale[1] > 0. {
+        // Sample the same geographic kernel all the way to the horizon.
+        // Projecting point centres before convolution squeezes unrelated
+        // observations together at the rim and drops those just behind it.
+        let globe = source.surface.map(|s| s.camera.globe_sampler());
+        let scale = source.surface.map_or(source.transform.scale[0], |s| s.camera.world());
+        let sigma = sigma_screen / scale;
+        let mut field = if live {
+            index
+                .preview
+                .lock()
+                .ok()
+                .and_then(|mut cache| cache.take())
+                .filter(|(s, _)| *s == sigma)
+                .map(|(_, field)| field)
+                .unwrap_or_default()
+        } else {
+            MercatorField::default()
+        };
+        let mut density = vec![0.; rw * rh];
+        for (y, row) in density.chunks_exact_mut(rw).enumerate() {
+            if y % 8 == 0 && cancel() {
+                return None;
+            }
+            for (x, d) in row.iter_mut().enumerate() {
+                let p = [(x as f64 + 0.5) * step, (y as f64 + 0.5) * step];
+                let w = if let Some(project) = &globe {
+                    let Some(w) = project(p) else {
+                        continue;
+                    };
+                    w
+                } else {
+                    let [u, v] = source.transform.invert(p);
+                    if (u - source.transform.center[0]).abs() > 0.5 {
+                        continue;
+                    }
+                    [u.rem_euclid(1.), v]
+                };
+                *d = transfer(field.sample(index, w, sigma, cancel)?);
+            }
+        }
+        if live && let Ok(mut cache) = index.preview.lock() {
+            *cache = Some((sigma, field));
+        }
+        return Some(HeatRaster {
+            w: rw,
+            h: rh,
+            step,
+            ramp,
+            #[cfg(test)]
+            max_density: density.iter().copied().fold(0., f32::max),
+            density,
+        });
+    }
+    // On an axis-aligned plane the two 1-D convolutions are equivalent
+    // and avoid a tree traversal per sample on large data sets.
+    let mut transform = view.transform;
+    transform.half = transform.half.map(|v| v / step);
+    transform.scale = transform.scale.map(|v| v / step);
+    let mut density =
+        convolve(index, transform, &view.copies, [rw, rh], (sigma_screen / step).max(0.5), cancel)?;
+    if density.is_empty() {
+        density.resize(rw * rh, 0.);
+    }
+    #[cfg(test)]
+    let max = density.iter().copied().fold(0., f32::max);
+    for d in &mut density {
+        *d = transfer(*d);
     }
     Some(HeatRaster {
         w: rw,
@@ -502,6 +486,119 @@ fn screen_density(
         #[cfg(test)]
         max_density: max,
     })
+}
+
+/// Gaussian convolution on a flat lattice, with a halo so adjacent patches
+/// compute identical samples at their common boundary.
+fn convolve(
+    index: &HeatIndex,
+    transform: Transform,
+    copies: &[(f64, BBox)],
+    [rw, rh]: [usize; 2],
+    sigma: f64,
+    cancel: &dyn Fn() -> bool,
+) -> Option<Vec<f32>> {
+    // Include the kernel outside the viewport so panning past a point
+    // gradually reveals its influence before the point itself enters.
+    let kernel = gaussian_kernel(sigma);
+    let pad = kernel.len() / 2;
+    let (w, h) = (rw + 2 * pad, rh + 2 * pad);
+    let margin = (pad + 1) as f64;
+    let mut acc = Vec::new();
+    let scale = transform.scale[0].abs().max(1e-300);
+    let mw = margin / scale;
+    let tolerance = 0.5 / scale;
+    for &(k, mut area) in copies {
+        if cancel() {
+            return None;
+        }
+        area.min = area.min.map(|v| v - mw);
+        area.max = area.max.map(|v| v + mw);
+        index.visit(
+            |b| area.intersects(&b),
+            tolerance,
+            usize::MAX,
+            cancel,
+            |p| {
+                let s = transform.apply([p.xy[0] + k, p.xy[1]]);
+                if s[0] < -margin || s[1] < -margin || s[0] > rw as f64 + margin || s[1] > rh as f64 + margin
+                {
+                    return;
+                }
+                if acc.is_empty() {
+                    acc.resize(w * h, 0f32);
+                }
+                let (fx, fy) = (s[0] + pad as f64 - 0.5, s[1] + pad as f64 - 0.5);
+                let (ix, iy) = (fx.floor(), fy.floor());
+                let (ax, ay) = ((fx - ix) as f32, (fy - iy) as f32);
+                for (dx, dy, wt) in [
+                    (0, 0, (1.0 - ax) * (1.0 - ay)),
+                    (1, 0, ax * (1.0 - ay)),
+                    (0, 1, (1.0 - ax) * ay),
+                    (1, 1, ax * ay),
+                ] {
+                    let (px, py) = (ix as isize + dx, iy as isize + dy);
+                    if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                        acc[py as usize * w + px as usize] += p.weight * wt;
+                    }
+                }
+            },
+        )?;
+    }
+    if acc.is_empty() {
+        return Some(Vec::new());
+    }
+    let dens = blur(&acc, w, h, &kernel, cancel)?;
+    let rows = dens.chunks_exact(w).skip(pad).take(rh).map(|r| &r[pad..pad + rw]);
+
+    let unit_peak = kernel[pad].powi(2);
+    Some(rows.flatten().map(|d| d / unit_peak).collect())
+}
+
+/// Only materialise patches sampled by this frame. A neighbourhood's
+/// position, extent and kernel are independent of the screen and bearing.
+#[derive(Default)]
+struct MercatorField {
+    patches: HashMap<(i32, i32), Vec<f32>>,
+}
+
+impl MercatorField {
+    fn sample(
+        &mut self,
+        index: &HeatIndex,
+        [x, y]: Coord,
+        sigma: f64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Option<f32> {
+        const SIDE: usize = 32;
+        const STRIDE: usize = SIDE + 1;
+        let scale = (4. / sigma).round().max(1.);
+        let [u, v] = [x * scale, y * scale];
+        let key = (cell_index(u, SIDE as f64), cell_index(v, SIDE as f64));
+        let origin = [key.0, key.1].map(|i| f64::from(i) * SIDE as f64);
+        if self.patches.len() >= 2048 {
+            self.patches.clear();
+        }
+        let patch = match self.patches.entry(key) {
+            std::collections::hash_map::Entry::Occupied(p) => p.into_mut(),
+            std::collections::hash_map::Entry::Vacant(p) => {
+                let t = Transform::linear(origin.map(|s| s / scale), [0.5; 2], [scale; 2]);
+                let area = t.world_rect([STRIDE as f64; 2], 0.);
+                let copies = [-1., 0., 1.].map(|k| {
+                    (k, BBox { min: [area.min[0] - k, area.min[1]], max: [area.max[0] - k, area.max[1]] })
+                });
+                p.insert(convolve(index, t, &copies, [STRIDE; 2], sigma * scale, cancel)?)
+            }
+        };
+        if patch.is_empty() {
+            return Some(0.);
+        }
+        let local = |offset: f64| (offset as usize).min(SIDE - 1);
+        let i = local(v - origin[1]) * STRIDE + local(u - origin[0]);
+        let (dx, dy) = ((u - u.floor()) as f32, (v - v.floor()) as f32);
+        let row = |i: usize| patch[i] * (1. - dx) + patch[i + 1] * dx;
+        Some(row(i) * (1. - dy) + row(i + STRIDE) * dy)
+    }
 }
 
 // ---- hexagon and grid bins -----------------------------------------------------------
@@ -1028,7 +1125,7 @@ mod tests {
 
     fn view(scale: f64, center: Coord) -> AggView {
         AggView {
-            transform: Transform::linear(center, [200.0, 100.0], [scale, scale]),
+            transform: Transform::linear(center, [200.0, 100.0], [scale, -scale]),
             size: [400.0, 200.0],
             copies: vec![(0.0, BBox { min: [-1e9, -1e9], max: [1e9, 1e9] })],
         }
@@ -1129,14 +1226,12 @@ mod tests {
             copies: vec![(0., BBox { min: [0.; 2], max: [1.; 2] })],
         };
         let index = HeatIndex::new(&set(&[[0.0001, 0.5]]), None);
-        let patch = target.globe_patch(55.).unwrap();
-        assert!(patch.max[0] > 1. && patch.width() < 0.1);
         let live = target.render(&index, &view, &LayerStyle::default(), true, &never).unwrap();
         assert!(live.bgra.chunks_exact(4).any(|p| p[3] > 190));
     }
 
     #[test]
-    fn pitched_heatmap_keeps_a_round_kernel_in_screen_pixels() {
+    fn pitched_heatmap_keeps_a_round_kernel_in_world_coordinates() {
         let mut camera = meridian_map::Camera::new([151., -33.], 12., 0, 15);
         camera.w = 256;
         camera.h = 256;
@@ -1148,8 +1243,10 @@ mod tests {
         let grid = HeatIndex::new(&set(&[transform.center]), None);
         let field =
             screen_density(&grid, &view, source, &LayerStyle::default().heatmap, 1., false, &never).unwrap();
-        let a = field.sample([148., 128.])[3];
-        let b = field.sample([128., 148.])[3];
+        let [x, y] = transform.center;
+        let r = 20. / camera.world();
+        let a = field.sample(transform.apply([x + r, y]))[3];
+        let b = field.sample(transform.apply([x, y + r]))[3];
         assert!(a > 0 && a.abs_diff(b) < 15, "{a} vs {b}");
     }
 
@@ -1191,6 +1288,52 @@ mod tests {
         assert!(alpha(&moving, 350) > 190);
         assert!(alpha(&moving, 223).abs_diff(alpha(&initial, 223)) <= 2);
         assert_eq!(moving.bgra, render(60., false).bgra);
+    }
+
+    #[test]
+    fn pan_does_not_recolour_a_point_when_a_hotspot_leaves_the_view() {
+        let mut coords = vec![[0., 0.]];
+        coords.extend([[1.7, 0.]; 40]);
+        let index = HeatIndex::new(&set(&coords), None);
+        let sample = |x| {
+            let v = view(100., [x, 0.]);
+            let field = kde(&index, &v, &LayerStyle::default().heatmap, 1., &never).unwrap();
+            field.sample(v.transform.apply([0., 0.]))
+        };
+        assert!(sample(0.)[3] > 0);
+        assert_eq!(sample(0.), sample(-1.));
+    }
+
+    #[test]
+    fn density_is_continuous_across_patches_and_the_antimeridian() {
+        let index = HeatIndex::new(&set(&[[0., 0.5], [0.999, 0.5], [0.5, 0.5]]), None);
+        let mut field = MercatorField::default();
+        let mut sample = |x| field.sample(&index, [x, 0.5], 4. / 512., &never).unwrap();
+        assert!(sample(0.) > 1.9);
+        assert!((sample(0.) - sample(1.)).abs() < 0.001);
+        assert!((sample(0.5 - 1e-8) - sample(0.5 + 1e-8)).abs() < 0.001);
+    }
+
+    #[test]
+    fn rotating_globe_keeps_peak_colours_and_separation() {
+        let index = HeatIndex::new(&set(&[[0.5, 0.5], [0.53, 0.5]]), None);
+        let peak = |lon| {
+            let mut c = meridian_map::Camera::new([lon, 0.], 2., 0, 15);
+            (c.w, c.h) = (800, 800);
+            let s = Surface::new(c);
+            let v = AggView { transform: s.transform(), size: [800.; 2], copies: vec![] };
+            let target =
+                HeatTarget { transform: v.transform, surface: Some(s), size: v.size, scale_factor: 1. };
+            let field = screen_density(&index, &v, target, &LayerStyle::default().heatmap, 1., false, &never)
+                .unwrap();
+            field.sample(s.project([0.5, 0.5]).unwrap())
+        };
+        let mid = peak(0.);
+        let side = peak(65.);
+        assert!(mid[3] > 180);
+        for i in 0..4 {
+            assert!(mid[i].abs_diff(side[i]) < 10, "{mid:?} {side:?}");
+        }
     }
 
     #[test]

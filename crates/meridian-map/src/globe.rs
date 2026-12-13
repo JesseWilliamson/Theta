@@ -237,22 +237,29 @@ impl Camera {
 
     // Ray intersection in coordinates centred on the camera target.
     fn ray(&self, x: f64, y: f64) -> Option<[f64; 3]> {
-        let x = (x - self.w as f64 * 0.5) / self.radius();
-        let y = (self.h as f64 * 0.5 - y) / self.radius();
+        self.rays()(x, y)
+    }
+    fn rays(&self) -> impl Fn(f64, f64) -> Option<[f64; 3]> + use<> {
+        let radius = self.radius();
+        let (cx, cy) = (self.w as f64 * 0.5, self.h as f64 * 0.5);
         let (sp, cp) = self.pitch.sin_cos();
-        let b = self.perspective();
-        let r = x * x + y * y;
-        let h = cp - b * (r + sp * y);
-        let f = r + 2. * sp * y;
-        let disc = h * h - (1. + b * b * r) * f;
-        if disc < 0. || h <= 0. {
-            return None;
-        }
-        let d = -f / (h + disc.sqrt());
-        let w = 1. - d * b;
-        let (x, y, z) = (x * w, y * w * cp - d * sp, 1. + y * w * sp + d * cp);
         let (sa, ca) = self.angle.sin_cos();
-        Some([ca * x - sa * y, sa * x + ca * y, z])
+        let b = self.perspective();
+        move |x, y| {
+            let x = (x - cx) / radius;
+            let y = (cy - y) / radius;
+            let r = x * x + y * y;
+            let h = cp - b * (r + sp * y);
+            let f = r + 2. * sp * y;
+            let disc = h * h - (1. + b * b * r) * f;
+            if disc < 0. || h <= 0. {
+                return None;
+            }
+            let d = -f / (h + disc.sqrt());
+            let w = 1. - d * b;
+            let (x, y, z) = (x * w, y * w * cp - d * sp, 1. + y * w * sp + d * cp);
+            Some([ca * x - sa * y, sa * x + ca * y, z])
+        }
     }
     pub fn globe_at(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         let [u, v] = self.world_at_globe(x, y)?;
@@ -261,16 +268,24 @@ impl Camera {
     /// World fractions for query geometry. Unlike the tile camera, data can
     /// extend into the polar caps beyond the Web Mercator tile pyramid.
     pub fn world_at_globe(&self, x: f64, y: f64) -> Option<[f64; 2]> {
-        let [east, north, z] = self.ray(x, y)?;
+        self.globe_sampler()([x, y])
+    }
+    /// Reuse camera constants when inverse-projecting a density field.
+    pub fn globe_sampler(&self) -> impl Fn([f64; 2]) -> Option<[f64; 2]> + use<> {
+        let rays = self.rays();
         let (s, c) = latitude(self.virtual_y(self.y)).sin_cos();
         let k = self.curvature();
-        let lat = (s * z + c * north).clamp(-1., 1.).asin();
-        let u = east.atan2(c * z - s * north) / (TAU * k);
-        let v = 0.5 + (ordinate(lat) - 0.5) / k;
-        if u.abs() > 0.5 {
-            return None;
+        let center = self.x;
+        move |[x, y]| {
+            let [east, north, z] = rays(x, y)?;
+            let lat = (s * z + c * north).clamp(-1., 1.).asin();
+            let u = east.atan2(c * z - s * north) / (TAU * k);
+            let v = 0.5 + (ordinate(lat) - 0.5) / k;
+            if u.abs() > 0.5 {
+                return None;
+            }
+            Some([(center + u).rem_euclid(1.), v])
         }
-        Some([(self.x + u).rem_euclid(1.), v])
     }
     // Solve the inverse rotation for the new camera centre at a fixed pointer.
     pub fn pin_globe(&mut self, x: f64, y: f64, u: f64, v: f64) {

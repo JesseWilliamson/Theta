@@ -38,23 +38,16 @@ pub fn paint_aggregates(
         if !core.layers[layer].visible || !kind.is_aggregate() {
             continue;
         }
-        let mut request = if kind == LayerKind::Heatmap {
+        let request = if kind == LayerKind::Heatmap {
             AggView { transform: cx.t, size: sz, copies: copies.clone() }
         } else {
             AggView::lattice(core.camera)
         };
-        let target = (kind == LayerKind::Heatmap).then(|| {
-            if cx.surface.is_some() {
-                // Surface::project wraps around the date line. Query each
-                // bin once so the seam cannot double its contribution.
-                request.copies = vec![(0., BBox { min: [-1., -3.], max: [2., 4.] })];
-            }
-            HeatTarget {
-                transform: cx.t,
-                surface: cx.surface,
-                size: sz,
-                scale_factor: f64::from(window.scale_factor()),
-            }
+        let target = (kind == LayerKind::Heatmap).then_some(HeatTarget {
+            transform: cx.t,
+            surface: cx.surface,
+            size: sz,
+            scale_factor: f64::from(window.scale_factor()),
         });
         core.request_agg(layer, request.clone(), target);
         let st = core.style(layer).clone();

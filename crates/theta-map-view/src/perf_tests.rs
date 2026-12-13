@@ -96,6 +96,21 @@ fn perf_one_million_points() {
     let _ = target.render(&fine, &zoom, &LayerStyle::default(), true, &|| false).unwrap();
     println!("heatmap live zoom frame (index reused, including colour): {:.1} ms", ms(t));
 
+    let mut camera = meridian_map::Camera::new([0., 35.], 2., 0, 15);
+    (camera.w, camera.h) = (1600, 1000);
+    let surface = crate::projection::Surface::new(camera);
+    let globe = HeatTarget { surface: Some(surface), transform: surface.transform(), ..target };
+    let t = Instant::now();
+    let _ = globe.render(&fine, &zoom, &LayerStyle::default(), true, &|| false).unwrap();
+    println!("heatmap live globe frame with colour: {:.1} ms", ms(t));
+
+    camera.x += 0.003;
+    let surface = crate::projection::Surface::new(camera);
+    let moved = HeatTarget { surface: Some(surface), transform: surface.transform(), ..target };
+    let t = Instant::now();
+    let _ = moved.render(&fine, &zoom, &LayerStyle::default(), true, &|| false).unwrap();
+    println!("heatmap live globe pan with cached density: {:.1} ms", ms(t));
+
     let bo = LayerStyle::default().bins;
     let t = Instant::now();
     let b = bin(
