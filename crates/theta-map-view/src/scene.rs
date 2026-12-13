@@ -278,7 +278,7 @@ pub fn paint_map(
         if core.grid_shown {
             paint_grid(core, &cx, sz, window);
         } else if let Some((frame, image)) = &core.image {
-            // Opening a sidebar can change the aspect ratio between GL frames.
+            // Resizing the pane can change the aspect ratio between GL frames.
             // Crop the previous map about its centre instead of squashing it.
             let scale = match core.camera {
                 crate::camera::Camera::Geo(view) if frame.globe => (view.radius() / frame.radius()) as f32,

@@ -145,27 +145,26 @@ pub fn paint_aggregates(
                     hsla(0.0, 0.0, 1.0, 1.0)
                 };
                 let rim = hsla(0.0, 0.0, 1.0, 0.9);
-                let mut labels: Vec<(Coord, String)> = Vec::new();
+                let mut bubbles = Vec::new();
                 for c in cl.iter() {
                     let Some(s) = cx.project(cx.t.nearest(c.xy)) else { continue };
+                    let r = if c.count == 1 { MARGIN } else { f64::from(cluster_radius(c.count)) };
+                    if s[0] < -r || s[0] > sz[0] + r || s[1] < -r || s[1] > sz[1] + r {
+                        continue;
+                    }
                     if c.count == 1 {
                         markers.push((c.feature as usize, s));
-                        continue;
-                    }
-                    let r = cluster_radius(c.count);
-                    if s[0] < -f64::from(r)
-                        || s[0] > sz[0] + f64::from(r)
-                        || s[1] < -f64::from(r)
-                        || s[1] > sz[1] + f64::from(r)
-                    {
-                        continue;
-                    }
-                    circle(cx, s, r, base, 1.5, rim, window);
-                    if c.count > 1 {
-                        labels.push((s, crate::classify::short_number(f64::from(c.count))));
+                    } else {
+                        bubbles.push((s, c));
                     }
                 }
-                for (s, text) in labels {
+                // Match cluster_under's depth order. At the limb several
+                // bubbles can overlap, so cover the rear count with its disc.
+                bubbles
+                    .sort_unstable_by(|(p, a), (q, b)| p[1].total_cmp(&q[1]).then(a.feature.cmp(&b.feature)));
+                for (s, c) in bubbles {
+                    circle(cx, s, cluster_radius(c.count), base, 1.5, rim, window);
+                    let text = crate::classify::short_number(f64::from(c.count));
                     let origin = cx.pt([s[0], s[1] - 6.5]);
                     paint_text(window, app, &text, origin, 11.0, ink, true);
                 }
