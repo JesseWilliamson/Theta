@@ -350,7 +350,10 @@ The two coordinate systems have separate paths.
    nearby samples are grouped into weighted centroids and projected into the current view for a live
    preview. The worker refines the density at device resolution. Hexagons and squares use a lattice
    anchored at the world origin.
-   Clusters merge nearby points at half-octave zoom intervals. Lines and polygons contribute their box centre.
+   In `clusters.rs` the worker builds a hierarchy from fine to coarse zooms. Each group retains its
+   count and expansion scale. A fractional zoom merges children from the next finer integer level
+   without changing the cached hierarchy. Bins and clusters are assigned to sparse tiles after
+   grouping to preserve membership across tile edges. Lines and polygons contribute their box centre.
 
 The Data layers panel (`layers_ui.rs`, `layer_rows.rs`) edits the styles through `Core::update_style`.
 A layer’s classification also drives its legend. The GeoJSON export reprojects known coordinate systems

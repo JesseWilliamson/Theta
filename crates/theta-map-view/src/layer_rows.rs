@@ -551,9 +551,9 @@ pub(crate) fn style_rows(style: &LayerStyle, info: &PanelInfo) -> Vec<Row> {
             if clustered {
                 out.push(step(
                     Sect::Type,
-                    "Cluster radius",
-                    format!("{} px", style.clusters.radius_px),
-                    |s, change| s.clusters.radius_px = change.value(s.clusters.radius_px, 8.0, 16.0, 160.0),
+                    "Minimum overlap",
+                    format!("{}%", style.clusters.overlap),
+                    |s, change| s.clusters.overlap = change.value(s.clusters.overlap, 5., 0., 100.),
                 ));
             }
         }
@@ -909,7 +909,7 @@ mod tests {
         flip(&mut s);
         assert_eq!(s.kind, LayerKind::Clusters);
         let clustered = style_rows(&s, &data);
-        for label in ["Colour by", "Size by", "Label by", "Cluster radius"] {
+        for label in ["Colour by", "Size by", "Label by", "Minimum overlap"] {
             assert!(clustered.iter().any(|r| r.label == label));
         }
         flip(&mut s);
@@ -956,6 +956,17 @@ mod tests {
         assert_eq!(s.heatmap.threshold, 0.);
         set_number(&mut s, "Intensity", 1.25);
         assert_eq!(s.heatmap.intensity, 1.25);
+    }
+
+    #[test]
+    fn overlap_control_reaches_zero_distance_and_migrates_old_settings() {
+        let mut st = style(LayerKind::Clusters);
+        st.clusters = serde_json::from_str(r#"{"radius_px":56}"#).unwrap();
+        assert_eq!(st.clusters.overlap, 20.);
+        set_number(&mut st, "Minimum overlap", 150.);
+        assert_eq!(st.clusters.overlap, 100.);
+        set_number(&mut st, "Minimum overlap", -10.);
+        assert_eq!(st.clusters.overlap, 0.);
     }
 
     #[test]

@@ -97,7 +97,7 @@ pub fn deck_input(core: &Core, title: &str) -> Result<DeckIn, String> {
         source: core.source.clone(),
         class_of: core.ls.class_of.clone(),
         width_of: core.ls.width_of.clone(),
-        radius_of: core.ls.radius_of.clone(),
+        radius_of: core.ls.radius_of.as_ref().clone(),
         layers,
         legends,
         basemap: core.basemap_info.clone(),

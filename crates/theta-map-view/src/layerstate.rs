@@ -2,9 +2,10 @@
 //! aggregation results, plus the `Core` methods that keep them consistent.
 
 use crate::agg::{
-    AggDone, AggJob, AggOutput, AggSource, AggView, AggWorker, BinResult, Cluster, HeatPixels, HeatTarget,
+    AggDone, AggJob, AggOutput, AggSource, AggView, AggWorker, BinResult, HeatPixels, HeatTarget,
 };
 use crate::camera::Transform;
+use crate::clusters::Cluster;
 use crate::core::Core;
 use crate::layers::{ColStat, Coloring, Legend, bins_legend, color_layer, default_rgb, heat_legend, radii};
 use crate::style::{LayerKind, LayerStyle, MapDefaults};
@@ -77,7 +78,7 @@ pub struct LayerState {
     /// Colour class per prepared feature.
     pub class_of: Vec<u8>,
     /// Marker radius per prepared feature.
-    pub radius_of: Vec<f32>,
+    pub radius_of: Arc<Vec<f32>>,
     /// Total colour slots.
     pub n_slots: usize,
     /// Bumped when a layer's style changes.
@@ -131,7 +132,7 @@ impl Default for LayerState {
             rt: Vec::new(),
             stats: Vec::new(),
             class_of: Vec::new(),
-            radius_of: Vec::new(),
+            radius_of: Arc::default(),
             n_slots: 1,
             style_version: Vec::new(),
             tile_source: None,
@@ -286,7 +287,7 @@ impl Core {
             }
         }
         self.ls.class_of = vec![0; n];
-        self.ls.radius_of = vec![5.0; n];
+        let mut radii_by_id = vec![5.0; n];
         self.ls.width_of = vec![1.5; n];
         self.ls.auto_style.resize(nl, false);
         let mut rt = Vec::with_capacity(nl);
@@ -306,7 +307,7 @@ impl Core {
             let st = st.clone();
             let coloring =
                 color_layer(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.class_of);
-            radii(&st, li, &columns, &self.prepared, &self.source, &mut self.ls.radius_of);
+            radii(&st, li, &columns, &self.prepared, &self.source, &mut radii_by_id);
             let by = match st.kind {
                 LayerKind::Arcs => st.arcs.width_by.as_ref(),
                 _ => st.lines.width_by.as_ref(),
@@ -331,6 +332,7 @@ impl Core {
             });
             base += slots;
         }
+        self.ls.radius_of = Arc::new(radii_by_id);
         self.ls.n_slots = base.max(1);
         self.ls.rt = rt;
     }
@@ -409,6 +411,7 @@ impl Core {
         self.ls.agg_req.insert(layer, key);
         self.ls.seq += 1;
         let job = AggJob {
+            radii: self.ls.radius_of.clone(),
             layer,
             source,
             style: self.style(layer).clone(),
@@ -510,7 +513,7 @@ impl Core {
             };
             let mut best: Option<(f64, &Cluster)> = None;
             let t = self.camera.transform();
-            for c in cl.iter() {
+            for c in cl.tiles.visible(&cl.groups, t, self.camera.size(), 44., self.surface().is_some()) {
                 let Some(s) = self.project_world(t.nearest(c.xy)) else { continue };
                 let hit = if c.count == 1 {
                     self.on_marker(c.feature as usize, s, p)
@@ -522,7 +525,7 @@ impl Core {
                 }
             }
             if let Some((_, c)) = best {
-                return Some((i, c.clone()));
+                return Some((i, *c));
             }
         }
         None
@@ -539,17 +542,13 @@ impl Core {
         self.ls.drawn.iter().any(|(l, t)| *l == layer && t.ids.binary_search(&id).is_ok())
     }
 
-    /// Fly to frame a cluster's points.
+    /// A cluster can persist for many zooms. Skip straight to its first split.
     pub fn zoom_to_cluster(&mut self, c: &Cluster) {
-        let size = self.camera.size();
-        let mut target =
-            crate::camera::Camera::fit_boxes(self.prepared.mode, std::iter::once(c.bbox), size, 90.0);
-        // Identical points would zoom to the camera limit; two levels in is a useful step.
-        if c.bbox.width() == 0.0 && c.bbox.height() == 0.0 {
-            let mid = [size[0] / 2.0, size[1] / 2.0];
-            target.zoom_around(mid, (self.camera.level() + 2.0 - target.level()).clamp(-30.0, 30.0));
-            target.center_on(c.xy);
-        }
+        let mut target = self.camera;
+        let mid = target.size().map(|s| s * 0.5);
+        let delta = (c.expansion_scale / target.transform().scale[0]).log2();
+        target.zoom_around(mid, delta.max(0.));
+        target.center_on(c.xy);
         self.fly_to(&target);
     }
 }

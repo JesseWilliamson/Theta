@@ -158,7 +158,7 @@ pub fn layer_props(style: &LayerStyle, view: [f64; 3]) -> Value {
         }),
         LayerKind::Clusters => json!({
             "opacity": style.opacity * 0.88,
-            "radius": (f64::from(style.clusters.radius_px) / 2.0 * mpp).round().max(1.0),
+            "radius": (crate::clusters::distance_factor(style.clusters.overlap) * f64::from(style.points.radius_px) / 2.0 * mpp).round().max(1.0),
             "coverage": 0.9,
             "aggregation": "SUM",
             "colorRange": ramp(PaletteId::Viridis, 6, false),

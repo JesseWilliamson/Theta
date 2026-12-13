@@ -3,7 +3,7 @@
 //!
 //!     cargo test -p theta-map-view --lib perf_ -- --ignored --nocapture
 
-use crate::agg::{AggView, HeatIndex, HeatTarget, bin, cluster, cluster_level, kde};
+use crate::agg::{AggView, HeatIndex, HeatTarget, bin, kde};
 use crate::camera::Transform;
 use crate::core::build;
 use crate::index::GridIndex;
@@ -124,8 +124,13 @@ fn perf_one_million_points() {
     .unwrap();
     println!("hexagon bins, sum (28 px cells): {:.0} ms ({} cells)", ms(t), b.cells.len());
     let t = Instant::now();
-    let c = cluster(&set, cluster_level(v.transform.scale[0]), 56.0, &|| false).unwrap();
-    println!("clusters at one zoom: {:.0} ms ({} clusters)", ms(t), c.len());
+    let mut pyramid = crate::clusters::Pyramid::default();
+    let radii = vec![5.; prep.features.len()];
+    let c = pyramid.query(&set, &radii, v.transform.scale[0], true, 20., &|| false).unwrap();
+    println!("cluster pyramid: {:.0} ms ({} clusters)", ms(t), c.groups.len());
+    let t = Instant::now();
+    let _ = pyramid.query(&set, &radii, v.transform.scale[0], true, 20., &|| false).unwrap();
+    println!("cluster tile reuse: {:.1} ms", ms(t));
 
     // Tiles: the whole world at z=2 (every point in view) and a city-zoom tile.
     let space = TileSpace::geographic();

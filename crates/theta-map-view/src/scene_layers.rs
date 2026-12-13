@@ -38,6 +38,8 @@ pub fn paint_aggregates(
         }
         let request = if kind == LayerKind::Heatmap {
             AggView { transform: cx.t, size: sz, copies: copies.clone() }
+        } else if kind == LayerKind::Clusters {
+            AggView::clusters(core.camera)
         } else {
             AggView::lattice(core.camera)
         };
@@ -77,7 +79,7 @@ pub fn paint_aggregates(
                 let scale = cx.t.scale[0].abs();
                 let lim = MARGIN + f64::from(st.bins.cell_px);
                 {
-                    for c in &b.cells {
+                    for c in b.tiles.visible(&b.cells, cx.t, sz, lim, cx.surface.is_some()) {
                         let center = cx.t.nearest(c.center);
                         let screen = cx.project(center);
                         // The horizon may cut through a cell even when its centre is behind it.
@@ -144,9 +146,9 @@ pub fn paint_aggregates(
                 };
                 let rim = hsla(0.0, 0.0, 1.0, 0.9);
                 let mut bubbles = Vec::new();
-                for c in cl.iter() {
+                for c in cl.tiles.visible(&cl.groups, cx.t, sz, 44., cx.surface.is_some()) {
                     let Some(s) = cx.project(cx.t.nearest(c.xy)) else { continue };
-                    let r = if c.count == 1 { MARGIN } else { f64::from(cluster_radius(c.count)) };
+                    let r = if c.count == 1 { 44. } else { f64::from(cluster_radius(c.count)) };
                     if s[0] < -r || s[0] > sz[0] + r || s[1] < -r || s[1] > sz[1] + r {
                         continue;
                     }

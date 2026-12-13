@@ -273,8 +273,13 @@ pub struct BinOptions {
 /// Options of the Clusters kind.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClusterOptions {
-    /// Points closer than this many px merge.
-    pub radius_px: f32,
+    /// Minimum fraction of the smaller dot covered by its neighbour, in percent.
+    #[serde(default = "default_overlap")]
+    pub overlap: f32,
+}
+
+fn default_overlap() -> f32 {
+    20.
 }
 
 /// Tippecanoe-style tiling options.
@@ -402,7 +407,7 @@ impl Default for LayerStyle {
                 palette: PaletteId::Viridis,
                 reversed: false,
             },
-            clusters: ClusterOptions { radius_px: 56.0 },
+            clusters: ClusterOptions { overlap: default_overlap() },
             tiling: TilingOptions::default(),
             lines: LineOptions::default(),
             arcs: ArcOptions::default(),
@@ -497,7 +502,7 @@ impl LayerStyle {
         if b.value != BinValue::Count && b.column.is_none() {
             b.value = BinValue::Count;
         }
-        self.clusters.radius_px = self.clusters.radius_px.clamp(16.0, 160.0);
+        self.clusters.overlap = self.clusters.overlap.clamp(0., 100.);
         let t = &mut self.tiling;
         t.detail_px = t.detail_px.clamp(0.0, 8.0);
         t.point_budget = t.point_budget.clamp(500, 500_000);

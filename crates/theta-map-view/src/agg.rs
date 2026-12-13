@@ -3,10 +3,11 @@
 //! All pure functions over a [`PointSet`] (one representative point per feature: the point
 //! itself, or the centre of a line's or polygon's box) so they can run on a worker thread
 //! and be tested without a window. The worker caches heat indices across all zoom
-//! levels and cluster results at half-octave intervals.
+//! levels and a fine-to-coarse hierarchy per clustered layer.
 
 use crate::camera::Transform;
 use crate::classify;
+use crate::clusters::{ClusterTiles, Pyramid};
 use crate::model::MapFeature;
 use crate::projection::Surface;
 use crate::style::{BinOptions, BinValue, HeatmapOptions, LayerStyle};
@@ -72,10 +73,18 @@ pub struct AggView {
 }
 
 impl AggView {
+    /// Round up so the zoom bucket never clusters dots before they overlap.
+    pub fn clusters(camera: crate::camera::Camera) -> Self {
+        let mut view = Self::lattice(camera);
+        let scale = ((camera.transform().scale[0].log2() * 32.).ceil() / 32.).exp2();
+        view.transform.scale = [scale, scale.copysign(view.transform.scale[1])];
+        view
+    }
+
     /// Group the whole layer once per half zoom. Neither the globe's apparent
     /// radius nor the current latitude is a measure of Mercator zoom.
     pub fn lattice(camera: crate::camera::Camera) -> Self {
-        let level = cluster_level(camera.transform().scale[0]);
+        let level = (camera.transform().scale[0].log2() * 2.).floor() as i32;
         let scale = 2f64.powf(f64::from(level) / 2.);
         Self {
             transform: Transform::linear(
@@ -643,6 +652,7 @@ pub struct BinResult {
     pub scale: f64,
     /// Occupied cells.
     pub cells: Vec<BinCell>,
+    pub tiles: crate::tiler::Buckets,
     /// `(cx, cy)` to index in `cells`.
     pub lookup: HashMap<(i32, i32), usize>,
     /// Class edges of the values (see `classify::breaks`).
@@ -770,6 +780,7 @@ pub fn bin(
     }
     let lookup = cells.iter().enumerate().map(|(i, c)| ((c.cx, c.cy), i)).collect();
     Some(BinResult {
+        tiles: crate::tiler::Buckets::build(scale, cells.iter().map(|cell| cell.center)),
         hex,
         cell_world,
         scale,
@@ -783,78 +794,9 @@ pub fn bin(
 
 // ---- clusters ------------------------------------------------------------------------
 
-/// A group of nearby points (or one point).
-#[derive(Clone, Debug, PartialEq)]
-pub struct Cluster {
-    /// Mean position (world).
-    pub xy: Coord,
-    /// Points in it.
-    pub count: u32,
-    /// Box of its points.
-    pub bbox: BBox,
-    /// First feature in it (the feature itself when `count == 1`).
-    pub feature: u32,
-}
-
-/// Half-octave zoom level used to key cluster results: radius error stays under 41%.
-pub fn cluster_level(scale: f64) -> i32 {
-    (scale.abs().log2() * 2.0).floor() as i32
-}
-
-/// Greedy clustering for `level`: each point joins the first cluster within `radius_px`
-/// (found through a cell grid), else starts one. Deterministic in input order. `None` when
-/// `cancel` fired.
-pub fn cluster(
-    pts: &PointSet,
-    level: i32,
-    radius_px: f64,
-    cancel: &dyn Fn() -> bool,
-) -> Option<Vec<Cluster>> {
-    let scale = 2f64.powf(f64::from(level) / 2.0);
-    let r = radius_px / scale;
-    let r2 = r * r;
-    let mut out: Vec<Cluster> = Vec::new();
-    let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-    for (i, c) in pts.xy.iter().enumerate() {
-        if i % 65536 == 0 && cancel() {
-            return None;
-        }
-        let (gx, gy) = (cell_index(c[0], r), cell_index(c[1], r));
-        let mut hit: Option<u32> = None;
-        'search: for dy in -1..=1 {
-            for dx in -1..=1 {
-                if let Some(v) = grid.get(&(gx + dx, gy + dy)) {
-                    for &ci in v {
-                        let cl = &out[ci as usize];
-                        let (ex, ey) = (cl.xy[0] - c[0], cl.xy[1] - c[1]);
-                        if ex * ex + ey * ey <= r2 {
-                            hit = Some(ci);
-                            break 'search;
-                        }
-                    }
-                }
-            }
-        }
-        match hit {
-            Some(ci) => {
-                let cl = &mut out[ci as usize];
-                let n = f64::from(cl.count);
-                cl.xy = [(cl.xy[0] * n + c[0]) / (n + 1.0), (cl.xy[1] * n + c[1]) / (n + 1.0)];
-                cl.count += 1;
-                cl.bbox = cl.bbox.union(BBox { min: *c, max: *c });
-            }
-            None => {
-                grid.entry((gx, gy)).or_default().push(out.len() as u32);
-                out.push(Cluster { xy: *c, count: 1, bbox: BBox { min: *c, max: *c }, feature: pts.feat[i] });
-            }
-        }
-    }
-    Some(out)
-}
-
 /// Circle radius in px for a cluster of `count` points.
 pub fn cluster_radius(count: u32) -> f32 {
-    if count <= 1 { 5.0 } else { (11.0 + 5.0 * (count as f32).log10()).min(26.0) }
+    if count <= 1 { 5.0 } else { (8.0 + 3.5 * (count as f32).log10()).min(19.0) }
 }
 
 // ---- worker --------------------------------------------------------------------------
@@ -873,6 +815,7 @@ pub struct AggSource {
 
 /// One aggregation to compute.
 pub struct AggJob {
+    pub radii: Arc<Vec<f32>>,
     /// Layer.
     pub layer: usize,
     /// Inputs.
@@ -894,7 +837,7 @@ pub enum AggOutput {
     /// Hexagon or grid cells.
     Bins(BinResult),
     /// Clusters at a level.
-    Clusters(Arc<Vec<Cluster>>),
+    Clusters(ClusterTiles),
 }
 
 /// A finished job.
@@ -986,15 +929,12 @@ impl Drop for AggWorker {
 
 /// Data set, layer, weight column.
 type HeatKey = (u64, usize, Option<usize>);
-/// Data set, layer, half-octave level, radius bits.
-type ClusterKey = (u64, usize, i32, u32);
-
 #[derive(Default)]
 struct Caches {
     sets: HashMap<(u64, usize), Arc<PointSet>>,
     weights: HashMap<(u64, usize, usize), Arc<Vec<f32>>>,
     heat: HashMap<HeatKey, Arc<HeatIndex>>,
-    clusters: Vec<(ClusterKey, Arc<Vec<Cluster>>)>,
+    clusters: HashMap<usize, (u64, Pyramid)>,
 }
 
 fn worker_loop(shared: Arc<AggShared>) {
@@ -1099,21 +1039,15 @@ fn run_job(job: &AggJob, c: &mut Caches, cancel: &dyn Fn() -> bool) -> Option<Ag
             .map(AggOutput::Bins)
         }
         crate::style::LayerKind::Clusters => {
-            let level = cluster_level(job.view.transform.scale[0]);
-            let key = (gen_, job.layer, level, st.clusters.radius_px.to_bits());
-            let cl = match c.clusters.iter().find(|(k, _)| *k == key) {
-                Some((_, v)) => v.clone(),
-                None => {
-                    let v = Arc::new(cluster(&set, level, f64::from(st.clusters.radius_px), cancel)?);
-                    c.clusters.retain(|(k, _)| k.0 == gen_);
-                    if c.clusters.len() >= 4 {
-                        c.clusters.remove(0);
-                    }
-                    c.clusters.push((key, v.clone()));
-                    v
-                }
-            };
-            Some(AggOutput::Clusters(cl))
+            let (version, pyramid) = c.clusters.entry(job.layer).or_default();
+            if *version != job.version {
+                *version = job.version;
+                *pyramid = Pyramid::default();
+            }
+            let [scale, y] = job.view.transform.scale;
+            pyramid
+                .query(&set, &job.radii, scale, y > 0., st.clusters.overlap, cancel)
+                .map(AggOutput::Clusters)
         }
         _ => None,
     }
@@ -1495,10 +1429,11 @@ mod tests {
             c.update_projection();
             let v = AggView::lattice(crate::camera::Camera::Geo(c));
             let b = bin(&pts, None, &v, true, &LayerStyle::default().bins, &never).unwrap();
-            let clusters = cluster(&pts, cluster_level(v.transform.scale[0]), 44., &never).unwrap();
+            let scale = AggView::clusters(crate::camera::Camera::Geo(c)).transform.scale[0];
+            let clusters = Pyramid::default().query(&pts, &[5.; 4], scale, true, 20., &never).unwrap();
             (
                 b.cells.into_iter().map(|c| (c.center, c.class, c.count)).collect::<Vec<_>>(),
-                clusters.into_iter().map(|c| (c.xy, c.count)).collect::<Vec<_>>(),
+                clusters.groups.iter().map(|c| (c.xy, c.count)).collect::<Vec<_>>(),
             )
         };
         let base = sample([0., 0.], false);
@@ -1529,27 +1464,9 @@ mod tests {
     }
 
     #[test]
-    fn clusters_merge_near_points_and_keep_far_ones_apart() {
-        let s = set(&[[0.5, 0.5], [0.5001, 0.5001], [0.9, 0.1], [0.5002, 0.4999]]);
-        // scale 2^10: radius 48 px = 0.047 world units.
-        let level = cluster_level(1024.0);
-        assert_eq!(level, 20);
-        let c = cluster(&s, level, 48.0, &never).unwrap();
-        assert_eq!(c.len(), 2);
-        assert_eq!(c.iter().map(|c| c.count).sum::<u32>(), 4);
-        let big = c.iter().find(|c| c.count == 3).unwrap();
-        assert_eq!(big.feature, 0);
-        assert!(big.bbox.min[0] <= 0.5 && big.bbox.max[0] >= 0.5002);
-        // Zoomed in far enough they separate.
-        assert_eq!(cluster(&s, cluster_level(1024.0 * 4096.0), 48.0, &never).unwrap().len(), 4);
-        // Deterministic.
-        assert_eq!(cluster(&s, level, 48.0, &never), Some(c));
-    }
-
-    #[test]
     fn cluster_circles_grow_with_count_and_are_capped() {
         assert!(cluster_radius(2) < cluster_radius(50));
-        assert_eq!(cluster_radius(10_000_000), 26.0);
+        assert_eq!(cluster_radius(10_000_000), 19.0);
         assert_eq!(cluster_radius(1), 5.0);
     }
 

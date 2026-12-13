@@ -121,7 +121,7 @@ fn anchors(
     } else if kind == LayerKind::Clusters {
         let Some(state) = core.ls.agg.get(&layer) else { return out };
         let AggOutput::Clusters(clusters) = &state.out else { return out };
-        for c in clusters.iter() {
+        for c in clusters.tiles.visible(&clusters.groups, cx.t, sz, 44., cx.surface.is_some()) {
             let Some(screen) = cx.project(cx.t.nearest(c.xy)).filter(visible) else { continue };
             if c.count == 1 {
                 out.push(Anchor { area: 0., id: c.feature as usize, screen, marker: true });

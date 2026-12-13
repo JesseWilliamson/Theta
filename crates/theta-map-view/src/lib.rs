@@ -8,6 +8,7 @@ pub mod basemap;
 mod camera;
 mod classify;
 mod clip;
+mod clusters;
 mod core;
 mod deckgl;
 mod export;

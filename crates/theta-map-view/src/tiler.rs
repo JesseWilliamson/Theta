@@ -42,6 +42,55 @@ pub struct TileId {
     pub y: i64,
 }
 
+/// Sparse aggregate tiles. An aggregate belongs to the tile containing its
+/// centre, after grouping the entire layer. Neighbouring tiles never double
+/// count a point or independently classify the same bin.
+#[derive(Clone, Debug)]
+pub struct Buckets {
+    side: f64,
+    rows: std::collections::BTreeMap<(i64, i64), Vec<u32>>,
+}
+
+impl Buckets {
+    pub fn build(scale: f64, coords: impl Iterator<Item = Coord>) -> Self {
+        let side = 512. / scale.abs().log2().floor().exp2();
+        let mut rows = std::collections::BTreeMap::<_, Vec<u32>>::new();
+        for (i, p) in coords.enumerate() {
+            let [x, y] = p.map(|v| (v / side).floor() as i64);
+            rows.entry((y, x)).or_default().push(i as u32);
+        }
+        Self { side, rows }
+    }
+
+    pub fn visible<'a, T>(
+        &'a self,
+        items: &'a [T],
+        t: crate::camera::Transform,
+        size: Coord,
+        margin: f64,
+        globe: bool,
+    ) -> impl Iterator<Item = &'a T> {
+        let view = t.world_rect(size, margin);
+        let side = self.side;
+        let row = |y: f64| (y / side).floor() as i64;
+        let (lo, hi) = if globe { (i64::MIN, i64::MAX) } else { (row(view.min[1]), row(view.max[1])) };
+        self.rows
+            .range((lo, i64::MIN)..=(hi, i64::MAX))
+            .filter(move |&(&(_, x), _)| {
+                if globe {
+                    return true;
+                }
+                let cx = (x as f64 + 0.5) * side;
+                let mut d = cx - view.center()[0];
+                if t.scale[1] > 0. {
+                    d -= d.round();
+                }
+                d.abs() <= (view.width() + side) * 0.5
+            })
+            .flat_map(move |(_, ids)| ids.iter().map(move |&id| &items[id as usize]))
+    }
+}
+
 /// The root square of the pyramid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileSpace {

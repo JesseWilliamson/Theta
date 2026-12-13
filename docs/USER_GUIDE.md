@@ -1265,10 +1265,13 @@ and advance, or Escape to cancel. Use the displayed units. For example, enter `8
 
 **Colour by** uses categories for text and a colour ramp for numbers. Combine it with
 **Size by** for marker area or **Width by** for line width. Turn on **Cluster nearby markers**
-to group points into circles with a count. Click a cluster to zoom in.
+to group overlapping dots into circles with a count. **Minimum overlap** defaults to 20% of the smaller dot’s
+area. At 100%, equal-sized dots only merge at identical positions. Theta checks overlap on the flat map
+before projecting it onto the globe, so rotating the globe leaves groups intact. Click a cluster to zoom
+to the level where it splits.
 Use **Bins** to summarise values in hexagons or squares.
 
-Choose circles or pins with **Marker** without losing your colour and size fields. Hover to inspect a feature. Click to keep its details attached while
+Hover to inspect a feature. Click to keep its details attached while
 moving the map. The card hides when the feature leaves view and returns with it. Click empty
 space or press Escape to dismiss it.
 
