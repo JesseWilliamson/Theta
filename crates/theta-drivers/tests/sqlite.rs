@@ -296,6 +296,19 @@ async fn demo_seed() {
         scalar(c.as_ref(), "SELECT count(*) FROM orders o WHERE ABS(o.total - (SELECT SUM(quantity * unit_price) FROM order_items i WHERE i.order_id = o.id)) > 0.001").await,
         Value::Int(0)
     );
+    assert_eq!(
+        scalar(
+            c.as_ref(),
+            "SELECT count(*) FROM delivery_runs WHERE path_wkt LIKE 'LINESTRING(%' AND distance_km > 0"
+        )
+        .await,
+        Value::Int(1400)
+    );
+    assert_eq!(
+        scalar(c.as_ref(), "SELECT count(*) FROM daily_deliveries WHERE parcels >= stops").await,
+        Value::Int(700)
+    );
+    assert_eq!(scalar(c.as_ref(), "SELECT count(*) FROM delivery_stops p JOIN delivery_runs r ON r.id=p.run_id WHERE arrived_at > departed_at AND instr(path_wkt, substr(location_wkt, 7, length(location_wkt)-7)) > 0").await, Value::Int(11200));
     assert!(rows(c.as_ref(), "PRAGMA foreign_key_check").await.is_empty());
     let cat = c.introspect().await.unwrap();
     let items = cat.schemas[0].tables.iter().find(|t| t.name == "order_items").unwrap();

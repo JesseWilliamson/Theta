@@ -60,6 +60,19 @@ demo tables (`customers`, `products`, `orders`, `order_items`, `stores`,
 `delivery_zones`, `routes`, the `customer_order_summary` view, and `order_total()`
 on PostgreSQL/MySQL) in the connection's *current* schema/database only.
 
+The SQLite demo also creates `delivery_runs`, `delivery_stops` and the
+`daily_deliveries` view. The synthetic routes join stops with straight lines.
+Try colouring stops by status or weighting a heatmap by parcel count.
+
+```sql
+SELECT s.city, p.arrived_at, p.status, p.parcels, p.location_wkt
+FROM delivery_stops p
+JOIN delivery_runs r ON r.id = p.run_id
+JOIN stores s ON s.id = r.store_id
+WHERE s.city = 'Sydney'
+ORDER BY p.arrived_at;
+```
+
 ## Tests
 
 ```sh

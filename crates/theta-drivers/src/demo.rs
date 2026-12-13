@@ -940,10 +940,92 @@ LANGUAGE sql STABLE AS $$ SELECT COALESCE(SUM(quantity * unit_price), 0) FROM {i
 // SQLite
 // ---------------------------------------------------------------------------
 
+/// Four weeks of local courier activity. Walk adjacent sectors of each
+/// store's service polygon so the stop markers lie on the corresponding line.
+async fn seed_deliveries(run: &mut Runner<'_>, data: &Data) -> Result<()> {
+    let mut rng = Rng(0xdecaf);
+    let mut runs = Vec::new();
+    let mut stops = Vec::new();
+    for day in 1..=28 {
+        for zone in &data.zones {
+            let store = &data.stores[zone.store_id as usize - 1];
+            let origin = (store.lon, store.lat);
+            let sectors = zone.ring.len() - 1;
+            for hour in [8, 14] {
+                let id = runs.len() + 1;
+                let start = rng.below(sectors as u64) as usize;
+                let mut path = vec![origin];
+                let mut minutes = hour * 60;
+                let count = if hour == 8 { 10 } else { 6 };
+                for position in 1..=count {
+                    let sector = (start + position / 3) % sectors;
+                    let (a, b) = (zone.ring[sector], zone.ring[sector + 1]);
+                    // Bias destinations towards neighbourhood centres, while
+                    // keeping each inside the triangle from the shop to a,b.
+                    let fraction = (rng.unit() + rng.unit()) * 0.5;
+                    let radius = 0.15 + 0.8 * rng.unit().powi(2);
+                    let offset = |o, a, b| o + radius * (a + (b - a) * fraction - o);
+                    let point = (offset(origin.0, a.0, b.0), offset(origin.1, a.1, b.1));
+                    let km = haversine_km(*path.last().unwrap(), point);
+                    minutes += (km * 3.).ceil() as i64 + rng.range(2, 6);
+                    path.push(point);
+                    let parcels = rng.range(1, 5);
+                    let status = match rng.below(100) {
+                        0..=3 => "reattempt",
+                        4..=15 => "late",
+                        _ => "on time",
+                    };
+                    stops.push(format!(
+                        "({id}, {position}, '2025-02-{day:02} {:02}:{:02}:00', {parcels}, '{status}', '{}')",
+                        minutes / 60,
+                        minutes % 60,
+                        wkt_point(point)
+                    ));
+                }
+                path.push(origin);
+                let distance: f64 = path.windows(2).map(|p| haversine_km(p[0], p[1])).sum();
+                runs.push(format!(
+                    "({id}, {}, '2025-02-{day:02} {hour:02}:00:00', {distance:.2}, '{}')",
+                    zone.store_id,
+                    wkt_line(&path)
+                ));
+            }
+        }
+    }
+    run.insert("INSERT INTO delivery_runs (id, store_id, departed_at, distance_km, path_wkt)", runs).await?;
+    run.insert(
+        "INSERT INTO delivery_stops (run_id, position, arrived_at, parcels, status, location_wkt)",
+        stops,
+    )
+    .await?;
+    run.run(
+        "CREATE VIEW daily_deliveries AS
+SELECT date(r.departed_at) AS day, s.city, s.country,
+       COUNT(*) AS stops, SUM(p.parcels) AS parcels,
+       SUM(p.status = 'late') AS late_stops, SUM(p.status = 'reattempt') AS reattempts
+FROM delivery_runs r
+JOIN stores s ON s.id = r.store_id
+JOIN delivery_stops p ON p.run_id = r.id
+GROUP BY date(r.departed_at), s.id",
+    )
+    .await
+}
+
 async fn seed_sqlite(run: &mut Runner<'_>, data: &Data) -> Result<()> {
     let d = Dialect::Sqlite;
     run.run("DROP VIEW IF EXISTS customer_order_summary").await?;
-    for t in ["routes", "delivery_zones", "stores", "order_items", "orders", "products", "customers"] {
+    run.run("DROP VIEW IF EXISTS daily_deliveries").await?;
+    for t in [
+        "delivery_stops",
+        "delivery_runs",
+        "routes",
+        "delivery_zones",
+        "stores",
+        "order_items",
+        "orders",
+        "products",
+        "customers",
+    ] {
         run.run(format!("DROP TABLE IF EXISTS {t}")).await?;
     }
     let ddl = [
@@ -1006,6 +1088,24 @@ async fn seed_sqlite(run: &mut Runner<'_>, data: &Data) -> Result<()> {
   name VARCHAR(120) NOT NULL,
   distance_km NUMERIC NOT NULL,
   path_wkt TEXT NOT NULL
+)",
+        "CREATE TABLE delivery_runs (
+  id INTEGER PRIMARY KEY,
+  store_id INTEGER NOT NULL REFERENCES stores(id),
+  departed_at TIMESTAMP NOT NULL,
+  distance_km REAL NOT NULL,
+  path_wkt TEXT NOT NULL,
+  UNIQUE (store_id, departed_at)
+)",
+        "CREATE TABLE delivery_stops (
+  id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL REFERENCES delivery_runs(id) ON DELETE CASCADE,
+  position INTEGER NOT NULL,
+  arrived_at TIMESTAMP NOT NULL,
+  parcels INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  location_wkt TEXT NOT NULL,
+  UNIQUE (run_id, position)
 )",
         "CREATE INDEX idx_orders_customer_id ON orders (customer_id)",
         "CREATE INDEX idx_orders_status_ordered_at ON orders (status, ordered_at)",
@@ -1144,6 +1244,7 @@ LEFT JOIN orders o ON o.customer_id = c.id AND o.status NOT IN ('cancelled', 're
 GROUP BY c.id, c.first_name, c.last_name, c.country",
     )
     .await?;
+    seed_deliveries(run, data).await?;
     run.run("ANALYZE").await?;
     Ok(())
 }
