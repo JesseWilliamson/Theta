@@ -24,6 +24,7 @@ pub struct LayerRt {
     /// Only point geometry.
     pub only_points: bool,
     pub point_count: usize,
+    pub feature_count: usize,
     pub kinds: crate::world::Kinds,
     pub has_names: bool,
     /// The colour classes.
@@ -114,7 +115,7 @@ pub struct LayerState {
     /// Stroke width per prepared feature (Lines and Arcs).
     pub width_of: Vec<f32>,
     /// Arc endpoints per Arcs layer with the style version they were built for.
-    pub arcs: HashMap<usize, (u64, Arc<Vec<crate::arc::ArcItem>>)>,
+    pub arcs: HashMap<usize, (u64, Arc<crate::tiler::ArcTiles>)>,
     /// Layers whose style is the automatic one (so a change of the defaults still reaches them).
     pub auto_style: Vec<bool>,
     /// What new layers start with (Settings > Map).
@@ -324,6 +325,7 @@ impl Core {
             let slots = coloring.colors.len().max(1);
             rt.push(LayerRt {
                 point_count: point_counts[li],
+                feature_count: feats[li],
                 only_points,
                 kinds,
                 has_names: names[li],

@@ -346,9 +346,9 @@ The two coordinate systems have separate paths.
    Hit testing checks the original features and filters them against the IDs retained for drawing.
 5. **Aggregations (Heatmap, Hexagons, Grid, Clusters).** `agg.rs` runs on one worker (`AggWorker`): a request is
    debounced by 60 ms, a newer request for the layer cancels a running one at its next check, and results come
-   back as `AggDone`. Heatmaps reuse a weighted point index across zoom levels. While the camera moves,
-   nearby samples are grouped into weighted centroids and projected into the current view for a live
-   preview. The worker refines the density at device resolution. Hexagons and squares use a lattice
+   back as `AggDone`. Heatmaps reuse a weighted point index across zoom levels. The renderer samples
+   sparse world-space density tiles with shared kernel margins for both geographic and planar data.
+   The worker refines the preview at device resolution. Hexagons and squares use a lattice
    anchored at the world origin.
    In `clusters.rs` the worker builds a hierarchy from fine to coarse zooms. Each group retains its
    count and expansion scale. A fractional zoom merges children from the next finer integer level

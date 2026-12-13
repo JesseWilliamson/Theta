@@ -30,14 +30,13 @@ pub fn paint_aggregates(
     app: &mut App,
     markers: &mut Vec<(usize, Coord)>,
 ) {
-    let copies: Vec<(f64, BBox)> = core.copy_queries(&cx.t, sz, 0.0);
     for layer in 0..core.layers.len() {
         let kind = core.kind(layer);
         if !core.layers[layer].visible || !kind.is_aggregate() {
             continue;
         }
         let request = if kind == LayerKind::Heatmap {
-            AggView { transform: cx.t, size: sz, copies: copies.clone() }
+            AggView { transform: cx.t, size: sz }
         } else if kind == LayerKind::Clusters {
             AggView::clusters(core.camera)
         } else {
@@ -226,7 +225,8 @@ pub fn paint_tiled(
             continue;
         }
         let st = core.style(layer);
-        let opts = TileOpts::from_style(&st.tiling);
+        let mut opts = TileOpts::from_style(&st.tiling);
+        opts.centres = st.kind == LayerKind::Points;
         let Some(data) = src.prepared.bbox else { continue };
         let z = src.space.zoom_for(core.camera.transform().scale[0], opts.max_zoom);
         let vis: Vec<_> = if cx.surface.is_some() {
@@ -365,7 +365,6 @@ fn draw_tile(
 ) {
     let n = core.ls.n_slots.max(1);
     let st = core.style(layer);
-    let scatter = st.kind == LayerKind::Points;
     let sized = st.points.radius_by.is_some();
     let (fill_a, op) = info.fill_alpha(core, layer);
     let mut fills = Meshes::new(n);
@@ -375,118 +374,83 @@ fn draw_tile(
     let mut marks = Meshes::new(n);
     let inside = |c: [f64; 2]| c[0] >= -8.0 && c[0] <= cx.clip[2] && c[1] >= -8.0 && c[1] <= cx.clip[3];
 
-    let mut centred: HashSet<u32> = HashSet::new();
-    if !scatter {
-        for (fid, shape) in &tile.shapes {
-            let slot = core.slot(*fid as usize);
-            let col = info.color(slot);
-            match shape {
-                Shape::Poly(_) if st.kind == LayerKind::Lines => {}
-                Shape::Poly(original) => {
-                    let rings = original;
-                    let clipped;
-                    let rings = if projected(cx) {
-                        let rect = [own.min[0], own.min[1], own.max[0], own.max[1]];
-                        clipped = rings.iter().map(|r| crate::clip::clip_ring(r, &rect)).collect::<Vec<_>>();
-                        &clipped
-                    } else {
-                        rings
-                    };
-                    let rings = polygon_rings(cx, k, rings, buf);
-                    let Some(ext) = rings.first() else { continue };
-                    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
-                    for p in ext {
-                        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-                        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
-                    }
-                    if hi[0] - lo[0] < 3.0 && hi[1] - lo[1] < 3.0 {
-                        let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
-                        let half = ((hi[0] - lo[0]) / 2.0).max(MIN_POLY_HALF) as f32;
-                        boxes.slot(slot).square(cx.pt(c), half, col.opacity(0.85 * op), window);
-                        continue;
-                    }
-                    if fill_a > 0.0 {
-                        let color = col.opacity(fill_a);
-                        if rings.len() == 1
-                            && let Some(tris) = crate::clip::earclip(ext)
-                        {
-                            for [a, b, c] in tris {
-                                fills.slot(slot).triangle(
-                                    cx.pt(ext[a]),
-                                    cx.pt(ext[b]),
-                                    cx.pt(ext[c]),
-                                    color,
-                                    window,
-                                );
-                            }
-                        } else if let Some(path) = fill_path(cx, &rings) {
-                            fills.slot(slot).append(path, color, window);
+    for (fid, shape) in &tile.shapes {
+        let slot = core.slot(*fid as usize);
+        let col = info.color(slot);
+        match shape {
+            Shape::Poly(_) if st.kind == LayerKind::Lines => {}
+            Shape::Poly(original) => {
+                let rings = original;
+                let clipped;
+                let rings = if projected(cx) {
+                    let rect = [own.min[0], own.min[1], own.max[0], own.max[1]];
+                    clipped = rings.iter().map(|r| crate::clip::clip_ring(r, &rect)).collect::<Vec<_>>();
+                    &clipped
+                } else {
+                    rings
+                };
+                let rings = polygon_rings(cx, k, rings, buf);
+                let Some(ext) = rings.first() else { continue };
+                let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+                for p in ext {
+                    lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                    hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+                }
+                if hi[0] - lo[0] < 3.0 && hi[1] - lo[1] < 3.0 {
+                    let c = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
+                    let half = ((hi[0] - lo[0]) / 2.0).max(MIN_POLY_HALF) as f32;
+                    boxes.slot(slot).square(cx.pt(c), half, col.opacity(0.85 * op), window);
+                    continue;
+                }
+                if fill_a > 0.0 {
+                    let color = col.opacity(fill_a);
+                    if rings.len() == 1
+                        && let Some(tris) = crate::clip::earclip(ext)
+                    {
+                        for [a, b, c] in tris {
+                            fills.slot(slot).triangle(
+                                cx.pt(ext[a]),
+                                cx.pt(ext[b]),
+                                cx.pt(ext[c]),
+                                color,
+                                window,
+                            );
                         }
-                    }
-                    let edge = col.opacity(op.max(0.3));
-                    if projected(cx) {
-                        // Clip strokes as lines so closing a fill never creates a tile-border stroke.
-                        let rect = [own.min[0], own.min[1], own.max[0], own.max[1]];
-                        for ring in original {
-                            for path in crate::clip::clip_polyline(ring, &rect) {
-                                for piece in line_pieces(cx, k, &path, buf) {
-                                    outlines.add(cx, slot, &piece, false, edge, window);
-                                }
-                            }
-                        }
-                    } else {
-                        for r in &rings {
-                            outlines.add(cx, slot, r, true, edge, window);
-                        }
+                    } else if let Some(path) = fill_path(cx, &rings) {
+                        fills.slot(slot).append(path, color, window);
                     }
                 }
-                Shape::Line(l) => {
-                    let own_width = (st.kind == LayerKind::Lines && st.lines.width_by.is_some())
-                        .then(|| core.ls.width_of[*fid as usize]);
-                    let paths = if projected(cx) {
-                        crate::clip::clip_polyline(l, &[own.min[0], own.min[1], own.max[0], own.max[1]])
-                    } else {
-                        vec![l.clone()]
-                    };
-                    for piece in paths.iter().flat_map(|l| line_pieces(cx, k, l, buf)).collect::<Vec<_>>() {
-                        match own_width {
-                            Some(w) => stroke_path(cx, &piece, false, w, col.opacity(op), window),
-                            None => lines.add(cx, slot, &piece, false, col.opacity(op), window),
+                let edge = col.opacity(op.max(0.3));
+                if projected(cx) {
+                    // Clip strokes as lines so closing a fill never creates a tile-border stroke.
+                    let rect = [own.min[0], own.min[1], own.max[0], own.max[1]];
+                    for ring in original {
+                        for path in crate::clip::clip_polyline(ring, &rect) {
+                            for piece in line_pieces(cx, k, &path, buf) {
+                                outlines.add(cx, slot, &piece, false, edge, window);
+                            }
                         }
+                    }
+                } else {
+                    for r in &rings {
+                        outlines.add(cx, slot, r, true, edge, window);
                     }
                 }
             }
-        }
-    } else {
-        // A scatterplot draws each non-point feature once, at its centre, in the tile that
-        // contains that centre.
-        for (fid, _) in &tile.shapes {
-            let c = core.prepared.features[*fid as usize].bbox.center();
-            if c[0] >= own.min[0]
-                && c[0] < own.max[0]
-                && c[1] >= own.min[1]
-                && c[1] < own.max[1]
-                && centred.insert(*fid)
-            {
-                let Some(s) = cx.project([c[0] + k, c[1]]) else { continue };
-                let slot = core.slot(*fid as usize);
-                let r = core.ls.radius_of[*fid as usize];
-                marker(
-                    cx,
-                    cells,
-                    &mut marks,
-                    layer,
-                    slot,
-                    s,
-                    r,
-                    info.color(slot).opacity(op),
-                    squares,
-                    sized,
-                    markers,
-                    *fid as usize,
-                    &inside,
-                    window,
-                );
+            Shape::Line(l) => {
+                let own_width = (st.kind == LayerKind::Lines && st.lines.width_by.is_some())
+                    .then(|| core.ls.width_of[*fid as usize]);
+                let paths = if projected(cx) {
+                    crate::clip::clip_polyline(l, &[own.min[0], own.min[1], own.max[0], own.max[1]])
+                } else {
+                    vec![l.clone()]
+                };
+                for piece in paths.iter().flat_map(|l| line_pieces(cx, k, l, buf)).collect::<Vec<_>>() {
+                    match own_width {
+                        Some(w) => stroke_path(cx, &piece, false, w, col.opacity(op), window),
+                        None => lines.add(cx, slot, &piece, false, col.opacity(op), window),
+                    }
+                }
             }
         }
     }

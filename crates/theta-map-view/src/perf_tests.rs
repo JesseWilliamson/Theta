@@ -51,11 +51,7 @@ fn ms(t: Instant) -> f64 {
 }
 
 fn view(scale: f64, centre: [f64; 2]) -> AggView {
-    AggView {
-        transform: Transform::linear(centre, [800., 500.], [scale, scale]),
-        size: [1600.0, 1000.0],
-        copies: vec![(0.0, theta_geo::BBox { min: [-1e9, -1e9], max: [1e9, 1e9] })],
-    }
+    AggView { transform: Transform::linear(centre, [800., 500.], [scale, scale]), size: [1600.0, 1000.0] }
 }
 
 #[test]

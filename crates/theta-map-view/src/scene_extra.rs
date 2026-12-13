@@ -9,6 +9,7 @@ use crate::core::Core;
 use crate::labels::{self, Candidate};
 use crate::scene::{Cx, MARGIN, SlotInfo, circle, line_pieces, paint_text, stroke_path};
 use crate::style::LayerKind;
+use crate::tiler::{ArcTiles, TileSpace};
 use crate::world::Mode;
 use gpui_kit::{App, BorderStyle, Bounds, Corners, Window, hsla, px, quad, size};
 use std::sync::Arc;
@@ -21,14 +22,15 @@ pub fn build_arcs(core: &Core, layer: usize) -> Vec<ArcItem> {
 }
 
 /// The arcs of `layer`, built once per style version.
-fn arcs_of(core: &mut Core, layer: usize) -> Arc<Vec<ArcItem>> {
+fn arcs_of(core: &mut Core, layer: usize) -> Arc<ArcTiles> {
     let ver = core.ls.style_version.get(layer).copied().unwrap_or(0);
     if let Some((v, a)) = core.ls.arcs.get(&layer)
         && *v == ver
     {
         return a.clone();
     }
-    let a = Arc::new(build_arcs(core, layer));
+    let space = core.ls.tile_source.as_ref().map_or_else(TileSpace::geographic, |s| s.space);
+    let a = Arc::new(ArcTiles::new(build_arcs(core, layer), space));
     core.ls.arcs.insert(layer, (ver, a.clone()));
     a
 }
@@ -37,7 +39,7 @@ fn arcs_of(core: &mut Core, layer: usize) -> Arc<Vec<ArcItem>> {
 fn visible_arcs(
     core: &Core,
     layer: usize,
-    items: &[ArcItem],
+    items: &ArcTiles,
     cx: &Cx,
     sz: [f64; 2],
 ) -> (Vec<(f64, usize)>, usize) {
@@ -45,11 +47,7 @@ fn visible_arcs(
     let limit = arc::budget(tiling.point_budget, tiling.keep_every_feature);
     let mut seen = Vec::new();
     for (k, rect) in core.copy_queries(&cx.t, sz, MARGIN) {
-        for (i, a) in items.iter().enumerate() {
-            if a.bbox.intersects(&rect) {
-                seen.push((k, i));
-            }
-        }
+        seen.extend(items.query(rect).into_iter().map(|i| (k, i)));
     }
     (arc::thin(&seen, limit), seen.len())
 }
@@ -69,7 +67,7 @@ pub fn paint_arcs(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window) {
         let info = SlotInfo::new(core);
         let rim = hsla(0.0, 0.0, 1.0, 0.9);
         for (k, i) in shown {
-            let a = &items[i];
+            let a = &items.items[i];
             let id = a.id as usize;
             let slot = core.slot(id);
             let color = info.color(slot).opacity(0.85 * st.opacity);
@@ -111,7 +109,7 @@ fn anchors(
         let geographic = core.prepared.mode == Mode::Geographic;
         let items = arcs_of(core, layer);
         for (k, i) in visible_arcs(core, layer, &items, cx, sz).0 {
-            let a = &items[i];
+            let a = &items.items[i];
             let path = arc::world_path(geographic, a.o, a.d, Some(2));
             let c = path[path.len() / 2];
             if let Some(screen) = cx.project([c[0] + k, c[1]]).filter(visible) {
@@ -132,8 +130,20 @@ fn anchors(
         }
     } else {
         let mut ids = Vec::new();
+        if core.is_tiled(layer) {
+            for (l, tile) in &core.ls.drawn {
+                if *l == layer {
+                    ids.extend_from_slice(&tile.ids);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+        }
         for (k, rect) in core.copy_queries(&cx.t, sz, MARGIN) {
-            core.index.query_into(&rect, &mut ids);
+            if !core.is_tiled(layer) {
+                // Density overlays label original features, before aggregation.
+                core.index.query_into(&rect, &mut ids);
+            }
             for &i in &ids {
                 let id = i as usize;
                 let f = &core.prepared.features[id];
@@ -141,6 +151,9 @@ fn anchors(
                     continue;
                 }
                 let c = f.bbox.center();
+                if c[0] < rect.min[0] || c[0] >= rect.max[0] {
+                    continue;
+                }
                 if let Some(screen) = cx.project([c[0] + k, c[1]]).filter(visible) {
                     let area = f.bbox.width() * f.bbox.height();
                     let marker = kind == LayerKind::Points
@@ -184,9 +197,6 @@ pub fn paint_labels(core: &mut Core, cx: &Cx, sz: [f64; 2], window: &mut Window,
         let size_px = st.labels.size_px;
         let h = f64::from(size_px) + 4.0;
         for Anchor { id, screen, marker, .. } in cands {
-            if !core.kept_in_tiles(id) {
-                continue;
-            }
             let f = &core.prepared.features[id];
             let Some(text) = labels::text(&core.source[f.src], col) else { continue };
             let w = labels::text_width(&text, size_px);

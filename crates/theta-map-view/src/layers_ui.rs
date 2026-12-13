@@ -207,6 +207,7 @@ impl MapPanel {
                 .map(|(_, l)| l.name.clone())
                 .collect(),
             point_count: rt.map_or(0, |r| r.point_count),
+            feature_count: rt.map_or(0, |r| r.feature_count),
             geometry: rt.map(|r| r.kinds).unwrap_or_default(),
             has_names: rt.is_some_and(|r| r.has_names),
         };

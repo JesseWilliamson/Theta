@@ -91,6 +91,44 @@ impl Buckets {
     }
 }
 
+/// Arcs stay whole for great-circle interpolation and label placement.
+/// Store each one once at a tile size that covers its extent. An expanded
+/// tile bound includes arcs entering the viewport from the next tile.
+pub struct ArcTiles {
+    pub items: Vec<crate::arc::ArcItem>,
+    owners: Vec<(BBox, Vec<usize>)>,
+}
+
+impl ArcTiles {
+    pub fn new(items: Vec<crate::arc::ArcItem>, space: TileSpace) -> Self {
+        let mut tiles = HashMap::<TileId, (BBox, Vec<usize>)>::new();
+        for (i, a) in items.iter().enumerate() {
+            let extent = a.bbox.width().max(a.bbox.height());
+            let z = ((space.size / extent).log2().floor() as u8).min(7);
+            let side = space.size / f64::from(1u32 << z);
+            let [x, y] =
+                std::array::from_fn(|j| ((a.bbox.center()[j] - space.origin[j]) / side).floor() as i64);
+            let (bounds, ids) = tiles.entry(TileId { z, x, y }).or_insert_with(|| (a.bbox, Vec::new()));
+            *bounds = bounds.union(a.bbox);
+            ids.push(i);
+        }
+        Self { items, owners: tiles.into_values().collect() }
+    }
+
+    pub fn query(&self, rect: BBox) -> Vec<usize> {
+        let mut found: Vec<_> = self
+            .owners
+            .iter()
+            .filter(|(b, _)| b.intersects(&rect))
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .filter(|&i| self.items[i].bbox.intersects(&rect))
+            .collect();
+        // Stable priority for thinning regardless of tile traversal order.
+        found.sort_unstable();
+        found
+    }
+}
+
 /// The root square of the pyramid.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TileSpace {
@@ -193,6 +231,8 @@ impl TileId {
 /// Everything that changes what a tile contains.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TileOpts {
+    /// Scatter layers represent non-points by one centre before clipping.
+    pub centres: bool,
     /// Simplification tolerance in tile px.
     pub detail_px: f64,
     /// Points kept per tile.
@@ -209,6 +249,7 @@ impl TileOpts {
     /// From a layer's tiling options.
     pub fn from_style(t: &TilingOptions) -> TileOpts {
         TileOpts {
+            centres: false,
             detail_px: f64::from(t.detail_px),
             point_budget: t.point_budget,
             drop_tiny: t.drop_tiny_polygons,
@@ -221,6 +262,7 @@ impl TileOpts {
     pub fn key(&self) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for v in [
+            u64::from(self.centres),
             self.detail_px.to_bits(),
             self.point_budget as u64,
             u64::from(self.drop_tiny),
@@ -385,7 +427,9 @@ pub fn build_tile(
     let mut stats = TileStats::default();
     let mut shapes: Vec<(u32, Shape)> = Vec::new();
     let mut points: Vec<(u32, Coord)> = Vec::new();
-    let mut tiny_accum = 0.0f64;
+    // Always keep the first representative, even when this tile contains
+    // just one small polygon at overview zoom.
+    let mut tiny_accum = 1.0f64;
 
     for fid in ids {
         let f = &prep.features[fid as usize];
@@ -393,6 +437,13 @@ pub fn build_tile(
             continue;
         }
         stats.candidates += 1;
+        if o.centres && (f.kinds.polygons || f.kinds.lines) {
+            let c = f.bbox.center();
+            if (0..2).all(|i| c[i] >= area.min[i] && c[i] <= area.max[i]) {
+                points.push((fid, c));
+            }
+            continue;
+        }
         // A feature that is sub-pixel and polygonal is a candidate for tiny-polygon reduction.
         let tiny_poly = o.drop_tiny
             && !full_detail
@@ -741,6 +792,32 @@ mod tests {
     }
 
     #[test]
+    fn small_polygons_survive_overview_and_scatter_tiles_keep_centres() {
+        let (prep, index) = setup(vec![mf(lonlat_poly(10., 45., 10.0001, 45.0001))]);
+        let space = TileSpace::geographic();
+        let root = TileId { z: 0, x: 0, y: 0 };
+        let full = build_tile(&prep, &index, 0, &space, root, &opts());
+        assert_eq!(full.ids, [0]);
+        let scatter = build_tile(&prep, &index, 0, &space, root, &TileOpts { centres: true, ..opts() });
+        assert_eq!(scatter.points, [(0, prep.features[0].bbox.center())]);
+        assert!(scatter.shapes.is_empty());
+    }
+
+    #[test]
+    fn arcs_entering_from_other_tiles_are_found_once_in_source_order() {
+        let item = |id, o, d| crate::arc::ArcItem { id, o, d, bbox: BBox { min: o, max: d } };
+        let tiles = ArcTiles::new(
+            vec![
+                item(0, [0.01, 0.5], [0.95, 0.5]),
+                item(1, [0.1, 0.1], [0.2, 0.2]),
+                item(2, [0.91, 0.5], [0.92, 0.51]),
+            ],
+            TileSpace::geographic(),
+        );
+        assert_eq!(tiles.query(BBox { min: [0.9, 0.49], max: [0.93, 0.52] }), [0, 2]);
+    }
+
+    #[test]
     fn wide_cover_coarsens_without_cutting_off_edges() {
         let space = TileSpace::geographic();
         let b = BBox { min: [0., 0.], max: [0.75, 0.5] };
@@ -1006,6 +1083,7 @@ mod tests {
             TileOpts { detail_px: 1.0, ..opts() },
             TileOpts { detail_px: 0., ..opts() },
             TileOpts { point_budget: 5, ..opts() },
+            TileOpts { centres: true, ..opts() },
             TileOpts { drop_tiny: false, ..opts() },
             TileOpts { keep_all: true, ..opts() },
             TileOpts { max_zoom: 3, ..opts() },

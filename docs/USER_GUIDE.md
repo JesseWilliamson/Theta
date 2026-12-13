@@ -1308,8 +1308,8 @@ Labels appear from the *Minimum zoom* (default 4; a chip tells you when they are
 zoom floor). Bigger features are labelled first and a label that would overlap one already placed is left out, so the
 text stays readable at every zoom.
 
-**Arcs and labels respect the tiling budget.** They are not tiled, but the same *Point budget* limits them: at
-most an eighth of it (2,500 by default) are drawn at once and the rest are thinned evenly, with a chip saying
+**Arcs and labels respect the tiling budget.** Arcs stay whole across tile edges. Labels follow the
+features retained for drawing. Theta draws up to an eighth of the *Point budget* (2,500 by default), with a chip saying
 "showing N of M". *Keep every feature* lifts the limit.
 
 A point layer of more than 50,000 features starts as a *Heatmap*. Smaller layers start with their original geometry.
@@ -1331,7 +1331,7 @@ Hover and click identify the original rows of visible features.
 **More rows than are loaded.** When the result has more rows than the grid loaded, the Map says *Showing 1,000 of
 about 2,400,000 rows* (the estimate is the catalogue's, so it appears for a plain table read; otherwise it says
 *Showing the first 1,000 rows; there are more*) with a **Load all** button. It is the grid's command (*Load All
-Rows*, `ctrl-shift-l`): up to 500,000 rows load and the map switches to tiles and aggregation on them.
+Rows*, `ctrl-shift-l`): up to 500,000 rows load and the map rebuilds its tiles from the expanded result.
 
 ### Open in deck.gl
 

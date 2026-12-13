@@ -108,6 +108,7 @@ pub(crate) struct PanelInfo {
     /// Names of the other geometry layers (arc destinations).
     pub other_layers: Vec<String>,
     pub point_count: usize,
+    pub feature_count: usize,
     pub geometry: crate::world::Kinds,
     pub has_names: bool,
 }
@@ -411,7 +412,9 @@ fn tiling_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
     let tl = &style.tiling;
     let s = Sect::Tiling;
     if !style.kind.can_tile() {
-        // Arcs and labels have no tiles, but the same budget applies to how many are drawn.
+        if info.feature_count <= crate::arc::budget(500, false) {
+            return;
+        }
         let what = if style.kind == LayerKind::Arcs { "arcs" } else { "labels" };
         let n = crate::arc::budget(tl.point_budget, tl.keep_every_feature);
         out.push(note(
@@ -435,7 +438,8 @@ fn tiling_rows(out: &mut Vec<Row>, style: &LayerStyle, info: &PanelInfo) {
     let geom = info.geometry;
     let polygons = geom.polygons && style.kind == LayerKind::Auto;
     let paths = polygons || (geom.lines && style.kind != LayerKind::Points);
-    let points = geom.points && style.kind != LayerKind::Lines && info.point_count > 500;
+    let points = (geom.points && style.kind != LayerKind::Lines && info.point_count > 500)
+        || (style.kind == LayerKind::Points && info.feature_count > 500);
     if !paths && !points {
         return;
     }
@@ -756,6 +760,7 @@ mod tests {
             label: Some("name".into()),
             other_layers: vec!["dest".into()],
             point_count: 50_000,
+            feature_count: 50_000,
             geometry: crate::world::Kinds { points: true, ..Default::default() },
             has_names: false,
         }
@@ -1027,7 +1032,7 @@ mod tests {
 
     #[test]
     fn detail_controls_only_appear_when_they_can_affect_the_layer() {
-        let mut data = PanelInfo { point_count: 25, ..info() };
+        let mut data = PanelInfo { point_count: 25, feature_count: 25, ..info() };
         let mut st = style(LayerKind::Auto);
         let controls = |s: &LayerStyle, d: &PanelInfo| {
             style_rows(s, d)
@@ -1037,6 +1042,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(controls(&st, &data).is_empty());
+        assert!(controls(&style(LayerKind::Points), &data).is_empty());
+        assert!(controls(&style(LayerKind::Arcs), &data).is_empty());
         assert_eq!(controls(&st, &info()), ["Point budget", "Keep every feature"]);
         data.geometry.lines = true;
         assert_eq!(controls(&st, &data), ["Detail", "Keep every feature"]);
