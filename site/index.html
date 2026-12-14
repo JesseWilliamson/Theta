@@ -93,7 +93,7 @@
         <a class="btn btn-primary" href="#download" data-key="d" aria-keyshortcuts="d"><svg aria-hidden="true"><use href="#i-download"/></svg>Download alpha<kbd class="k" aria-hidden="true">D</kbd></a>
         <a class="btn" href="https://github.com/JesseWilliamson/Theta" data-repo="" data-key="g" aria-keyshortcuts="g"><svg aria-hidden="true"><use href="#i-github"/></svg>View on GitHub<kbd class="k" aria-hidden="true">G</kbd></a>
       </div>
-      <p class="hint" id="dl-hint" aria-live="polite">Alpha builds for <strong>Linux</strong> (x86_64), <strong>macOS</strong> (Apple Silicon, Intel) and <strong>Windows</strong> (x86_64).</p>
+      <p class="hint"><a href="#download">Choose an installer</a>: Linux x86-64 <strong>alpha.13</strong> with Globe. Windows x86-64 and macOS <strong>alpha.12</strong>.</p>
     </div>
   </section>
 
@@ -713,19 +713,19 @@
       <div class="section-head">
         <p class="eyebrow"><span class="num">07</span> Download</p>
         <h2 id="download-title">Get the alpha.</h2>
-        <p>Pick a release on GitHub and expand <strong>Assets</strong>. The installer names below apply from <code>0.1.0-alpha.12</code>; older releases may only have archives. Compare your download against that release’s <code>SHA256SUMS</code>.</p>
+        <p>Linux x86-64 gets the Globe preview in <strong>alpha.13</strong>. Windows and macOS stay on <strong>alpha.12</strong> without Globe. Verify your download: <a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.13/SHA256SUMS" data-repo="/releases/download/v0.1.0-alpha.13/SHA256SUMS">Linux checksums</a> · <a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.12/SHA256SUMS" data-repo="/releases/download/v0.1.0-alpha.12/SHA256SUMS">Windows and macOS checksums</a>.</p>
       </div>
 
       <div class="dl-wrap">
         <table class="dl">
           <thead><tr><th scope="col">Platform</th><th scope="col">File</th><th scope="col">Install</th></tr></thead>
           <tbody>
-            <tr data-os="linux"><th scope="row">Debian / Ubuntu x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-linux-amd64.deb</code></td><td>Download the file, then run <code>sudo apt install ./theta-&lt;version&gt;-linux-amd64.deb</code>.</td></tr>
-            <tr data-os="linux"><th scope="row">Linux x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-linux-x86_64.tar.gz</code></td><td>Extract and run <code>./install.sh</code> (installs to <code>~/.local</code>).</td></tr>
-            <tr data-os="linux"><th scope="row">Linux x86_64 <span class="mono" style="font-weight:400;color:var(--muted)">AppImage (if available)</span><span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-linux-x86_64.AppImage</code></td><td><code>chmod +x</code> and run.</td></tr>
-            <tr data-os="mac-arm"><th scope="row">macOS, Apple Silicon<span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-macos-arm64.dmg</code></td><td>Open the disk image and drag <code>Theta.app</code> to Applications.</td></tr>
-            <tr data-os="mac-intel"><th scope="row">macOS, Intel<span class="you">Your system</span></th><td><code>Theta-&lt;version&gt;-macos-x86_64.dmg</code></td><td>Open the disk image and drag <code>Theta.app</code> to Applications.</td></tr>
-            <tr data-os="windows"><th scope="row">Windows x86_64<span class="you">Your system</span></th><td><code>theta-&lt;version&gt;-windows-x86_64-setup.exe</code></td><td>Run the per-user installer. There’s also a portable ZIP.</td></tr>
+            <tr><th scope="row">Debian / Ubuntu x86_64</th><td><a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.13/theta-0.1.0-alpha.13-linux-amd64.deb" data-repo="/releases/download/v0.1.0-alpha.13/theta-0.1.0-alpha.13-linux-amd64.deb">Debian/Ubuntu package (.deb)</a></td><td>Download the file, then run <code>sudo apt install ./theta-0.1.0-alpha.13-linux-amd64.deb</code>.</td></tr>
+            <tr><th scope="row">Linux x86_64</th><td><a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.13/theta-0.1.0-alpha.13-linux-x86_64.tar.gz" data-repo="/releases/download/v0.1.0-alpha.13/theta-0.1.0-alpha.13-linux-x86_64.tar.gz">Tar archive (.tar.gz)</a></td><td>Extract and run <code>./install.sh</code> (installs to <code>~/.local</code>).</td></tr>
+            <tr><th scope="row">Linux x86_64 <span class="mono" style="font-weight:400;color:var(--muted)">AppImage</span></th><td><a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.13/Theta-0.1.0-alpha.13-linux-x86_64.AppImage" data-repo="/releases/download/v0.1.0-alpha.13/Theta-0.1.0-alpha.13-linux-x86_64.AppImage">AppImage</a></td><td><code>chmod +x</code> and run.</td></tr>
+            <tr><th scope="row">macOS, Apple Silicon</th><td><a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.12/Theta-0.1.0-alpha.12-macos-arm64.dmg" data-repo="/releases/download/v0.1.0-alpha.12/Theta-0.1.0-alpha.12-macos-arm64.dmg">Apple Silicon disk image (.dmg)</a></td><td>Open the disk image and drag <code>Theta.app</code> to Applications.</td></tr>
+            <tr><th scope="row">macOS, Intel</th><td><a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.12/Theta-0.1.0-alpha.12-macos-x86_64.dmg" data-repo="/releases/download/v0.1.0-alpha.12/Theta-0.1.0-alpha.12-macos-x86_64.dmg">Intel disk image (.dmg)</a></td><td>Open the disk image and drag <code>Theta.app</code> to Applications.</td></tr>
+            <tr><th scope="row">Windows x86_64</th><td><a href="https://github.com/JesseWilliamson/Theta/releases/download/v0.1.0-alpha.12/theta-0.1.0-alpha.12-windows-x86_64-setup.exe" data-repo="/releases/download/v0.1.0-alpha.12/theta-0.1.0-alpha.12-windows-x86_64-setup.exe">Windows setup (.exe)</a></td><td>Run the per-user installer. There’s also a portable ZIP.</td></tr>
           </tbody>
         </table>
       </div>
@@ -738,7 +738,7 @@
       <div class="notes">
         <div><h3>macOS</h3><p>These alpha builds are ad-hoc signed, not notarised. Gatekeeper may block the first launch. Verify your download before deciding whether to open it.</p></div>
         <div><h3>Windows</h3><p>The alpha installer is unsigned, so SmartScreen may warn. Verify your download before deciding whether to run it.</p></div>
-        <div><h3>Linux</h3><p>You need a working Vulkan driver (Mesa, or the proprietary one) plus <code>libxkbcommon</code>, <code>libwayland-client</code>, <code>libxcb</code> and <code>fontconfig</code>. The AppImage uses the ones on your system.</p></div>
+        <div><h3>Linux</h3><p>You need a working Vulkan driver (Mesa, or the proprietary one) plus <code>libxkbcommon</code>, <code>libwayland-client</code>, <code>libxcb</code> and <code>fontconfig</code>. The AppImage uses the ones on your system. The new map and Globe also need EGL 1.5 with desktop OpenGL 3.3.</p></div>
       </div>
 
       <p class="fine-print">Prefer to build it yourself? <a href="https://github.com/JesseWilliamson/Theta#build-from-source" data-repo="#build-from-source">Build from source</a>. Try <code>theta --demo</code> for a sample SQLite database with customers, orders, stores and delivery zones.</p>
