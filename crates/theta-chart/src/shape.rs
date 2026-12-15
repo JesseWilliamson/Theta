@@ -3,6 +3,7 @@
 //! Every limit here exists so that a chart of an arbitrary result stays legible and cheap, and each one
 //! that trims data leaves a note for the user (`ChartData::notes`), never a silent cut.
 
+use crate::distribution::{self, Bins, Distribution};
 use crate::spec::{Aggregate, ChartKind, ChartSpec, number};
 use crate::time;
 use std::collections::HashMap;
@@ -49,6 +50,7 @@ pub struct ChartData {
     pub x_range: (f64, f64),
     pub y_range: (f64, f64),
     pub notes: Vec<String>,
+    pub distribution: Option<Distribution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,9 +115,16 @@ fn category_text(v: &Value) -> String {
 }
 
 pub fn build(rs: &ResultSet, spec: &ChartSpec) -> Result<ChartData, ChartError> {
+    build_with_bins(rs, spec, Bins::Auto)
+}
+
+pub fn build_with_bins(rs: &ResultSet, spec: &ChartSpec, bins: Bins) -> Result<ChartData, ChartError> {
     let ncols = rs.columns.len();
     if spec.x >= ncols || spec.series.is_some_and(|s| s >= ncols) || spec.ys.iter().any(|&y| y >= ncols) {
         return Err(ChartError::BadColumn);
+    }
+    if spec.kind.is_distribution() {
+        return distribution::build(rs, spec, bins);
     }
     if spec.ys.is_empty() {
         return Err(ChartError::NoY);
@@ -381,6 +390,7 @@ pub fn build(rs: &ResultSet, spec: &ChartSpec) -> Result<ChartData, ChartError> 
         x_range,
         y_range: (ylo, yhi),
         notes,
+        distribution: None,
     })
 }
 

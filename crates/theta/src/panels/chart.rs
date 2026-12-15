@@ -14,18 +14,21 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::{ActiveTheme as _, IndexPath, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    EventEmitter,
-    AppContext as _, BorderStyle, Bounds, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, PathBuilder, Pixels, Render, SharedString,
-    Styled as _, Subscription, TextAlign, TextRun, Window, canvas, div, fill, point, px, quad, size,
+    AppContext as _, BorderStyle, Bounds, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, PathBuilder,
+    Pixels, Render, SharedString, Styled as _, Subscription, Task, TextAlign, TextRun, Window, canvas, div,
+    fill, point, px, quad, size,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f64::consts::FRAC_PI_2;
 use std::rc::Rc;
 use std::sync::Arc;
 use theta_chart::layout::{Rect, XScale};
 use theta_chart::spec::{is_numeric, is_plottable};
-use theta_chart::{Aggregate, ChartData, ChartKind, ChartSpec, Layout, Readout, Target, build, suggest};
+use theta_chart::{
+    Aggregate, Bins, ChartData, ChartKind, ChartSpec, Distribution, Layout, Readout, Target, build_with_bins,
+    suggest,
+};
 use theta_core::ResultSet;
 use theta_ui::{CHROME_TEXT_SIZE, EmptyState};
 
@@ -34,13 +37,22 @@ const NONE: &str = "None";
 pub struct ChartPanel {
     result: Option<Arc<ResultSet>>,
     spec: Option<ChartSpec>,
-    data: Result<ChartData, String>,
+    data: Result<Arc<ChartData>, String>,
+    analysis: Option<Task<()>>,
+    revision: u64,
+    summary_copied: bool,
+    metric: Option<usize>,
+    box_group: Option<usize>,
+    bins: Bins,
+    metric_select: Entity<SelectState<Vec<String>>>,
+    bins_select: Entity<SelectState<Vec<String>>>,
+    group_select: Entity<SelectState<Vec<String>>>,
     x_select: Entity<SelectState<Vec<String>>>,
     series_select: Entity<SelectState<Vec<String>>>,
     agg_select: Entity<SelectState<Vec<String>>>,
-    /// Plot size at the last paint, so pointer events can be mapped without a second layout pass over the
-    /// window; the layout itself is recomputed from it (it is cheap and pure).
+    /// Layout stays warm across pointer movement. Only a new chart or plot size invalidates it.
     plot_bounds: Rc<Cell<Bounds<Pixels>>>,
+    painted_layout: Rc<RefCell<Option<(f64, f64, Layout)>>>,
     hover: Option<Target>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -54,7 +66,44 @@ impl ChartPanel {
         let x_select = select(cx, window, Vec::new());
         let series_select = select(cx, window, vec![NONE.to_string()]);
         let agg_select = select(cx, window, Aggregate::ALL.iter().map(|a| a.label().to_string()).collect());
+        let metric_select = select(cx, window, Vec::new());
+        let bins_select = select(cx, window, Bins::ALL.iter().map(|b| b.label().to_string()).collect());
+        let group_select = select(cx, window, vec![NONE.to_string()]);
         let subs = vec![
+            cx.subscribe_in(
+                &group_select,
+                window,
+                |this: &mut Self, _, _: &SelectEvent<Vec<String>>, _, cx| {
+                    let at = this.group_select.read(cx).selected_index(cx).and_then(|i| i.row.checked_sub(1));
+                    this.box_group = this.result.as_ref().and_then(|rs| this.plottable_column(rs, at?));
+                    this.rebuild(cx)
+                },
+            ),
+            cx.subscribe_in(
+                &metric_select,
+                window,
+                |this: &mut Self, _, _: &SelectEvent<Vec<String>>, _, cx| {
+                    let at = this.metric_select.read(cx).selected_index(cx).map(|i| i.row);
+                    this.metric = this.result.as_ref().and_then(|rs| {
+                        rs.columns.iter().enumerate().filter(|(_, c)| is_numeric(c)).nth(at?).map(|(i, _)| i)
+                    });
+                    this.rebuild(cx);
+                },
+            ),
+            cx.subscribe_in(
+                &bins_select,
+                window,
+                |this: &mut Self, _, _: &SelectEvent<Vec<String>>, _, cx| {
+                    this.bins = this
+                        .bins_select
+                        .read(cx)
+                        .selected_index(cx)
+                        .and_then(|i| Bins::ALL.get(i.row))
+                        .copied()
+                        .unwrap_or_default();
+                    this.rebuild(cx);
+                },
+            ),
             cx.subscribe_in(&x_select, window, |this: &mut Self, _, _: &SelectEvent<Vec<String>>, _, cx| {
                 this.controls_changed(cx)
             }),
@@ -73,10 +122,20 @@ impl ChartPanel {
             result: None,
             spec: None,
             data: Err(String::new()),
+            analysis: None,
+            revision: 0,
+            summary_copied: false,
+            metric: None,
+            box_group: None,
+            bins: Bins::Auto,
+            metric_select,
+            bins_select,
+            group_select,
             x_select,
             series_select,
             agg_select,
             plot_bounds: Rc::new(Cell::new(Bounds::default())),
+            painted_layout: Rc::new(RefCell::new(None)),
             hover: None,
             focus: cx.focus_handle(),
             _subs: subs,
@@ -90,6 +149,9 @@ impl ChartPanel {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.result = None;
         self.spec = None;
+        self.analysis = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.painted_layout.borrow_mut().take();
         self.data = Err(String::new());
         self.hover = None;
         cx.notify();
@@ -102,7 +164,18 @@ impl ChartPanel {
         }
         self.result = Some(rs.clone());
         self.spec = suggest(&rs);
+        self.bins = Bins::Auto;
+        self.box_group = None;
         self.hover = None;
+        let numeric: Vec<_> = rs.columns.iter().enumerate().filter(|(_, c)| is_numeric(c)).collect();
+        let preferred = self.spec.as_ref().map(|s| if s.kind.is_distribution() { s.x } else { s.ys[0] });
+        let metric_at = numeric.iter().position(|(i, _)| Some(*i) == preferred).unwrap_or(0);
+        self.metric = numeric.get(metric_at).map(|(i, _)| *i);
+        self.metric_select.update(cx, |s, cx| {
+            s.set_items(numeric.iter().map(|(_, c)| c.name.clone()).collect(), window, cx);
+            s.set_selected_index(self.metric.map(|_| IndexPath::new(metric_at)), window, cx);
+        });
+        self.bins_select.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(0)), window, cx));
         let x_items: Vec<String> =
             rs.columns.iter().filter(|c| is_plottable(c)).map(|c| c.name.clone()).collect();
         let mut series_items = vec![NONE.to_string()];
@@ -118,6 +191,10 @@ impl ChartPanel {
         self.x_select.update(cx, |s, cx| {
             s.set_items(x_items, window, cx);
             s.set_selected_index(Some(IndexPath::new(x_at)), window, cx);
+        });
+        self.group_select.update(cx, |s, cx| {
+            s.set_items(series_items.clone(), window, cx);
+            s.set_selected_index(Some(IndexPath::new(0)), window, cx);
         });
         self.series_select.update(cx, |s, cx| {
             s.set_items(series_items, window, cx);
@@ -164,6 +241,9 @@ impl ChartPanel {
     }
 
     fn set_kind(&mut self, kind: ChartKind, cx: &mut Context<Self>) {
+        if kind.is_distribution() && self.metric.is_none() {
+            return;
+        }
         if let Some(s) = self.spec.as_mut() {
             s.kind = kind;
             self.rebuild(cx);
@@ -195,21 +275,46 @@ impl ChartPanel {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.hover = None;
-        self.data = match (&self.result, &self.spec) {
-            (Some(rs), Some(spec)) => build(rs, spec).map_err(|e| e.to_string()),
-            (Some(_), None) => {
-                Err("Nothing in this result can be charted: it has no text, date or number column.".into())
-            }
-            _ => Err(String::new()),
+        self.summary_copied = false;
+        self.painted_layout.borrow_mut().take();
+        self.analysis = None;
+        self.revision = self.revision.wrapping_add(1);
+        let (Some(rs), Some(mut spec)) = (self.result.clone(), self.spec.clone()) else {
+            self.data =
+                Err("Nothing in this result can be charted: it has no text, date or number column.".into());
+            cx.notify();
+            return;
         };
+        if spec.kind.is_distribution() {
+            let Some(metric) = self.metric else {
+                self.data = Err("Choose a numeric value column.".into());
+                cx.notify();
+                return;
+            };
+            spec.x = metric;
+            spec.series = if spec.kind == ChartKind::BoxPlot { self.box_group } else { None };
+        }
+        let bins = self.bins;
+        if rs.rows.len() <= 10_000 {
+            self.data = build_with_bins(&rs, &spec, bins).map(Arc::new).map_err(|e| e.to_string());
+        } else {
+            self.data = Err(format!("Charting {} result rows…", rs.rows.len()));
+            let revision = self.revision;
+            self.analysis = Some(cx.spawn(async move |view, cx| {
+                let data = cx
+                    .background_spawn(async move { build_with_bins(&rs, &spec, bins) })
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string());
+                let _ = view.update(cx, |view, cx| {
+                    if view.revision == revision {
+                        view.data = data;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
         cx.notify();
-    }
-
-    fn layout(&self) -> Option<Layout> {
-        let data = self.data.as_ref().ok()?;
-        let b = self.plot_bounds.get();
-        let (w, h) = (f64::from(f32::from(b.size.width)), f64::from(f32::from(b.size.height)));
-        (w > 10.0 && h > 10.0).then(|| Layout::new(data, w, h))
     }
 
     fn on_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
@@ -218,10 +323,11 @@ impl ChartPanel {
             f64::from(f32::from(ev.position.x - b.origin.x)),
             f64::from(f32::from(ev.position.y - b.origin.y)),
         );
-        let hit = match (self.layout(), self.data.as_ref().ok()) {
-            (Some(l), Some(d)) => l.hit(d, x, y),
-            _ => None,
-        };
+        let hit = self
+            .painted_layout
+            .borrow()
+            .as_ref()
+            .and_then(|(_, _, layout)| self.data.as_ref().ok().and_then(|d| layout.hit(d, x, y)));
         if hit != self.hover {
             self.hover = hit;
             cx.notify();
@@ -245,15 +351,14 @@ impl ChartPanel {
             cx.stop_propagation();
             return;
         }
-        let Ok(data) = &self.data else {
-            return;
-        };
         let kind = match key {
             "1" => Some(ChartKind::Bar),
             "2" => Some(ChartKind::Line),
             "3" => Some(ChartKind::Area),
             "4" => Some(ChartKind::Scatter),
             "5" => Some(ChartKind::Pie),
+            "6" => Some(ChartKind::Histogram),
+            "7" => Some(ChartKind::BoxPlot),
             _ => None,
         };
         if let Some(k) = kind {
@@ -261,7 +366,10 @@ impl ChartPanel {
             cx.stop_propagation();
             return;
         }
-        if key == "a" && !m.shift {
+        let Ok(data) = &self.data else {
+            return;
+        };
+        if key == "a" && !m.shift && !data.kind.is_distribution() {
             self.cycle_aggregate(window, cx);
             cx.stop_propagation();
             return;
@@ -276,6 +384,9 @@ impl ChartPanel {
         let cur = self.hover.unwrap_or(Target { series: 0, point: 0 });
         let series = (cur.series as isize + ds).clamp(0, data.series.len() as isize - 1) as usize;
         let n = data.series[series].points.len();
+        if n == 0 {
+            return;
+        }
         let point = if self.hover.is_none() {
             0
         } else {
@@ -379,18 +490,26 @@ fn paint_chart(
     if data.kind == ChartKind::Pie {
         paint_pie(window, cx, bounds, layout, hover, st, &text, &measure);
     } else {
-        // Highlight the hovered slot of a bar chart behind the bars.
-        if let (Some(t), XScale::Band(b), ChartKind::Bar) = (hover, &layout.x, data.kind) {
-            let i = data.series[t.series].points[t.point].x as usize;
-            window.paint_quad(fill(
-                rect(Rect { x: b.start(i), y: p.y, w: b.width(), h: p.h }),
-                st.grid.opacity(0.35),
-            ));
+        if let Some(t) = hover {
+            let highlight = match (&layout.x, &data.distribution, data.kind) {
+                (XScale::Band(b), _, ChartKind::Bar | ChartKind::BoxPlot) => {
+                    let i = data.series[t.series].points[t.point].x as usize;
+                    Some((b.start(i), b.width()))
+                }
+                (_, Some(Distribution::Histogram(edges)), _) => {
+                    layout.histogram_rect(edges, t.point, &data.series[0].points[t.point]).map(|r| (r.x, r.w))
+                }
+                _ => None,
+            };
+            if let Some((x, w)) = highlight {
+                window.paint_quad(fill(rect(Rect { x, y: p.y, w, h: p.h }), st.grid.opacity(0.45)));
+            }
         }
         for t in &layout.y_ticks {
             stroke(window, &[(p.x, t.at), (p.x + p.w, t.at)], 1.0, st.grid);
-            let w = measure(window, &t.label);
-            text(window, cx, &t.label, p.x - 8.0 - w, t.at - 7.0, st.muted);
+            let label = fit_label(window, &t.label, p.x - 12.0, &measure);
+            let w = measure(window, &label);
+            text(window, cx, &label, p.x - 8.0 - w, t.at - 7.0, st.muted);
         }
         stroke(window, &[(p.x, p.y + p.h), (p.x + p.w, p.y + p.h)], 1.0, st.axis);
         stroke(window, &[(p.x, p.y), (p.x, p.y + p.h)], 1.0, st.axis);
@@ -400,14 +519,18 @@ fn paint_chart(
         // x labels, dropping any that would touch the previous one.
         let mut last_end = f64::NEG_INFINITY;
         for t in &layout.x_ticks {
-            let w = measure(window, &t.label);
-            let x = (t.at - w / 2.0).clamp(p.x - 24.0, p.x + p.w + 12.0 - w);
+            // Database category names are unbounded. Fit the label before positioning it.
+            let label = fit_label(window, &t.label, (p.w / 2.0).clamp(30.0, 150.0), &measure);
+            let w = measure(window, &label);
+            let min = (p.x - 24.0).max(0.0);
+            let max = (p.x + p.w + 12.0 - w).max(min);
+            let x = (t.at - w / 2.0).clamp(min, max);
             if x < last_end + 10.0 {
                 continue;
             }
             last_end = x + w;
             stroke(window, &[(t.at, p.y + p.h), (t.at, p.y + p.h + 4.0)], 1.0, st.axis);
-            text(window, cx, &t.label, x, p.y + p.h + 8.0, st.muted);
+            text(window, cx, &label, x, p.y + p.h + 8.0, st.muted);
         }
 
         let n = data.series.len();
@@ -479,10 +602,59 @@ fn paint_chart(
                     }
                 }
             }
+            ChartKind::Histogram => {
+                if let Some(Distribution::Histogram(edges)) = &data.distribution {
+                    let color = series_color(&st.colors, 0);
+                    for (i, pt) in data.series[0].points.iter().enumerate().filter(|(_, pt)| pt.y > 0.0) {
+                        if let Some(mut r) = layout.histogram_rect(edges, i, pt) {
+                            if r.w > 3.0 {
+                                r.x += 0.5;
+                                r.w -= 1.0;
+                            }
+                            let hot = hover.is_some_and(|t| t.point == i);
+                            window.paint_quad(fill(rect(r), color.opacity(if hot { 1.0 } else { 0.78 })));
+                        }
+                    }
+                }
+            }
+            ChartKind::BoxPlot => {
+                if let (Some(Distribution::Boxes(boxes)), XScale::Band(band)) =
+                    (&data.distribution, &layout.x)
+                {
+                    let color = series_color(&st.colors, 0);
+                    let half = (band.width() * 0.28).min(28.0);
+                    for (i, b) in boxes.iter().enumerate() {
+                        let x = band.centre(i);
+                        let y = |v| layout.y.map(v);
+                        let (top, bottom) = (y(b.q3), y(b.q1));
+                        let hot = hover.is_some_and(|t| t.point == i);
+                        let outline = color.opacity(if hot { 1.0 } else { 0.85 });
+                        let (lo, hi) = (y(b.lower), y(b.upper));
+                        stroke(window, &[(x, lo), (x, hi)], 1.2, outline);
+                        for yy in [lo, hi] {
+                            stroke(window, &[(x - half * 0.55, yy), (x + half * 0.55, yy)], 1.2, outline);
+                        }
+                        let box_rect =
+                            Rect { x: x - half, y: top, w: half * 2.0, h: (bottom - top).max(1.5) };
+                        // Paint an opaque base to hide the whisker segment behind the box.
+                        window.paint_quad(fill(rect(box_rect), st.panel));
+                        window.paint_quad(quad(
+                            rect(box_rect),
+                            px(2.),
+                            color.opacity(if hot { 0.42 } else { 0.28 }),
+                            px(1.0),
+                            outline,
+                            BorderStyle::Solid,
+                        ));
+                        let yy = y(b.median);
+                        stroke(window, &[(x - half, yy), (x + half, yy)], 2.0, color);
+                    }
+                }
+            }
             ChartKind::Pie => {}
         }
         // Guide and markers for the hovered position.
-        if let (Some(r), Some(t)) = (&readout, hover) {
+        if let (false, Some(r), Some(t)) = (data.kind.is_distribution(), &readout, hover) {
             if matches!(data.kind, ChartKind::Line | ChartKind::Area) {
                 stroke(window, &[(r.anchor.0, p.y), (r.anchor.0, p.y + p.h)], 1.0, st.muted.opacity(0.6));
             }
@@ -573,6 +745,28 @@ fn paint_pie(
     }
 }
 
+fn fit_label(window: &mut Window, label: &str, max_width: f64, measure: MeasureFn) -> String {
+    // Bound shaping work even for text values from untrusted query results.
+    let mut out: String = label.chars().take(96).collect();
+    if out.len() == label.len() && measure(window, &out) <= max_width {
+        return out;
+    }
+    let cuts: Vec<_> = out.char_indices().map(|(i, _)| i).chain(std::iter::once(out.len())).collect();
+    let (mut lo, mut hi) = (0, cuts.len());
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2;
+        let candidate = format!("{}…", &out[..cuts[mid]]);
+        if measure(window, &candidate) <= max_width {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    out.truncate(cuts[lo]);
+    out.push('…');
+    out
+}
+
 fn paint_readout(
     window: &mut Window,
     cx: &mut gpui_kit::App,
@@ -583,18 +777,27 @@ fn paint_readout(
     measure: MeasureFn,
 ) {
     let pad = 8.0;
-    let rows: Vec<String> = r.rows.iter().map(|(_, n, v)| format!("{n}: {v}")).collect();
-    let width = std::iter::once(measure(window, &r.title))
+    let (bw, bh) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
+    let title = fit_label(window, &r.title, (bw - 2.0 * pad - 8.0).max(1.0), measure);
+    let rows: Vec<String> = r
+        .rows
+        .iter()
+        .map(|(_, n, v)| fit_label(window, &format!("{n}: {v}"), (bw - 2.0 * pad - 22.0).max(1.0), measure))
+        .collect();
+    let width = std::iter::once(measure(window, &title))
         .chain(rows.iter().map(|s| measure(window, s) + 14.0))
         .fold(0.0f64, f64::max)
         + pad * 2.0;
     let height = (rows.len() + 1) as f64 * f64::from(LINE_H) + pad * 2.0 - 2.0;
-    let (bw, bh) = (f64::from(f32::from(bounds.size.width)), f64::from(f32::from(bounds.size.height)));
+    if width + 8.0 > bw || height + 8.0 > bh {
+        return;
+    }
     // Beside the point, flipped to its other side when it would leave the plot.
     let mut x = r.anchor.0 + 14.0;
     if x + width > bw - 4.0 {
         x = r.anchor.0 - 14.0 - width;
     }
+    let x = x.clamp(4.0, bw - width - 4.0);
     let y = (r.anchor.1 - height / 2.0).clamp(4.0, (bh - height - 4.0).max(4.0));
     let at = |x: f64, y: f64| bounds.origin + point(px(x as f32), px(y as f32));
     window.paint_quad(quad(
@@ -605,7 +808,7 @@ fn paint_readout(
         st.border,
         BorderStyle::Solid,
     ));
-    text(window, cx, &r.title, x + pad, y + pad - 1.0, st.muted);
+    text(window, cx, &title, x + pad, y + pad - 1.0, st.muted);
     for (i, ((si, _, _), line)) in r.rows.iter().zip(&rows).enumerate() {
         let ty = y + pad - 1.0 + (i + 1) as f64 * f64::from(LINE_H);
         window.paint_quad(fill(
@@ -614,6 +817,40 @@ fn paint_readout(
         ));
         text(window, cx, line, x + pad + 14.0, ty, st.fg);
     }
+}
+
+// Export the displayed summary, not raw query data. JSON preserves numeric types and avoids
+// treating untrusted categorical text as spreadsheet formulas.
+fn distribution_summary(data: &ChartData) -> Option<String> {
+    use serde_json::json;
+    let rows: Vec<_> = match data.distribution.as_ref()? {
+        Distribution::Histogram(edges) => data.series[0]
+            .points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                json!({
+                    "lower": edges[i], "upper": edges[i + 1],
+                    "upper_inclusive": i + 2 == edges.len(), "count": p.y as usize
+                })
+            })
+            .collect(),
+        Distribution::Boxes(boxes) => boxes
+            .iter()
+            .zip(&data.categories)
+            .map(|(b, name)| {
+                json!({
+                    "group": name, "count": b.count, "q1": b.q1, "median": b.median, "q3": b.q3,
+                    "lower_whisker": b.lower, "upper_whisker": b.upper, "outliers": b.outliers
+                })
+            })
+            .collect(),
+    };
+    let value_column = if data.kind == ChartKind::Histogram { &data.x_title } else { &data.y_title };
+    serde_json::to_string_pretty(&json!({
+        "chart": data.kind.label(), "value_column": value_column, "notes": data.notes, "rows": rows
+    }))
+    .ok()
 }
 
 /// The chart asks its host for things only the host can do.
@@ -652,14 +889,20 @@ impl ChartPanel {
                 .into_any_element();
         };
         let colors = palette(cx);
-        let kinds = h_flex().gap_0p5().children(ChartKind::ALL.into_iter().enumerate().map(|(i, k)| {
-            Button::new(("chart-kind", i))
-                .small()
-                .ghost()
-                .label(k.label())
-                .selected(spec.kind == k)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_kind(k, cx)))
-        }));
+        let kinds = h_flex().gap_0p5().flex_wrap().children(
+            ChartKind::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(_, k)| !k.is_distribution() || self.metric.is_some())
+                .map(|(i, k)| {
+                    Button::new(("chart-kind", i))
+                        .small()
+                        .ghost()
+                        .label(k.label())
+                        .selected(spec.kind == k)
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_kind(k, cx)))
+                }),
+        );
         let y_chips = h_flex().gap_0p5().flex_wrap().children(
             rs.columns
                 .iter()
@@ -677,36 +920,71 @@ impl ChartPanel {
         );
         let caption =
             |t: &'static str| div().text_size(gpui_kit::px(11.)).text_color(theme.muted_foreground).child(t);
-        let controls = h_flex()
+        let select_label = |label, widget: gpui_kit::AnyElement| {
+            h_flex().gap_1().items_center().child(caption(label)).child(widget)
+        };
+        let settings = h_flex().gap_3().flex_wrap().items_center();
+        let settings = match spec.kind {
+            ChartKind::Histogram | ChartKind::BoxPlot => {
+                let settings = settings.child(select_label(
+                    "Value",
+                    div().w(px(180.)).child(Select::new(&self.metric_select).small()).into_any_element(),
+                ));
+                if spec.kind == ChartKind::Histogram {
+                    settings.child(select_label(
+                        "Bins",
+                        div().w(px(90.)).child(Select::new(&self.bins_select).small()).into_any_element(),
+                    ))
+                } else {
+                    settings.child(select_label(
+                        "Group",
+                        div().w(px(150.)).child(Select::new(&self.group_select).small()).into_any_element(),
+                    ))
+                }
+            }
+            _ => settings
+                .child(select_label(
+                    "X",
+                    div().w(px(150.)).child(Select::new(&self.x_select).small()).into_any_element(),
+                ))
+                .child(h_flex().gap_1().items_center().child(caption("Y")).child(y_chips))
+                .child(select_label(
+                    "Series",
+                    div().w(px(130.)).child(Select::new(&self.series_select).small()).into_any_element(),
+                ))
+                .child(select_label(
+                    "Aggregate",
+                    div().w(px(100.)).child(Select::new(&self.agg_select).small()).into_any_element(),
+                )),
+        };
+        let settings = if spec.kind.is_distribution() && self.data.is_ok() {
+            settings.child(
+                Button::new("copy-distribution")
+                    .small()
+                    .ghost()
+                    .label(if self.summary_copied { "Copied JSON" } else { "Copy summary JSON" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Ok(data) = &this.data
+                            && let Some(summary) = distribution_summary(data)
+                        {
+                            cx.write_to_clipboard(ClipboardItem::new_string(summary));
+                            this.summary_copied = true;
+                            cx.notify();
+                        }
+                    })),
+            )
+        } else {
+            settings
+        };
+        let controls = v_flex()
             .px_2()
             .py_1()
-            .gap_3()
-            .flex_wrap()
-            .items_center()
+            .gap_1()
             .text_size(CHROME_TEXT_SIZE)
+            .border_b_1()
+            .border_color(theme.border)
             .child(kinds)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(caption("X"))
-                    .child(div().w(px(150.)).child(Select::new(&self.x_select).small())),
-            )
-            .child(h_flex().gap_1().items_center().child(caption("Y")).child(y_chips))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(caption("Series"))
-                    .child(div().w(px(130.)).child(Select::new(&self.series_select).small())),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(caption("Aggregate"))
-                    .child(div().w(px(100.)).child(Select::new(&self.agg_select).small())),
-            );
+            .child(settings);
 
         let body = match &self.data {
             Err(msg) => div()
@@ -719,7 +997,9 @@ impl ChartPanel {
                 .child(msg.clone())
                 .into_any_element(),
             Ok(data) => {
-                let legend_items: Vec<(Hsla, String)> = if data.kind == ChartKind::Pie {
+                let legend_items: Vec<(Hsla, String)> = if data.kind.is_distribution() {
+                    Vec::new()
+                } else if data.kind == ChartKind::Pie {
                     data.categories
                         .iter()
                         .enumerate()
@@ -757,7 +1037,10 @@ impl ChartPanel {
                 };
                 let (data_for_paint, hover) = (data.clone(), self.hover);
                 let bounds_cell = self.plot_bounds.clone();
-                let notes = data.notes.clone();
+                let layout_cell = self.painted_layout.clone();
+                let mut notes = data.notes.iter();
+                let statistic = data.kind.is_distribution().then(|| notes.next()).flatten().cloned();
+                let warnings: Vec<_> = notes.cloned().collect();
                 let titles = format!("{}  ·  {}", data.y_title, data.x_title);
                 let plot = canvas(
                     {
@@ -772,9 +1055,27 @@ impl ChartPanel {
                             f64::from(f32::from(bounds.size.width)),
                             f64::from(f32::from(bounds.size.height)),
                         );
-                        if w > 10.0 && h > 10.0 {
-                            let layout = Layout::new(&data_for_paint, w, h);
-                            paint_chart(window, cx, bounds, &data_for_paint, &layout, hover, &style);
+                        let mut cache = layout_cell.borrow_mut();
+                        if w >= 120.0 && h >= 64.0 {
+                            if cache.as_ref().is_none_or(|(cw, ch, _)| *cw != w || *ch != h) {
+                                *cache = Some((w, h, Layout::new(&data_for_paint, w, h)));
+                            }
+                            let (_, _, layout) = cache.as_ref().expect("a valid plot has a layout");
+                            paint_chart(window, cx, bounds, &data_for_paint, layout, hover, &style);
+                        } else {
+                            cache.take();
+                            let hint = "Expand results to fit the chart";
+                            let line = shape(window, hint, px(11.0), style.muted, &style.font);
+                            if line.width + px(16.0) <= bounds.size.width && h >= 18.0 {
+                                let _ = line.paint(
+                                    bounds.origin + point(px(8.0), px((h as f32 - LINE_H) * 0.5)),
+                                    px(LINE_H),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
                         }
                     },
                 )
@@ -805,10 +1106,12 @@ impl ChartPanel {
                             .px_3()
                             .pb_1()
                             .gap_3()
+                            .flex_wrap()
                             .text_size(gpui_kit::px(11.))
                             .text_color(theme.muted_foreground)
                             .child(div().child(titles))
-                            .children(notes.into_iter().map(|n| div().text_color(theme.warning).child(n))),
+                            .children(statistic.into_iter().map(|n| div().child(n)))
+                            .children(warnings.into_iter().map(|n| div().text_color(theme.warning).child(n))),
                     )
                     .into_any_element()
             }
@@ -883,6 +1186,37 @@ mod tests {
             p.set_kind(ChartKind::Line, cx);
             p.set_result(rs.clone(), window, cx);
             assert_eq!(p.spec.as_ref().unwrap().kind, ChartKind::Line);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn distribution_controls_leave_the_cartesian_configuration_intact(cx: &mut TestAppContext) {
+        cx.update(theta_ui::init);
+        let (panel, vcx) = cx.add_window_view(ChartPanel::new);
+        panel.update_in(vcx, |p, window, cx| {
+            p.set_result(result(), window, cx);
+            p.set_kind(ChartKind::Histogram, cx);
+            assert!(matches!(p.data.as_ref().unwrap().distribution, Some(Distribution::Histogram(_))));
+            p.metric = Some(2);
+            p.bins = Bins::Ten;
+            p.rebuild(cx);
+            let plot = p.data.as_ref().unwrap();
+            assert_eq!(plot.x_title, "m");
+            assert_eq!(plot.series[0].points.len(), 10);
+            let summary: serde_json::Value =
+                serde_json::from_str(&distribution_summary(plot).unwrap()).unwrap();
+            assert_eq!(summary["value_column"], "m");
+            assert_eq!(summary["rows"][9]["upper_inclusive"], true);
+            assert_eq!(summary["rows"][9]["count"], 1);
+            p.box_group = Some(0);
+            p.set_kind(ChartKind::BoxPlot, cx);
+            let boxes = p.data.as_ref().unwrap();
+            assert!(matches!(boxes.distribution, Some(Distribution::Boxes(_))));
+            assert_eq!(boxes.categories, ["SE", "NO"]);
+            assert_eq!(p.spec.as_ref().unwrap().series, None);
+            p.set_kind(ChartKind::Bar, cx);
+            assert_eq!(p.data.as_ref().unwrap().x_title, "country");
+            assert_eq!(p.data.as_ref().unwrap().series.len(), 2);
         });
     }
 
