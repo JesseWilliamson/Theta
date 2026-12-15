@@ -104,57 +104,6 @@
     group._select = select;
   });
 
-  /* ---------- OS-aware download hint ---------- */
-  var hint = $("#dl-hint");
-  if (hint) {
-    var ua = navigator.userAgent || "";
-    var plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || "";
-    var os = "other";
-    if (/Android|iPhone|iPad|iPod/.test(ua)) os = "mobile";
-    else if (/Mac/i.test(plat) || /Mac OS X/.test(ua)) os = "mac";
-    else if (/Win/i.test(plat) || /Windows/.test(ua)) os = "windows";
-    else if (/Linux|X11|CrOS/i.test(plat + ua)) os = "linux";
-
-    var names = {
-      "linux": ["theta-<version>-linux-x86_64.tar.gz", "Theta-<version>-linux-x86_64.AppImage"],
-      "windows": ["theta-<version>-windows-x86_64.zip"],
-      "mac-arm": ["Theta-<version>-macos-arm64.zip"],
-      "mac-intel": ["Theta-<version>-macos-x86_64.zip"]
-    };
-    function say(parts) {
-      hint.textContent = "";
-      parts.forEach(function (p) {
-        if (typeof p === "string") hint.appendChild(doc.createTextNode(p));
-        else { var s = doc.createElement("strong"); s.textContent = p.b; hint.appendChild(s); }
-      });
-    }
-    function mark(keys) {
-      $$("tr[data-os]").forEach(function (tr) { tr.classList.toggle("detected", keys.indexOf(tr.getAttribute("data-os")) >= 0); });
-    }
-    if (os === "linux") {
-      mark(["linux"]);
-      say(["Detected ", { b: "Linux" }, ". Get ", { b: names.linux[0] }, " or the ", { b: "AppImage" }, ". Alpha: hand-tested on X11."]);
-    } else if (os === "windows") {
-      mark(["windows"]);
-      say(["Detected ", { b: "Windows" }, ". Get ", { b: names.windows[0] }, ". Alpha: unsigned, and not yet hand-tested on Windows."]);
-    } else if (os === "mac") {
-      mark(["mac-arm", "mac-intel"]);
-      var macBoth = function () {
-        say(["Detected ", { b: "macOS" }, ". Get ", { b: names["mac-arm"][0] }, " (Apple Silicon) or ", { b: names["mac-intel"][0] }, " (Intel). Alpha: unsigned, and not yet hand-tested on macOS."]);
-      };
-      macBoth();
-      if (navigator.userAgentData && navigator.userAgentData.getHighEntropyValues) {
-        navigator.userAgentData.getHighEntropyValues(["architecture"]).then(function (v) {
-          var arm = v.architecture === "arm";
-          mark([arm ? "mac-arm" : "mac-intel"]);
-          say(["Detected ", { b: "macOS" }, (arm ? " on Apple Silicon" : " on Intel"), ". Get ", { b: names[arm ? "mac-arm" : "mac-intel"][0] }, ". Alpha: unsigned, and not yet hand-tested on macOS."]);
-        }).catch(macBoth);
-      }
-    } else if (os === "mobile") {
-      say(["Theta is a desktop app. Builds for ", { b: "Linux" }, ", ", { b: "macOS" }, " and ", { b: "Windows" }, " are on the releases page."]);
-    }
-  }
-
   /* ---------- editor mock: type "join ", open the popup, accept with Tab ---------- */
   $$("[data-demo]").forEach(function (fig) {
     var typeEl = $("[data-type]", fig), pop = $("[data-pop]", fig), ghost = $("[data-ghost]", fig);
