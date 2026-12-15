@@ -737,7 +737,7 @@ impl Renderer {
 }
 
 #[test]
-#[ignore = "Requires an EGL 1.5 display and OpenGL 3.3"]
+#[ignore = "Requires an offscreen OpenGL 3.3 context"]
 fn offscreen_projections_and_theme_switch() -> Result<()> {
     use crate::context::{Context, Output};
     let context = Context::create()?;

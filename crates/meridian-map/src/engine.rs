@@ -129,7 +129,7 @@ fn overview_needs_no_server() {
 }
 
 #[test]
-#[ignore = "Requires an EGL 1.5 display and OpenGL 3.3"]
+#[ignore = "Requires an offscreen OpenGL 3.3 context"]
 fn moving_hidpi_view_settles_without_another_request() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/world.pmtiles");
     let (mut engine, frames) = Engine::start(path.into(), None).unwrap();
