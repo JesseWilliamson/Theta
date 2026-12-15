@@ -20,8 +20,15 @@ $testArtifact = $build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object
     $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'meridian_map' -and $_.profile.test -and $_.executable
 }
 if (@($testArtifact).Count -ne 1) { throw 'Expected one Meridian test executable' }
-Copy-Item $testArtifact.executable $work
-$test = Join-Path $work (Split-Path -Leaf $testArtifact.executable)
+# 7-Zip preserves the archive's x64/ directory. Windows searches beside the executable,
+# not inside its subfolders, so the test must run from that same directory.
+$driverDir = Join-Path $work 'x64'
+foreach ($dll in @('opengl32.dll', 'libgallium_wgl.dll')) {
+    if (!(Test-Path (Join-Path $driverDir $dll) -PathType Leaf)) { throw "Missing Mesa fixture DLL: $dll" }
+}
+Copy-Item $testArtifact.executable $driverDir
+$test = Join-Path $driverDir (Split-Path -Leaf $testArtifact.executable)
 $env:GALLIUM_DRIVER = 'llvmpipe'
+$env:THETA_TEST_GL_RENDERER = 'llvmpipe'
 & $test --include-ignored --test-threads=1
 if ($LASTEXITCODE -ne 0) { throw 'Windows offline map rendering failed' }
