@@ -133,6 +133,31 @@ async fn files_persist_and_connect_errors_map() {
 }
 
 #[tokio::test]
+async fn open_existing_sqlite_never_recreates_a_missing_database() {
+    let dir = std::env::temp_dir().join(unique("theta-existing-sqlite"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("database without a suffix");
+    let cfg = sqlite_config(path.to_str().unwrap());
+    assert!(theta_drivers::connect_existing_sqlite(&cfg.path).await.is_err());
+    assert!(!path.exists());
+
+    // The form's explicit "Create if missing" makes an empty file before connecting.
+    std::fs::File::create(&path).unwrap();
+    let conn = theta_drivers::connect_existing_sqlite(&cfg.path).await.unwrap();
+    run(conn.as_ref(), "CREATE TABLE measurement (value INTEGER)").await;
+    run(conn.as_ref(), "INSERT INTO measurement VALUES (42)").await;
+    conn.close().await.unwrap();
+    let conn = theta_drivers::connect_existing_sqlite(&cfg.path).await.unwrap();
+    assert_eq!(scalar(conn.as_ref(), "SELECT value FROM measurement").await, Value::Int(42));
+    conn.close().await.unwrap();
+
+    std::fs::rename(&path, dir.join("moved.db")).unwrap();
+    assert!(theta_drivers::connect_existing_sqlite(&cfg.path).await.is_err());
+    assert!(!path.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn cancel_interrupts_a_long_statement() {
     let c: std::sync::Arc<dyn Connection> = mem().await.into();
     let c2 = c.clone();

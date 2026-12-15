@@ -1,8 +1,9 @@
 //! The connection dialog (new / edit): kind selector, per-kind fields, SSH
 //! tunnel, options, URL paste, inline test and validation.
 
-use crate::connections::url::parse_connection_url;
+use super::sqlite_drop::{self, SqliteDrop};
 use super::ssh_edit::SshChoice;
+use crate::connections::url::parse_connection_url;
 use crate::connections::{ConnectionStore, TestOutcome, new_connection_id, test_connection};
 use crate::explorer::db_icon;
 use crate::workspace::Workspace;
@@ -16,9 +17,9 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IndexPath, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    WeakEntity, Window, div, px,
+    AppContext as _, Context, Entity, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use std::path::PathBuf;
 use theta_core::Family;
@@ -98,8 +99,36 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let form = cx.new(|cx| ConnectionForm::new(store, edit.clone(), workspace, window, cx));
-    let title = if edit.is_some() { "Edit Connection" } else { "New Connection" };
+    open_form(store, edit, None, workspace, window, cx);
+}
+
+pub(crate) fn open_sqlite_drop(
+    store: Entity<ConnectionStore>,
+    file: SqliteDrop,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_form(store, None, Some(file), workspace, window, cx);
+}
+
+fn open_form(
+    store: Entity<ConnectionStore>,
+    edit: Option<String>,
+    file: Option<SqliteDrop>,
+    workspace: WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let focus_name = edit.is_some() || file.is_some();
+    let title = if edit.is_some() {
+        "Edit Connection"
+    } else if file.is_some() {
+        "Open SQLite Database"
+    } else {
+        "New Connection"
+    };
+    let form = cx.new(|cx| ConnectionForm::new(store, edit, file, workspace, window, cx));
     let (shown, focus) = (form.clone(), form.clone());
     // Dialogs sit on the popover colour, not the window background: the editor behind them is the darkest
     // surface, and the dialog would otherwise merge into it.
@@ -115,10 +144,9 @@ pub fn open(
         )
     });
     // The first field that is typed into: the URL for a new connection (pasting one fills the form), the
-    // name when editing. Taken after the dialog has opened, which moves the focus to itself.
-    let editing = edit.is_some();
+    // name when editing or after dropping a database. The dialog initially moves focus to itself.
     window.defer(cx, move |window, cx| {
-        let field = focus.read(cx).initial_field(editing);
+        let field = focus.read(cx).initial_field(focus_name);
         field.update(cx, |s, cx| s.focus(window, cx));
     });
 }
@@ -217,6 +245,7 @@ pub struct ConnectionForm {
     /// The id of the SSH configuration in use, `None` for a direct connection.
     ssh_id: Option<String>,
     create_if_missing: bool,
+    sqlite_drop_epoch: u64,
     read_only: bool,
     /// Manual transactions by default for this connection (the title bar can still change it per session).
     manual_txn: bool,
@@ -277,14 +306,21 @@ impl ConnectionForm {
     fn new(
         store: Entity<ConnectionStore>,
         edit: Option<String>,
+        file: Option<SqliteDrop>,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let existing = edit.as_ref().and_then(|id| store.read(cx).config_with_secrets(id));
-        let c = existing
-            .clone()
-            .unwrap_or_else(|| ConnectionConfig::new(new_connection_id(), "", DatabaseKind::Postgres));
+        let from_drop = file.is_some();
+        let c = existing.unwrap_or_else(|| match file {
+            Some(file) => {
+                let mut c = ConnectionConfig::new(new_connection_id(), file.name, DatabaseKind::Sqlite);
+                c.path = file.path;
+                c
+            }
+            None => ConnectionConfig::new(new_connection_id(), "", DatabaseKind::Postgres),
+        });
         let info = c.kind.info();
         let port = if c.port == 0 { String::new() } else { c.port.to_string() };
         let ssl_ix = ssl_index(c.kind, c.ssl_mode);
@@ -445,6 +481,7 @@ impl ConnectionForm {
             ssh_rows,
             ssh_id,
             create_if_missing: false,
+            sqlite_drop_epoch: 0,
             read_only: c.read_only,
             manual_txn: c.transaction.manual,
             isolation,
@@ -454,13 +491,13 @@ impl ConnectionForm {
             pointer_focus: false,
             keychain_ok: None,
             test_epoch: 0,
-            auto_name: String::new(),
+            auto_name: if from_drop { c.name } else { String::new() },
             _subscriptions: subscriptions,
         }
     }
 
-    fn initial_field(&self, editing: bool) -> Entity<InputState> {
-        if editing { self.name.clone() } else { self.url.clone() }
+    fn initial_field(&self, focus_name: bool) -> Entity<InputState> {
+        if focus_name { self.name.clone() } else { self.url.clone() }
     }
 
     /// Put the cursor in the first field that failed validation.
@@ -539,6 +576,7 @@ impl ConnectionForm {
             );
         }
         self.kind = kind;
+        self.sqlite_drop_epoch += 1;
         // The hints are the new product's: a SQL Server user is `sa`, not `postgres`.
         let info = kind.info();
         for (state, hint) in [
@@ -567,6 +605,8 @@ impl ConnectionForm {
     }
 
     fn browse(&mut self, target: BrowseTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.sqlite_drop_epoch += 1;
+        let epoch = self.sqlite_drop_epoch;
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -577,6 +617,9 @@ impl ConnectionForm {
             let Ok(Ok(Some(paths))) = paths.await else { return };
             let Some(path) = paths.into_iter().next() else { return };
             this.update_in(cx, |this, window, cx| {
+                if this.sqlite_drop_epoch != epoch {
+                    return;
+                }
                 let state = match target {
                     BrowseTarget::Database => &this.path,
                 };
@@ -585,6 +628,52 @@ impl ConnectionForm {
             .ok();
         })
         .detach();
+    }
+
+    fn drop_sqlite(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.sqlite_drop_epoch += 1;
+        let epoch = self.sqlite_drop_epoch;
+        let path = match sqlite_drop::single_path(paths.paths()) {
+            Ok(path) => path,
+            Err(error) => {
+                self.sqlite_drop_error(error, cx);
+                return;
+            }
+        };
+        let before = state_raw(&self.path, cx);
+        let task = cx.background_spawn(async move { sqlite_drop::validate(&path) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |form, window, cx| {
+                // A newer drop, a Browse action or a typed replacement wins.
+                if form.sqlite_drop_epoch != epoch || state_raw(&form.path, cx) != before {
+                    return;
+                }
+                match result {
+                    Ok(file) => {
+                        let name = form.text(&form.name, cx);
+                        if name.is_empty() || name == form.auto_name {
+                            Self::set_text(&form.name, &file.name, window, cx);
+                            form.auto_name = file.name;
+                        }
+                        Self::set_text(&form.path, &file.path, window, cx);
+                        form.create_if_missing = false;
+                        form.errors.retain(|(field, _)| *field != "path");
+                        form.forget_test(cx);
+                        cx.notify();
+                    }
+                    Err(error) => form.sqlite_drop_error(error, cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn sqlite_drop_error(&mut self, error: &'static str, cx: &mut Context<Self>) {
+        self.errors.retain(|(field, _)| *field != "path");
+        self.errors.push(("path", error.into()));
+        cx.notify();
     }
 
     /// Validate and build the config. Errors are recorded per field.
@@ -609,10 +698,11 @@ impl ConnectionForm {
         config.color = self.color.map(str::to_string);
         let sections = self.kind.info().sections;
         if sections.file {
-            config.path = self.text(&self.path, cx);
+            // File names can end in whitespace. Use the actual path, not a different nearby file.
+            config.path = state_raw(&self.path, cx);
             config.host.clear();
             config.port = 0;
-            if config.path.is_empty() {
+            if config.path.trim().is_empty() {
                 errors.push(("path", "Choose a database file.".into()));
             } else if !(sections.create_file && self.create_if_missing)
                 && config.path != ":memory:"
@@ -739,8 +829,12 @@ impl ConnectionForm {
                     )
                 })?;
             }
-            std::fs::File::create(&path)
-                .map_err(|e| theta_core::friendly::io_message(&e, &path, theta_core::friendly::IoOp::Write))?;
+            // Another app might have created it since the check; don't truncate its file.
+            if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(theta_core::friendly::io_message(&e, &path, theta_core::friendly::IoOp::Write));
+            }
         }
         Ok(())
     }
@@ -1000,19 +1094,43 @@ impl Render for ConnectionForm {
                 )
             })
             .when(sections.file, |d| {
-                d.child(field(
-                    "Database file",
-                    h_flex().gap_2().child(div().flex_1().child(Input::new(&self.path))).child(
-                        Button::new("browse-db").label("Browse…").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.browse(BrowseTarget::Database, window, cx)
-                            }),
+                let file_field =
+                    field(
+                        "Database file",
+                        h_flex().gap_2().child(div().flex_1().child(Input::new(&self.path))).child(
+                            Button::new("browse-db").label("Browse…").on_click(cx.listener(
+                                |this, _, window, cx| this.browse(BrowseTarget::Database, window, cx),
+                            )),
                         ),
-                    ),
-                    self.error_for("path"),
-                    cx,
-                ))
-                .when(sections.create_file, |d| {
+                        self.error_for("path"),
+                        cx,
+                    );
+                let file_field =
+                    v_flex().gap_2().child(file_field).when(self.kind == DatabaseKind::Sqlite, |d| {
+                        d.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                            this.drop_sqlite(paths, window, cx);
+                        }))
+                        .child(
+                            h_flex()
+                                .id("sqlite-file-drop")
+                                .gap_2()
+                                .items_center()
+                                .rounded_md()
+                                .border_1()
+                                .border_dashed()
+                                .border_color(theme.border)
+                                .px_3()
+                                .py_2()
+                                .text_size(px(12.))
+                                .text_color(theme.muted_foreground)
+                                .child(Icon::new(IconName::FileUp).size(px(14.)))
+                                .child("Drop an existing SQLite file here")
+                                .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                                    style.bg(cx.theme().accent).border_color(cx.theme().ring)
+                                }),
+                        )
+                    });
+                d.child(file_field).when(sections.create_file, |d| {
                     d.child(
                         Switch::new("create-missing")
                             .label("Create if missing")
