@@ -737,11 +737,15 @@ impl Renderer {
 }
 
 #[test]
-#[ignore = "Requires an EGL 1.5 display and OpenGL 3.3"]
+#[ignore = "Requires an offscreen OpenGL 3.3 context"]
 fn offscreen_projections_and_theme_switch() -> Result<()> {
     use crate::context::{Context, Output};
     let context = Context::create()?;
     let g = &context.gl;
+    if let Ok(expected) = std::env::var("THETA_TEST_GL_RENDERER") {
+        let renderer = unsafe { g.get_parameter_string(glow::RENDERER) };
+        assert!(renderer.contains(&expected), "expected {expected}, actually running {renderer}");
+    }
     let out = Output::new(g, [192, 128])?;
     let mut renderer = unsafe { Renderer::new(g)? };
     let style = crate::mesh::Style::parse(include_str!("../assets/style.json"))?;

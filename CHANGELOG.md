@@ -6,6 +6,11 @@ All notable changes to Theta (called Quarry before 0.1.0-alpha.4) are documented
 
 ## [Unreleased]
 
+## [0.1.0-alpha.14] - 2026-12-15
+
+Windows x86-64 preview. The Meridian basemap and globe now use the installed Windows OpenGL 3.3+
+graphics driver through WGL. Linux and macOS downloads are unchanged.
+
 ## [0.1.0-alpha.13] - 2026-12-14
 
 Linux x86_64 preview. Windows and macOS installers remain at alpha.12.
