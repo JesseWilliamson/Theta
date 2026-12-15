@@ -7,6 +7,7 @@ use gpui_kit::{
     Window, fill, point, px, quad, size,
 };
 use theta_diagram::layout::{end_marks, marker, more_text};
+use theta_diagram::visibility::{Rect, Visibility};
 use theta_diagram::{Graph, Layout, Metrics, clip};
 
 /// The theme colours a diagram uses, resolved once per frame.
@@ -27,6 +28,7 @@ pub struct Style {
 pub struct Scene<'a> {
     pub graph: &'a Graph,
     pub layout: &'a Layout,
+    pub visibility: &'a Visibility,
     pub metrics: &'a Metrics,
     pub cam: Camera,
     pub selected: Option<usize>,
@@ -73,18 +75,15 @@ pub fn paint(window: &mut Window, cx: &mut App, bounds: Bounds<Pixels>, s: &Scen
     let (vw, vh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let (wx0, wy0) = cam.to_world(0.0, 0.0);
     let (wx1, wy1) = cam.to_world(vw, vh);
-    let visible = |x: f32, y: f32, w: f32, h: f32| x <= wx1 && x + w >= wx0 && y <= wy1 && y + h >= wy0;
+    let viewport = Rect(wx0, wy0, wx1, wy1);
     window.paint_quad(fill(bounds, st.background));
 
-    let line = |window: &mut Window, pts: &[(f32, f32)], width: f32, color: Hsla| {
+    let detail = cam.zoom >= TEXT_ZOOM;
+    let path = |b: &mut PathBuilder, pts: &[(f32, f32)]| {
         let Some(first) = pts.first() else { return };
-        let mut b = PathBuilder::stroke(px(width));
         b.move_to(at(first.0, first.1));
         for p in &pts[1..] {
             b.line_to(at(p.0, p.1));
-        }
-        if let Ok(path) = b.build() {
-            window.paint_path(path, color);
         }
     };
 
@@ -93,55 +92,50 @@ pub fn paint(window: &mut Window, cx: &mut App, bounds: Bounds<Pixels>, s: &Scen
     let touches = |e: &theta_diagram::EdgeLayout| {
         s.selected.is_some_and(|n| s.graph.edges[e.edge].from == n || s.graph.edges[e.edge].to == n)
     };
+    let edges = s.visibility.edges(viewport);
+    let boxes = s.visibility.boxes(viewport);
     for pass in [false, true] {
-        for e in s.layout.edges.iter().filter(|e| touches(e) == pass) {
-            let (minx, maxx) =
-                e.points.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.0), a.1.max(p.0)));
-            let (miny, maxy) =
-                e.points.iter().fold((f32::MAX, f32::MIN), |a, p| (a.0.min(p.1), a.1.max(p.1)));
-            if !visible(minx - 20.0, miny - 20.0, maxx - minx + 40.0, maxy - miny + 40.0) {
-                continue;
-            }
+        let (color, width) = if pass {
+            (st.accent, 2.4 * cam.zoom.clamp(0.6, 1.3))
+        } else if s.selected.is_some() {
+            (st.edge.opacity(0.35), 1.4 * cam.zoom.clamp(0.6, 1.3))
+        } else {
+            (st.edge, 1.4 * cam.zoom.clamp(0.6, 1.3))
+        };
+        // One paint submission per edge colour rather than a GPU primitive per dash,
+        // crow's foot and bracket tick. At overview scale only paths are legible.
+        let mut strokes = PathBuilder::stroke(px(width));
+        for e in edges.iter().map(|&i| &s.layout.edges[i]).filter(|e| touches(e) == pass) {
             let ge = &s.graph.edges[e.edge];
-            let (color, width) = if pass {
-                (st.accent, 2.4 * cam.zoom.clamp(0.6, 1.3))
-            } else if s.selected.is_some() {
-                (st.edge.opacity(0.35), 1.4 * cam.zoom.clamp(0.6, 1.3))
-            } else {
-                (st.edge, 1.4 * cam.zoom.clamp(0.6, 1.3))
-            };
-            if ge.optional {
+            if detail && ge.optional {
                 for seg in dashes(&e.points, 7.0, 4.0) {
-                    line(window, &seg, width, color);
+                    path(&mut strokes, &seg);
                 }
             } else {
-                line(window, &e.points, width, color);
+                path(&mut strokes, &e.points);
             }
-            for (a, b) in end_marks(e, ge.unique) {
-                line(window, &[a, b], width, color);
-            }
-            for br in [&e.start_bracket, &e.end_bracket].into_iter().flatten() {
-                let (y0, y1) = br.y_range();
-                line(
-                    window,
-                    &[(br.x_edge, y0), (br.x_out, y0), (br.x_out, y1), (br.x_edge, y1)],
-                    width,
-                    color,
-                );
-                for t in &br.ticks {
-                    line(window, &[(br.x_edge, *t), (br.x_out, *t)], width, color);
+            if detail {
+                for (a, b) in end_marks(e, ge.unique) {
+                    path(&mut strokes, &[a, b]);
+                }
+                for br in [&e.start_bracket, &e.end_bracket].into_iter().flatten() {
+                    let (y0, y1) = br.y_range();
+                    path(&mut strokes, &[(br.x_edge, y0), (br.x_out, y0), (br.x_out, y1), (br.x_edge, y1)]);
+                    for t in &br.ticks {
+                        path(&mut strokes, &[(br.x_edge, *t), (br.x_out, *t)]);
+                    }
                 }
             }
+        }
+        if let Ok(p) = strokes.build() {
+            window.paint_path(p, color);
         }
     }
 
     let m = s.metrics;
-    let detail = cam.zoom >= TEXT_ZOOM;
     let font_px = BASE_FONT * cam.zoom;
-    for b in &s.layout.boxes {
-        if !visible(b.x, b.y, b.w, b.h) {
-            continue;
-        }
+    for &i in &boxes {
+        let b = &s.layout.boxes[i];
         let sel = s.selected == Some(b.node);
         let near = s.near.get(b.node).copied().unwrap_or(false);
         let dim = s.selected.is_some() && !sel && !near;
@@ -176,6 +170,9 @@ pub fn paint(window: &mut Window, cx: &mut App, bounds: Bounds<Pixels>, s: &Scen
         // A thin divider under the header and a highlight band under the selected table's key rows is more
         // noise than help; rows are separated by spacing alone.
         for row in &b.rows {
+            if row.y + m.row_h < wy0 || row.y > wy1 {
+                continue;
+            }
             let c = &node.columns[row.column];
             let o = at(b.x + m.pad_x, row.y + (m.row_h - BASE_FONT * 1.3) / 2.0);
             let mk = marker(c);
@@ -214,6 +211,7 @@ pub fn paint(window: &mut Window, cx: &mut App, bounds: Bounds<Pixels>, s: &Scen
     // At overview zoom the selected table's name floats over it, since the boxes carry no text there.
     if !detail
         && let Some(n) = s.selected
+        && boxes.binary_search(&n).is_ok()
         && let Some(b) = s.layout.boxes.get(n)
     {
         let label = s.graph.label(n);

@@ -17,6 +17,9 @@ pub enum Cmd {
     Prev,
     /// Open the selected table's rows.
     Open,
+    Follow,
+    Shallower,
+    Deeper,
     /// Fuzzy jump to a table by name.
     Jump,
     /// Clear the selection (or close the jump box).
@@ -40,7 +43,10 @@ pub fn command(key: &str, shift: bool) -> Option<Cmd> {
         "f" => Cmd::Fit,
         "tab" if shift => Cmd::Prev,
         "tab" => Cmd::Next,
+        "enter" if shift => Cmd::Follow,
         "enter" => Cmd::Open,
+        "[" => Cmd::Shallower,
+        "]" => Cmd::Deeper,
         "/" => Cmd::Jump,
         "escape" => Cmd::Cancel,
         "s" => Cmd::SaveSvg,
